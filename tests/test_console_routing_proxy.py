@@ -11,7 +11,12 @@ import httpx2
 import pytest
 from starlette.testclient import TestClient
 
-from tests._http_failure_cases import MAYBE_PROCESSED_REPLIES, UNSENT_REPLIES, time_out_reading
+from tests._http_failure_cases import (
+    MAYBE_PROCESSED_REPLIES,
+    UNSENT_REPLIES,
+    redirect_to,
+    time_out_reading,
+)
 from turnstone.console.collector import ClusterCollector
 from turnstone.console.router import ConsoleRouter, NodeRef
 from turnstone.core.rendezvous import NoAvailableNodeError
@@ -902,6 +907,46 @@ class TestClusterCreate:
         assert payload[0] == "a.txt" and payload[1] == b"hello world"
         client.close()
 
+    def test_cluster_create_forwards_a_pdf_over_the_image_cap(self) -> None:
+        # The proxy's parse once held every file to the image cap.
+        from turnstone.core.attachments import IMAGE_SIZE_CAP
+
+        pdf = b"%PDF-1.4\n" + b"0" * (IMAGE_SIZE_CAP + 1)
+        mock_post = _make_proxy_post(json_data={"ws_id": "withpdf"})
+        client = TestClient(self._app_with_node(mock_post), raise_server_exceptions=False)
+        meta = {"node_id": "node-a", "name": "p", "initial_message": "summarize"}
+        resp = client.post(
+            "/v1/api/cluster/workstreams/new",
+            data={"meta": json.dumps(meta)},
+            files={"file": ("report.pdf", pdf, "application/pdf")},
+            headers=_TEST_AUTH_HEADERS,
+        )
+        assert resp.status_code == 200, resp.text
+        _name, payload = mock_post.call_args.kwargs["files"][0]
+        assert payload[0] == "report.pdf" and payload[1] == pdf
+        client.close()
+
+    def test_cluster_create_refuses_files_over_the_create_total(self, monkeypatch) -> None:
+        from turnstone.core import attachments
+
+        monkeypatch.setattr(attachments, "CREATE_ATTACHMENTS_TOTAL_CAP", 1024 * 1024)
+        pdf = b"%PDF-1.4\n" + b"0" * (600 * 1024)
+        mock_post = _make_proxy_post(json_data={"ws_id": "never"})
+        client = TestClient(self._app_with_node(mock_post), raise_server_exceptions=False)
+        resp = client.post(
+            "/v1/api/cluster/workstreams/new",
+            data={"meta": json.dumps({"node_id": "node-a", "name": "p"})},
+            files=[
+                ("file", ("a.pdf", pdf, "application/pdf")),
+                ("file", ("b.pdf", pdf, "application/pdf")),
+            ],
+            headers=_TEST_AUTH_HEADERS,
+        )
+        assert resp.status_code == 413
+        assert "cap is 1,048,576 bytes" in resp.json()["error"]
+        mock_post.assert_not_called()
+        client.close()
+
     def test_cluster_create_names_a_refused_file_before_dispatch(self) -> None:
         # The node would refuse it too, but its 400 would reach the launcher
         # only as the opaque 502, so the console checks the files first.
@@ -1151,6 +1196,17 @@ class TestRouteUpstreamUnreachable:
         resp, seen = self._post(path, kwargs, reply)
         assert resp.status_code == 502
         assert resp.json() == {"error": "upstream node node-a unreachable"}
+        assert seen == [f"http://a:8080{upstream}"]
+
+    @_FORWARDED
+    def test_a_redirect_httpx2_cannot_resolve_is_relayed(self, path, kwargs, upstream):
+        # The proxy doesn't follow redirects and httpx2 returns the 3xx as a reply, so the caller
+        # gets what was in front of the node, Location included.
+        resp, seen = self._post(
+            path, {**kwargs, "follow_redirects": False}, redirect_to("http:foo")
+        )
+        assert resp.status_code == 302
+        assert resp.headers["location"] == "http:foo"
         assert seen == [f"http://a:8080{upstream}"]
 
     @MAYBE_PROCESSED_REPLIES
