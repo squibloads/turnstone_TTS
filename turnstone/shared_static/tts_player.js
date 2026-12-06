@@ -15,7 +15,7 @@
 //  ES module.  House style: programmatic DOM, NO innerHTML.
 // ===========================================================================
 
-import { authFetch, authGeneration } from "./auth.js";
+import { authFetch, authGeneration } from "./auth_bridge.js";
 import { showToast } from "./toast.js";
 import { makeAnnouncer } from "./utils.js";
 import { ensureMsgActionsBar, findMsgActionsBar } from "./copy_actions.js";
