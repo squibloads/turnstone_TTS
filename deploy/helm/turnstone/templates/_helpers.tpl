@@ -274,10 +274,88 @@ Determine the secret name for auth tokens.
 {{- define "turnstone.auth.secretName" -}}
 {{- if .Values.auth.existingSecret }}
 {{- .Values.auth.existingSecret }}
+{{- else if .Values.auth.jwtSecret }}
+{{- printf "%s-secrets" (include "turnstone.fullname" .) }}
+{{- else }}
+{{- fail "auth: set auth.existingSecret or auth.jwtSecret; the JWT signing secret is required, and without it the server would exit at startup" }}
+{{- end }}
+{{- end }}
+
+{{/*
+Single sign-on. The oidc.* values reach the server and console pods as the
+TURNSTONE_OIDC_* env the application reads, the client secret from the chart's
+Secret or oidc.existingSecret, like the JWT secret. Setting any value but the
+redirect base turns it on, so the four the application needs are checked in
+turnstone.oidc.check, which the env define every pod renders and the chart's
+Secret both run first: a partial configuration stops the render instead of the
+pods logging at startup that single sign-on is off, and a numeric value from a
+values file is refused with its name rather than failing inside b64enc. The
+redirect base alone is allowed, since per-user MCP authorization needs it and
+nothing else; its shape is checked the way the application checks it, which
+otherwise drops the value and turns single sign-on off at startup.
+*/}}
+{{- define "turnstone.oidc.secretName" -}}
+{{- if .Values.oidc.existingSecret }}
+{{- .Values.oidc.existingSecret }}
 {{- else }}
 {{- printf "%s-secrets" (include "turnstone.fullname" .) }}
 {{- end }}
 {{- end }}
+
+{{- define "turnstone.oidc.check" -}}
+{{- $o := .Values.oidc -}}
+{{- range $k := list "issuer" "clientId" "clientSecret" "existingSecret" "redirectBase" "scopes" "providerName" -}}
+{{- $v := get $o $k -}}
+{{- if and $v (not (kindIs "string" $v)) -}}
+{{- fail (printf "oidc.%s: must be a string; quote it in the values file or pass it with --set-string (scopes is one space-separated string)" $k) -}}
+{{- end -}}
+{{- end -}}
+{{- if or $o.issuer $o.clientId $o.clientSecret $o.existingSecret $o.scopes $o.providerName -}}
+{{- $missing := list -}}
+{{- if not $o.issuer }}{{- $missing = append $missing "oidc.issuer" }}{{- end -}}
+{{- if not $o.clientId }}{{- $missing = append $missing "oidc.clientId" }}{{- end -}}
+{{- if not $o.redirectBase }}{{- $missing = append $missing "oidc.redirectBase" }}{{- end -}}
+{{- if not (or $o.clientSecret $o.existingSecret) }}{{- $missing = append $missing "oidc.clientSecret or oidc.existingSecret" }}{{- end -}}
+{{- if $missing -}}
+{{- fail (printf "oidc: single sign-on needs oidc.issuer, oidc.clientId, oidc.redirectBase and the client secret together; missing: %s (oidc.redirectBase alone is allowed, for per-user MCP authorization)" (join ", " $missing)) -}}
+{{- end -}}
+{{- if not (regexMatch "^(?i:https?)://" $o.issuer) -}}
+{{- fail (printf "oidc.issuer: the provider's issuer URL, starting with https://, got %s" $o.issuer) -}}
+{{- end -}}
+{{- end -}}
+{{- if and $o.redirectBase (not (regexMatch "^(?i:https?)://([^/?#@:\\[\\]\\s]+|\\[[0-9A-Fa-f:.]+\\])(:(6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5]?[0-9]{1,4}))?/?$" $o.redirectBase)) -}}
+{{- fail (printf "oidc.redirectBase: the origin users log in at, scheme://host[:port] and nothing after it, got %s" $o.redirectBase) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "turnstone.oidc.env" -}}
+{{- include "turnstone.oidc.check" . -}}
+{{- $o := .Values.oidc -}}
+{{- $sso := or $o.issuer $o.clientId $o.clientSecret $o.existingSecret $o.scopes $o.providerName -}}
+{{- if $o.redirectBase -}}
+- name: TURNSTONE_OIDC_REDIRECT_BASE
+  value: {{ $o.redirectBase | trimSuffix "/" | quote }}
+{{- end }}
+{{- if $sso }}
+- name: TURNSTONE_OIDC_ISSUER
+  value: {{ $o.issuer | quote }}
+- name: TURNSTONE_OIDC_CLIENT_ID
+  value: {{ $o.clientId | quote }}
+{{- with $o.scopes }}
+- name: TURNSTONE_OIDC_SCOPES
+  value: {{ . | quote }}
+{{- end }}
+{{- with $o.providerName }}
+- name: TURNSTONE_OIDC_PROVIDER_NAME
+  value: {{ . | quote }}
+{{- end }}
+- name: TURNSTONE_OIDC_CLIENT_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "turnstone.oidc.secretName" . }}
+      key: TURNSTONE_OIDC_CLIENT_SECRET
+{{- end -}}
+{{- end -}}
 
 {{/*
 Container image reference.
@@ -286,3 +364,138 @@ Container image reference.
 {{- $tag := .Values.image.tag | default .Chart.AppVersion }}
 {{- printf "%s:%s" .Values.image.repository $tag }}
 {{- end }}
+
+{{/*
+MCP sidecars for the server pod: one native sidecar per server.sidecars entry.
+An entry is a container spec plus `port` (required; checked here, printed by
+NOTES.txt) and `path` (default /mcp; NOTES.txt only). Every entry gets the
+shared workspace mount and restartPolicy Always; nothing else is added or
+changed. An entry's own volumeMounts may name only the workspace volume: the
+pod has no other volume for sidecars, and the token volume is the server's.
+*/}}
+{{- define "turnstone.server.sidecars" -}}
+{{- $used := dict (toString .Values.server.service.port) "the server container" -}}
+{{- $names := dict "server" true -}}
+{{- range .Values.server.sidecars -}}
+{{- if not (kindIs "map" .) -}}
+{{- fail "server.sidecars: every entry is a map with at least name, image and port" -}}
+{{- end -}}
+{{- $name := required "server.sidecars: every entry needs a name" .name -}}
+{{- if hasKey $names (toString $name) -}}
+{{- fail (printf "server.sidecars: the name %s is already taken" $name) -}}
+{{- end -}}
+{{- $_ := set $names (toString $name) true -}}
+{{- $port := required (printf "server.sidecars[%s]: port is required" $name) .port -}}
+{{- $p := int $port -}}
+{{- if or (lt $p 1) (gt $p 65535) (ne (toString $p) (toString $port)) -}}
+{{- fail (printf "server.sidecars[%s]: port must be a whole number from 1 to 65535, got %v" $name $port) -}}
+{{- end -}}
+{{- if hasKey $used (toString $p) -}}
+{{- fail (printf "server.sidecars[%s]: port %v is already used by %s" $name $port (get $used (toString $p))) -}}
+{{- end -}}
+{{- $_ := set $used (toString $p) (printf "sidecar %s" $name) -}}
+{{- $path := default "/mcp" .path -}}
+{{- if not (hasPrefix "/" (toString $path)) -}}
+{{- fail (printf "server.sidecars[%s]: path must start with /, got %s" $name $path) -}}
+{{- end -}}
+{{- range .volumeMounts -}}
+{{- if ne (toString .name) "workspace" -}}
+{{- fail (printf "server.sidecars[%s]: a volumeMount may name only the workspace volume, got %s" $name (toString .name)) -}}
+{{- end -}}
+{{- if eq (clean (toString .mountPath)) "/workspace" -}}
+{{- fail (printf "server.sidecars[%s]: the chart already mounts the workspace at /workspace" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- $container := omit . "port" "path" -}}
+{{- $_ := set $container "restartPolicy" "Always" -}}
+{{- $mounts := append (default (list) $container.volumeMounts) (dict "name" "workspace" "mountPath" "/workspace") -}}
+{{- $_ := set $container "volumeMounts" $mounts }}
+- {{ toYaml $container | indent 2 | trim }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Image pull secrets to allow pulling sidecar images from authenticated registries.
+*/}}
+{{- define "turnstone.server.imagePullSecrets" }}
+{{- range .Values.server.imagePullSecrets -}}
+{{- if not (kindIs "map" .) -}}
+{{- fail "server.imagePullSecrets: every entry is a map with property 'name'" -}}
+{{- end -}}
+{{- $name := required "server.imagePullSecrets: every entry needs a name" .name -}}
+- name: {{ $name }}
+{{- end -}}
+{{- end }}
+
+{{/*
+Configuration file and secret mounts, shared by the server and console pods.
+The file (config.file rendered into the chart's Secret, or the config.toml key
+of config.existingSecret) is mounted at /etc/turnstone; each
+config.secretMounts entry is a Secret volume at its own path. Sidecars get
+neither. The mount checks run in the volumeMounts define, which every pod that
+renders the volumes also renders; the file-source checks live in
+secret-file.yaml.
+Volume names come from the list index, so they are unique and valid whatever
+the Secret is called. A mount may not equal, contain or lie under a path the
+chart reserves (the configuration directory, the service-account token under
+both of its names, the workspace) or another mount; /var/run is read as /run
+for the comparison, which is what the image makes of it.
+*/}}
+{{- define "turnstone.configFile.volumeMounts" -}}
+{{- if and .Values.config.secretMounts (not (or .Values.config.file .Values.config.existingSecret)) -}}
+{{- fail "config.secretMounts: needs a configuration file (config.file or config.existingSecret), which names the file root the mounts serve" -}}
+{{- end -}}
+{{- if or .Values.config.file .Values.config.existingSecret }}
+- name: config-file
+  mountPath: /etc/turnstone
+  readOnly: true
+{{- end }}
+{{- $paths := dict -}}
+{{- $secrets := dict -}}
+{{- range $i, $m := .Values.config.secretMounts -}}
+{{- if not (kindIs "map" $m) -}}
+{{- fail "config.secretMounts: every entry is a map with name and mountPath" -}}
+{{- end -}}
+{{- $name := toString (required "config.secretMounts: every entry needs a name" $m.name) -}}
+{{- if hasKey $secrets $name -}}
+{{- fail (printf "config.secretMounts[%s]: listed twice; mount each Secret once" $name) -}}
+{{- end -}}
+{{- $_ := set $secrets $name true -}}
+{{- $path := required (printf "config.secretMounts[%s]: mountPath is required" $name) $m.mountPath -}}
+{{- $clean := clean (toString $path) -}}
+{{- $norm := regexReplaceAll "^/var/run(/|$)" $clean "/run${1}" -}}
+{{- if or (not (hasPrefix "/" $norm)) (eq $norm "/") -}}
+{{- fail (printf "config.secretMounts[%s]: mountPath must be an absolute path below /, got %v" $name $path) -}}
+{{- end -}}
+{{- range $taken := list "/etc/turnstone" "/run/secrets/kubernetes.io/serviceaccount" "/var/run/secrets/kubernetes.io/serviceaccount" "/workspace" -}}
+{{- if or (eq $norm $taken) (hasPrefix (printf "%s/" $taken) $norm) (hasPrefix (printf "%s/" $norm) $taken) -}}
+{{- fail (printf "config.secretMounts[%s]: mountPath %v overlaps %s, a path the chart reserves" $name $path $taken) -}}
+{{- end -}}
+{{- end -}}
+{{- range $other, $owner := $paths -}}
+{{- if or (eq $norm $other) (hasPrefix (printf "%s/" $other) $norm) (hasPrefix (printf "%s/" $norm) $other) -}}
+{{- fail (printf "config.secretMounts[%s]: mountPath %v overlaps the mount of %s at %s" $name $path (index $owner 0) (index $owner 1)) -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $paths $norm (list $name $clean) }}
+- name: secret-mount-{{ $i }}
+  mountPath: {{ $clean | quote }}
+  readOnly: true
+{{- end -}}
+{{- end -}}
+
+{{- define "turnstone.configFile.volumes" -}}
+{{- if or .Values.config.file .Values.config.existingSecret }}
+- name: config-file
+  secret:
+    secretName: {{ .Values.config.existingSecret | default (printf "%s-config-file" (include "turnstone.fullname" .)) | quote }}
+    items:
+      - key: config.toml
+        path: config.toml
+{{- end }}
+{{- range $i, $m := .Values.config.secretMounts }}
+- name: secret-mount-{{ $i }}
+  secret:
+    secretName: {{ $m.name | quote }}
+{{- end }}
+{{- end -}}
