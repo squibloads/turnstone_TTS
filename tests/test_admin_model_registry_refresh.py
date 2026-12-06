@@ -612,6 +612,7 @@ def test_real_bootstrap_stands_up_subsystem_end_to_end(
         _maybe_bootstrap_coord_subsystem(app, storage)
         # The real builder ran and produced a working SessionManager.
         assert isinstance(app.state.coord_mgr, SessionManager)
+        assert app.state.coord_mgr.max_active is None
         assert app.state.coord_adapter is not None
         # Registry stamped with the seeded alias.
         assert app.state.coord_registry is not None
@@ -636,6 +637,46 @@ def test_real_bootstrap_stands_up_subsystem_end_to_end(
         ConsoleCoordinatorUI._coord_mgr = saved_coord_mgr
         ConsoleCoordinatorUI._collector = saved_collector
         ConsoleCoordinatorUI._console_metrics = saved_metrics
+
+
+def test_real_bootstrap_stops_on_a_failed_idle_timeout_read(
+    storage: SQLiteBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing else bounds loaded coordinators, so a failed read can't turn idle cleanup off."""
+    from turnstone.console.collector import ClusterCollector
+    from turnstone.console.metrics import ConsoleMetrics
+    from turnstone.core.config_store import ConfigStore
+
+    _seed_model_def(storage, definition_id="m1", alias="local", model="m")
+    config_store = ConfigStore(storage)
+    read_setting = config_store.get
+
+    def _get(key: str, *args: Any) -> Any:
+        if key == "server.workstream_idle_timeout":
+            raise OSError("settings read failed")
+        return read_setting(key, *args)
+
+    monkeypatch.setattr(config_store, "get", _get)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            coord_mgr=None,
+            coord_adapter=None,
+            coord_registry=None,
+            coord_registry_error="",
+            coord_state_writer=None,
+            coord_idle_observer=None,
+            config_store=config_store,
+            collector=ClusterCollector(storage=storage),
+            console_metrics=ConsoleMetrics(),
+            jwt_secret="x" * 32,
+            console_url="http://127.0.0.1:8001",
+        )
+    )
+
+    _maybe_bootstrap_coord_subsystem(app, storage)
+
+    assert app.state.coord_mgr is None
+    assert "OSError" in app.state.coord_registry_error
 
 
 def test_real_bootstrap_rolls_back_partial_state_on_side_effect_failure(
@@ -5002,8 +5043,107 @@ def test_the_guards_remedies_read_as_separate_steps(
         "'gpt' is still named by model.task_alias, [model] default in the console's "
         "config.toml. Point that setting at another model, or clear it. Change that "
         "config.toml line and restart the console. Do this before you delete it: creates "
-        "that rely on a setting naming a missing model fail."
+        "that rely on a setting naming a missing model fail and task_agent refuses its calls "
+        "while model.task_alias names a missing model."
     )
+
+
+@pytest.mark.parametrize(
+    ("settings", "stops"),
+    [
+        (
+            {"judge.output_guard_model": "gpt"},
+            "a judge setting naming a missing model stops that judge.",
+        ),
+        (
+            {"model.task_alias": "gpt"},
+            "task_agent refuses its calls while model.task_alias names a missing model.",
+        ),
+        (
+            {"tools.web_fetch_alias": "gpt"},
+            "web_fetch can't read pages while tools.web_fetch_alias names a missing model.",
+        ),
+        (
+            {"model.default_alias": "gpt", "tools.web_fetch_alias": "gpt"},
+            "creates that rely on a setting naming a missing model fail and web_fetch can't "
+            "read pages while tools.web_fetch_alias names a missing model.",
+        ),
+        (
+            {"model.task_alias": "gpt", "judge.model": "gpt", "tools.web_fetch_alias": "gpt"},
+            "task_agent refuses its calls while model.task_alias names a missing model, a "
+            "judge setting naming a missing model stops that judge, and web_fetch can't read "
+            "pages while tools.web_fetch_alias names a missing model.",
+        ),
+    ],
+)
+def test_the_refusal_says_only_what_the_naming_settings_stop(
+    storage: SQLiteBackend, settings: dict[str, str], stops: str
+) -> None:
+    from turnstone.console.server import _model_in_use_refusal
+
+    for key, value in settings.items():
+        _put_setting(storage, key, value)
+    refusal = _model_in_use_refusal(storage, "gpt", "delete")
+    assert refusal is not None
+    error = json.loads(bytes(refusal.body))["error"]
+    assert error.endswith(f"Do this before you delete it: {stops}")
+
+
+def test_every_fail_closed_routing_setting_says_what_it_stops() -> None:
+    """A setting added to the guard without a clause would fail every refusal it is in."""
+    from turnstone.console.server import _FAIL_CLOSED_ROUTING_KEYS, _ROUTING_KEY_STOPS
+
+    assert set(_ROUTING_KEY_STOPS) == set(_FAIL_CLOSED_ROUTING_KEYS)
+
+
+@pytest.mark.parametrize("key", ["judge.model", "judge.output_guard_model"])
+def test_removing_a_model_a_judge_setting_names_is_refused(
+    storage: SQLiteBackend, key: str
+) -> None:
+    # Losing it would stop that judge, so a routine swap has to repoint the setting first.
+    _seed_model_def(storage, definition_id="m1", alias="judge", model="m")
+    _seed_model_def(storage, definition_id="m2", alias="spare", model="m")
+    _put_setting(storage, key, "judge")
+    client = _routing_client(storage, _make_registry(alias="spare", extras={"judge": "m"}))
+
+    deleted = client.delete("/v1/api/admin/model-definitions/m1")
+    disabled = client.put("/v1/api/admin/model-definitions/m1", json={"enabled": False})
+    renamed = client.put("/v1/api/admin/model-definitions/m1", json={"alias": "judge2"})
+
+    for resp in (deleted, disabled, renamed):
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["code"] == "model_in_use"
+        assert resp.json()["settings"] == [key]
+    row = storage.get_model_definition("m1")
+    assert row is not None and row["alias"] == "judge" and row["enabled"]
+    # Clearing hands the role on rather than stopping it, down to the session's own model,
+    # which the step it sits beside should say (ruling: self-judging only when a person
+    # chooses it).
+    assert (
+        "Clearing a judge setting hands its role on: a node's own row to the global one, "
+        "judge.output_guard_model to judge.model, and judge.model to each session's own "
+        "model, which then judges its own tool calls, and its tool output too when "
+        "judge.output_guard_model is empty."
+    ) in deleted.json()["error"]
+
+
+def test_removing_the_model_web_fetch_reads_with_is_refused(storage: SQLiteBackend) -> None:
+    # web_fetch would refuse every fetch until someone repointed the setting.
+    _seed_model_def(storage, definition_id="m1", alias="reader", model="m")
+    _seed_model_def(storage, definition_id="m2", alias="spare", model="m")
+    _put_setting(storage, "tools.web_fetch_alias", "reader")
+    client = _routing_client(storage, _make_registry(alias="spare", extras={"reader": "m"}))
+
+    deleted = client.delete("/v1/api/admin/model-definitions/m1")
+    disabled = client.put("/v1/api/admin/model-definitions/m1", json={"enabled": False})
+    renamed = client.put("/v1/api/admin/model-definitions/m1", json={"alias": "reader2"})
+
+    for resp in (deleted, disabled, renamed):
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["code"] == "model_in_use"
+        assert resp.json()["settings"] == ["tools.web_fetch_alias"]
+    row = storage.get_model_definition("m1")
+    assert row is not None and row["alias"] == "reader" and row["enabled"]
 
 
 def test_deleting_the_default_model_is_refused(storage: SQLiteBackend) -> None:
@@ -5067,6 +5207,7 @@ def test_removing_the_last_enabled_model_clears_the_settings_naming_it(
     _seed_model_def(storage, definition_id="m2", alias="off", model="m", enabled=False)
     _put_setting(storage, "model.default_alias", "only")
     _put_setting(storage, "coordinator.model_alias", "only", node_id="node-1")
+    _put_setting(storage, "tools.web_fetch_alias", "only")
     _put_setting(storage, "model.task_alias", "off")
     client = _routing_client(storage, _make_registry(alias="only"))
 
@@ -5075,7 +5216,31 @@ def test_removing_the_last_enabled_model_clears_the_settings_naming_it(
     assert resp.status_code == 200, resp.text
     assert storage.get_system_setting("model.default_alias") is None
     assert storage.get_system_setting("coordinator.model_alias", node_id="node-1") is None
+    assert storage.get_system_setting("tools.web_fetch_alias") is None
     assert _setting(storage, "model.task_alias") == "off"  # names another model
+
+
+@pytest.mark.parametrize("how", ["delete", "disable"])
+def test_removing_the_last_enabled_model_leaves_the_judge_settings(
+    storage: SQLiteBackend, how: str
+) -> None:
+    """Cleared, the session's own model would start judging its own calls, with Smart Approvals
+    still acting on it, and nobody chose that (#1529). A set judge keeps refusing instead."""
+    _seed_model_def(storage, definition_id="m1", alias="only", model="m")
+    _put_setting(storage, "model.default_alias", "only")
+    _put_setting(storage, "judge.model", "only")
+    _put_setting(storage, "judge.output_guard_model", "only", node_id="node-1")
+    client = _routing_client(storage, _make_registry(alias="only"))
+
+    if how == "delete":
+        resp = client.delete("/v1/api/admin/model-definitions/m1")
+    else:
+        resp = client.put("/v1/api/admin/model-definitions/m1", json={"enabled": False})
+
+    assert resp.status_code == 200, resp.text
+    assert storage.get_system_setting("model.default_alias") is None
+    assert _setting(storage, "judge.model") == "only"
+    assert _setting(storage, "judge.output_guard_model", node_id="node-1") == "only"
 
 
 def test_disabling_the_last_enabled_model_clears_the_settings_naming_it(

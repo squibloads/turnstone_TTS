@@ -61,6 +61,9 @@ class CloseOutcome(enum.Enum):
     # and fenced it out after this copy's lease lapsed. HTTP answers it like
     # NOT_FOUND, so the console re-routes the close to any holder.
     OWNED_ELSEWHERE = "owned_elsewhere"
+    # The row could not be read or written: nothing changed, and retrying is safe. Only
+    # :meth:`SessionManager.close_persisted_with_outcome` returns it.
+    STORAGE_UNAVAILABLE = "storage_unavailable"
 
 
 _FACTORY_DROPPED_LEASE = "the session factory did not pass workstream_lease to the session it built"
@@ -350,6 +353,7 @@ class SessionManager:
     Instantiate once per kind: one for interactive on the node, one
     for coordinators on the console. The eviction pool is partitioned
     by kind — a coordinator can't evict an interactive workstream.
+    Set ``max_active=None`` to disable capacity eviction.
     """
 
     _REHYDRATE_BIND_ATTEMPTS = 3
@@ -363,14 +367,14 @@ class SessionManager:
         adapter: SessionKindAdapter,
         *,
         storage: StorageBackend,
-        max_active: int,
+        max_active: int | None,
         node_id: str | None = None,
         state_writer: StateWriter | None = None,
         event_emitter: SessionEventEmitter | None = None,
         model_validator: Callable[[str], bool] | None = None,
         default_alias_reader: Callable[[], str] | None = None,
     ) -> None:
-        if max_active < 1:
+        if max_active is not None and max_active < 1:
             raise ValueError(f"max_active must be >= 1, got {max_active}")
         self._adapter = adapter
         self._storage = storage
@@ -421,6 +425,13 @@ class SessionManager:
         # an explicit delete retry proves it safe to retire.
         self._failed_delete_tombstones: dict[str, Workstream] = {}
         self._failed_delete_unadvertised: set[str] = set()
+        # Ids this process unloaded on purpose without recording it durably: a close whose
+        # ``closed`` write failed, or a hard delete that failed with a complete journal. Their
+        # rows still read live, so ``open_with_outcome(refuse_closed=True)`` refuses them as it
+        # refuses a ``closed`` row. Added and read inside the per-id lane; an explicit open, a
+        # successful delete, or a close that writes ``closed`` clears an id. Process-local: a
+        # restart forgets it.
+        self._unrecorded_unloads: set[str] = set()
         # Deferred creates are addressable internally before their pre-commit
         # transaction finishes. Keep the exact reservation object beyond a
         # racing close/delete so the rollback cannot ABA-delete a successor
@@ -473,7 +484,7 @@ class SessionManager:
     # ------------------------------------------------------------------
 
     @property
-    def max_active(self) -> int:
+    def max_active(self) -> int | None:
         return self._max_active
 
     @property
@@ -713,9 +724,9 @@ class SessionManager:
         failure both the in-memory slot and its unpublished durable
         reservation are released so capacity and IDs are not leaked.
 
-        Raises ``RuntimeError`` when the manager is at capacity with
+        Raises ``SessionCapacityError`` when the manager is at capacity with
         no idle workstream to evict — callers (HTTP handlers) translate
-        this to 429.
+        this to 429. An uncapped manager never raises it.
 
         ``defer_emit_created``: when ``True``, the workstream is reserved and
         the ``emit_created`` call is skipped. The caller takes ownership of
@@ -1276,6 +1287,7 @@ class SessionManager:
         self,
         ws_id: str,
         *,
+        refuse_closed: bool = False,
         _incarnation_attempt: int = 0,
     ) -> tuple[Workstream | None, bool]:
         """Rehydrate a persisted workstream on demand: ``(workstream, loaded_now)``.
@@ -1290,10 +1302,20 @@ class SessionManager:
         not an access boundary; HTTP handlers gate callers at the
         scope level, not the row level.
 
+        ``refuse_closed`` also returns ``None`` for a row whose state is ``closed``, so the open
+        resumes only a workstream that was live when its process stopped, never one a close, an
+        idle close or the orphan reaper unloaded. It is decided on the snapshot and again on the
+        post-build re-read, both inside the per-id lane, and carried through the incarnation-race
+        retry: a close that holds the lane finishes its ``closed`` write first, and a reaper that
+        closes the row mid-build is caught by the re-read. It also refuses an id this process
+        unloaded on purpose without recording it (``_unrecorded_unloads``), whose row still
+        reads live; an open without it that loads such an id clears the mark.
+
         Serializes concurrent opens of the same ws_id through a
         per-ws refcounted lock so two GETs don't each construct a
         session and orphan a worker thread.
         """
+        unopenable = {"creating", "deleted", "closed"} if refuse_closed else {"creating", "deleted"}
         open_lock = self._acquire_open_lock(ws_id)
         try:
             with open_lock:
@@ -1315,6 +1337,13 @@ class SessionManager:
                         if self._workstreams.get(ws_id) is existing:
                             return existing, False
 
+                if refuse_closed:
+                    # Checked only on the way to a load: a slot that is loaded was returned
+                    # above, so the mark can never refuse a stream on a live session.
+                    with self._lock:
+                        if ws_id in self._unrecorded_unloads:
+                            return None, False
+
                 # Bind every rehydrated object to the durable incarnation it
                 # represents. Legacy tokenless rows are assigned a private
                 # token atomically with this snapshot, so a later exact delete
@@ -1323,12 +1352,11 @@ class SessionManager:
                 row = self._storage.ensure_workstream_incarnation_snapshot(ws_id)
                 if row is None or row.get("kind") != self.kind:
                     return None, False
-                # ``deleted`` is a tombstone — never resurrect.
-                # ``closed`` IS resurrectable; the Saved Workstreams
-                # landing makes restore an explicit user action, and
-                # ``_reserve_and_install`` still enforces
+                # ``deleted`` is a tombstone — never resurrect. ``closed`` IS resurrectable unless
+                # the caller refuses it; the Saved Workstreams landing makes restore an explicit
+                # user action, and ``_reserve_and_install`` still enforces a capped manager's
                 # max_active (evicting an idle peer or raising).
-                if row.get("state") in {"creating", "deleted"}:
+                if row.get("state") in unopenable:
                     return None, False
 
                 require_execution_node(row.get("required_node_id"), self._node_id)
@@ -1346,7 +1374,9 @@ class SessionManager:
                 lease = self._acquire_lease(ws_id, reservation_token)
                 if lease is None:
                     # The snapshotted incarnation was replaced or retired.
-                    return self._reopen_after_incarnation_race(ws_id, _incarnation_attempt, "lease")
+                    return self._reopen_after_incarnation_race(
+                        ws_id, _incarnation_attempt, "lease", refuse_closed=refuse_closed
+                    )
                 try:
                     ws, _evicted = self._reserve_and_install(
                         ws_id,
@@ -1417,8 +1447,8 @@ class SessionManager:
                     # working.  Inside the unwind bracket: a parse raise must
                     # release the placeholder slot exactly like a
                     # build_session failure, or the ws_id stays tracked
-                    # forever (pinning a max_active slot and turning every
-                    # later open() into the already-tracked RuntimeError).
+                    # forever (pinning a slot and turning every later
+                    # open() into the already-tracked RuntimeError).
                     persona_snapshot = snapshot_from_config(saved_cfg or {})
                     extra_build_kwargs: dict[str, Any] = {"workstream_lease": lease}
                     if persona_snapshot is not None:
@@ -1533,7 +1563,9 @@ class SessionManager:
                 # (renewal failing past the TTL) leaves this window open; re-read the private
                 # incarnation witness anyway before this object is touched, advertised, or returned.
                 # An openable successor gets a bounded retry from its own fresh snapshot; a deleted
-                # or provisional row simply remains unavailable.
+                # or provisional row simply remains unavailable, and so does a closed one when the
+                # caller refuses it (the orphan reaper takes no lane and can close the row between
+                # the snapshot and the lease grant).
                 try:
                     current_row = self._storage.ensure_workstream_incarnation_snapshot(ws_id)
                 except BaseException:
@@ -1542,7 +1574,7 @@ class SessionManager:
                 current_openable = (
                     current_row is not None
                     and current_row.get("kind") == self.kind
-                    and current_row.get("state") not in {"creating", "deleted"}
+                    and current_row.get("state") not in unopenable
                 )
                 current_token = (
                     str(current_row.get("fork_reservation_token") or "")
@@ -1554,7 +1586,7 @@ class SessionManager:
                     if not current_openable:
                         return None, False
                     return self._reopen_after_incarnation_race(
-                        ws_id, _incarnation_attempt, "witness"
+                        ws_id, _incarnation_attempt, "witness", refuse_closed=refuse_closed
                     )
                 if not lease.held:
                     # The load found the lease gone (a refused fenced write
@@ -1563,13 +1595,21 @@ class SessionManager:
                     self._retire_rehydrate_slot(ws)
                     raise WorkstreamLeaseLostError(ws_id)
 
-                # No DB state-flip on resurrect. The in-memory session
-                # is IDLE; the DB row may still say 'closed' from the
-                # last close(). The next set_state() call syncs it
-                # naturally; writing 'idle' here could race a concurrent
-                # close() that writes 'closed' under self._lock. The lease
-                # taken above keeps the orphan reaper off this row however
-                # old its ``updated``, which opening leaves alone.
+                if current_row is not None and current_row.get("state") == "closed":
+                    # A reopened row still reads ``closed`` from its last close. Record the
+                    # slot's live state now instead of at its first transition: an open that
+                    # refuses closed rows (the events resume after a restart) would otherwise
+                    # take a workstream that was reopened and not yet used for a closed one.
+                    # Every close of this id runs on the lane this open holds and discards the
+                    # state writer's pending record, so this write cannot land after a close's;
+                    # the lease taken above keeps other processes and the orphan reaper off
+                    # the row.
+                    self._persist_reopened_state(ws)
+                if not refuse_closed:
+                    # A deliberate open of an id unloaded without a durable record: from here
+                    # the slot is the record again, and a later close or delete writes its own.
+                    with self._lock:
+                        self._unrecorded_unloads.discard(ws_id)
                 if self._event_emitter is not None:
                     self._event_emitter.emit_rehydrated(ws)
                 return ws, True
@@ -1699,6 +1739,20 @@ class SessionManager:
                 if self._workstreams.get(ws.id) is ws:
                     self._remove_locked(ws.id)
             self._release_slot_lease(ws)
+
+    @contextlib.contextmanager
+    def settled(self, ws_id: str) -> Iterator[Workstream | None]:
+        """Hold ``ws_id``'s lifecycle lane and yield its loaded slot, or ``None``.
+
+        A slot's session is reachable through :meth:`get` while the open that built it is still
+        rehydrating it from the saved row. An open holds this lane until that is done, and a
+        close or delete holds it through the unload, so inside the block the session has all of
+        its saved state and stays loaded. For a change that must start from the saved state,
+        such as one that writes part of it back.
+        """
+        with self._id_lifecycle(ws_id):
+            ws = self.get(ws_id)
+            yield ws if ws is not None and ws.session is not None else None
 
     @contextlib.contextmanager
     def _id_lifecycle(self, ws_id: str) -> Iterator[None]:
@@ -1892,6 +1946,9 @@ class SessionManager:
             # lease: the delete goes unfenced, refused while another process
             # holds a live one.
             deleted = delete_fn(lease=None)
+            if deleted:
+                with self._lock:
+                    self._unrecorded_unloads.discard(ws_id)
             if deleted and self._event_emitter is not None:
                 self._event_emitter.emit_closed(ws_id, reason="deleted", name=name)
             return deleted
@@ -2031,6 +2088,7 @@ class SessionManager:
                         return False
                     self._workstreams.pop(ws_id, None)
                     self._drop_delete_tombstone_locked(ws_id)
+                    self._unrecorded_unloads.discard(ws_id)
                     if self._pending_creates.get(ws_id) is candidate:
                         self._pending_creates.pop(ws_id, None)
                     if ws_id in self._order:
@@ -2096,8 +2154,13 @@ class SessionManager:
             )
         else:
             # The durable prefix is complete, so the historical
-            # retire-and-rehydrate behavior remains safe.
-            owned_elsewhere = self._retire_failed_persisted_delete(candidate) is False
+            # retire-and-rehydrate behavior remains safe. The row still reads live, so mark the
+            # id: a resume must not bring back what the user just tried to delete.
+            retired_ours = self._retire_failed_persisted_delete(candidate)
+            if retired_ours is True:
+                with self._lock:
+                    self._unrecorded_unloads.add(candidate.id)
+            owned_elsewhere = retired_ours is False
             if owned_elsewhere and not was_unadvertised:
                 # The delete was refused because another process now owns the
                 # row: this copy unloaded as on any lease loss (the
@@ -2236,6 +2299,71 @@ class SessionManager:
         """Soft-close on the stable per-id lane and retain refusal detail."""
         with self._id_lifecycle(ws_id):
             return self._close_serialized(ws_id)
+
+    def close_persisted_with_outcome(self, ws_id: str) -> CloseOutcome:
+        """Close ``ws_id`` on the per-id lifecycle lane, loaded here or not.
+
+        A loaded slot closes as :meth:`close_with_outcome` closes it. A row with no slot here
+        whose state is still live (its process stopped, or a close whose ``closed`` write
+        failed) gets ``closed`` written under an owner lease taken for that write alone, without
+        building a session. An open holds this lane through its build, re-read and announcement,
+        so an open in flight finishes first and its slot is then closed as usual, or, when its
+        build failed, its row gets ``closed`` written here.
+
+        Raises :class:`WorkstreamLeaseHeldError` / :class:`WorkstreamLeaseLostError` while
+        another process owns the workstream, and ``RuntimeError`` for a snapshot with no
+        incarnation token.
+        """
+        with self._id_lifecycle(ws_id):
+            if self.get(ws_id) is not None:
+                return self._close_serialized(ws_id)
+            with self._lock:
+                if ws_id in self._retiring_ids or ws_id in self._failed_delete_tombstones:
+                    # A retained failed-delete tombstone still holds its lease for the exact
+                    # delete retry; a grant here would fence it out.
+                    return CloseOutcome.NOT_FOUND
+            try:
+                row = self._storage.ensure_workstream_incarnation_snapshot(ws_id)
+            except Exception:
+                log.warning("session_mgr.close_row_read_failed ws=%s", ws_id[:8], exc_info=True)
+                return CloseOutcome.STORAGE_UNAVAILABLE
+            if (
+                row is None
+                or row.get("kind") != self.kind
+                or row.get("state") in {"creating", "deleted", "closed"}
+            ):
+                return CloseOutcome.NOT_FOUND
+            token = str(row.get("fork_reservation_token") or "")
+            if not token:
+                raise RuntimeError(f"workstream {ws_id!r} incarnation snapshot has no token")
+            try:
+                lease = self._acquire_lease(ws_id, token)
+            except WorkstreamLeaseHeldError:
+                raise
+            except Exception:
+                log.warning("session_mgr.close_row_read_failed ws=%s", ws_id[:8], exc_info=True)
+                return CloseOutcome.STORAGE_UNAVAILABLE
+            if lease is None:
+                # The snapshotted incarnation was replaced or deleted meanwhile.
+                return CloseOutcome.NOT_FOUND
+            try:
+                self._storage.update_workstream_state(ws_id, "closed", lease=lease.fence)
+            except (WorkstreamLeaseLostError, WorkstreamLeaseHeldError):
+                raise
+            except Exception:
+                log.warning("session_mgr.close_row_write_failed ws=%s", ws_id[:8], exc_info=True)
+                return CloseOutcome.STORAGE_UNAVAILABLE
+            finally:
+                self._release(lease)
+            with self._lock:
+                self._unrecorded_unloads.discard(ws_id)
+            try:
+                self._storage.delete_workstream_override(ws_id)
+            except Exception:
+                log.debug("session_mgr.override_delete_failed ws=%s", ws_id[:8], exc_info=True)
+            if self._event_emitter is not None:
+                self._event_emitter.emit_closed(ws_id, name=str(row.get("name") or ""))
+            return CloseOutcome.CLOSED
 
     def _close_serialized(self, ws_id: str) -> CloseOutcome:
         """Soft-close: unload from memory + mark state=closed in storage.
@@ -2427,6 +2555,26 @@ class SessionManager:
                 exc_info=True,
             )
 
+    def _persist_reopened_state(self, ws: Workstream) -> None:
+        """Record the live state of a slot whose row still read ``closed``, on its state lane.
+
+        The slot is reachable while its open is still running, so a transition can be admitted
+        beside this write. The state is read inside the lane every tail persists under: one
+        admitted earlier is the state recorded here, and one admitted later records after it.
+        Nothing is published; the open announces the slot itself.
+        """
+        if not self._retain_current_state_tail(ws):
+            return
+        try:
+            with ws._state_tail_lock:
+                with ws._lock:
+                    if ws._closed:
+                        return
+                    state = ws.state
+                self._persist_state(ws, state)
+        finally:
+            self._release_state_tail(ws)
+
     def _run_state_tail(
         self,
         ws: Workstream,
@@ -2575,6 +2723,12 @@ class SessionManager:
                 ws.id[:8],
                 exc_info=True,
             )
+            # The row still reads live: refuse resuming it here (see ``_unrecorded_unloads``).
+            with self._lock:
+                self._unrecorded_unloads.add(ws.id)
+        else:
+            with self._lock:
+                self._unrecorded_unloads.discard(ws.id)
         try:
             self._storage.delete_workstream_override(ws.id)
         except Exception:
@@ -3137,6 +3291,7 @@ class SessionManager:
         same lock, so an IDLE workstream whose turn/command was admitted cannot
         be evicted between the hint and the terminal claim.
         """
+        max_active = self._max_active
         persistence_recovery_attempted = False
         while True:
             with self._lock:
@@ -3146,7 +3301,7 @@ class SessionManager:
                     raise WorkstreamAlreadyExistsError(
                         f"workstream {ws_id!r} already tracked by SessionManager"
                     )
-                if len(self._workstreams) < self._max_active:
+                if max_active is None or len(self._workstreams) < max_active:
                     ws = self._install_workstream_locked(
                         ws_id,
                         user_id=user_id,
@@ -3182,7 +3337,7 @@ class SessionManager:
                     # candidate list came back empty.  No lock is held here.
                     self.reconcile_unresolved_persistence(blocking=True)
                     continue
-                raise SessionCapacityError(self._max_active)
+                raise SessionCapacityError(max_active)
 
             for victim in candidates:
                 install_exc: BaseException | None = None
@@ -3218,7 +3373,7 @@ class SessionManager:
                         if self._workstreams.get(victim.id) is not victim:
                             victim._lifecycle_terminal_active = False
                             restore_victim = True
-                        elif len(self._workstreams) < self._max_active:
+                        elif len(self._workstreams) < max_active:
                             # Another terminal path freed a different slot while
                             # we acquired this candidate. Do not over-evict.
                             victim._lifecycle_terminal_active = False
@@ -3401,9 +3556,12 @@ class SessionManager:
             )
 
     def _reopen_after_incarnation_race(
-        self, ws_id: str, attempt: int, phase: str
+        self, ws_id: str, attempt: int, phase: str, *, refuse_closed: bool
     ) -> tuple[Workstream | None, bool]:
-        """Reopen from a fresh snapshot after the incarnation changed under ``open``."""
+        """Reopen from a fresh snapshot after the incarnation changed under ``open``.
+
+        ``refuse_closed`` is the first attempt's, so the successor is judged as that open asked.
+        """
         if attempt + 1 >= self._REHYDRATE_INCARNATION_ATTEMPTS:
             raise RuntimeError(
                 f"workstream incarnation changed repeatedly while reopening {ws_id!r}"
@@ -3414,7 +3572,9 @@ class SessionManager:
             attempt + 1,
             phase,
         )
-        return self.open_with_outcome(ws_id, _incarnation_attempt=attempt + 1)
+        return self.open_with_outcome(
+            ws_id, refuse_closed=refuse_closed, _incarnation_attempt=attempt + 1
+        )
 
     # ------------------------------------------------------------------
     # Internal — owner lease
