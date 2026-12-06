@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -174,9 +175,14 @@ from turnstone.api.server_schemas import (
     WorkstreamDetailResponse,
     WorkstreamHistoryResponse,
 )
-from turnstone.api.server_spec import SAVED_WORKSTREAMS_QUERY_PARAMS, USER_AVATAR_ENDPOINTS
+from turnstone.api.server_spec import (
+    FILES_UPLOAD_ENDPOINT,
+    SAVED_WORKSTREAMS_QUERY_PARAMS,
+    USER_AVATAR_ENDPOINTS,
+)
 
 CONSOLE_ENDPOINTS: list[EndpointSpec] = [
+    replace(FILES_UPLOAD_ENDPOINT, path="/node/{node_id}" + FILES_UPLOAD_ENDPOINT.path),
     # --- Cluster ---
     EndpointSpec(
         "/v1/api/cluster/overview",
@@ -1438,15 +1444,12 @@ CONSOLE_ENDPOINTS: list[EndpointSpec] = [
         "Create a new coordinator workstream",
         description=(
             'Allocates a console-hosted ``kind="coordinator"`` ChatSession.  '
-            "200 on create; 429 when the ``coordinator.max_active`` cap is "
-            "reached and no idle coordinator can be evicted.  "
-            "Pre-1.5.0 this returned 201; the lifted ``create`` factory "
-            "(Stage 2 verb lift) converges on 200 across both kinds."
+            "Returns 200 on create. Coordinator sessions have no capacity limit."
         ),
         request_model=CoordinatorCreateRequest,
         response_model=CoordinatorCreateResponse,
         response_code=200,
-        error_codes=[400, 401, 403, 429, 500, 503],
+        error_codes=[400, 401, 403, 409, 413, 500, 503],
         tags=["Coordinator"],
     ),
     EndpointSpec(
@@ -1471,11 +1474,10 @@ CONSOLE_ENDPOINTS: list[EndpointSpec] = [
             "required before the manager rehydrates it "
             "before responding; ``500`` on rehydrate failure carries a "
             "correlation id matching the server log line; ``409`` "
-            "``workstream_lease_held`` when another console holds it; ``429`` "
-            "when every coordinator slot is busy (retry later)."
+            "``workstream_lease_held`` when another console holds it."
         ),
         response_model=WorkstreamDetailResponse,
-        error_codes=[400, 403, 404, 409, 429, 500, 503],
+        error_codes=[400, 403, 404, 409, 500, 503],
         tags=["Coordinator"],
     ),
     EndpointSpec(
@@ -1504,11 +1506,10 @@ CONSOLE_ENDPOINTS: list[EndpointSpec] = [
             "SDK callers and operators a way to warm a coordinator without "
             "browsing to it.  Idempotent: ``already_loaded=true`` when the "
             "session was already in memory.  ``409`` ``workstream_lease_held`` "
-            "when another console holds the coordinator; ``429`` when every "
-            "coordinator slot is busy (retry later)."
+            "when another console holds the coordinator."
         ),
         response_model=CoordinatorOpenResponse,
-        error_codes=[400, 403, 404, 409, 429, 500, 503],
+        error_codes=[400, 403, 404, 409, 500, 503],
         tags=["Coordinator"],
     ),
     EndpointSpec(
@@ -1691,7 +1692,11 @@ CONSOLE_ENDPOINTS: list[EndpointSpec] = [
             "accepted live conversation row still requires persistence reconciliation; "
             "the coordinator remains loaded and its history journal is retained. "
             "Returns 503 when cancellation cleanup has not yet finished; retrying "
-            "close is safe."
+            "close is safe. A coordinator that is not loaded here but whose row is "
+            "still live is closed without loading it: ``closed`` is written under the "
+            "owner lease, so an open pane's next redial cannot bring it back. A closed or "
+            "missing one answers 404, 409 ``workstream_lease_held`` while another console "
+            "holds it, and 503 when the close could not be recorded (retrying is safe)."
         ),
         response_model=StatusResponse,
         error_codes=[403, 404, 409, 500, 503],
@@ -1714,6 +1719,12 @@ CONSOLE_ENDPOINTS: list[EndpointSpec] = [
             "Pass ?tool_turn=1 to receive final accepted tool rows as typed "
             "tool_result events with accepted=true; without it, accepted tool rows "
             "use the same pre-row strong-repair projection. "
+            "A writer's subscription to a coordinator that is not loaded but was live "
+            "when its console stopped resumes it first (it takes the owner lease and "
+            "announces it to dashboards); a closed coordinator, or a caller with read "
+            "scope only, gets 404. A refused resume answers 409 (lease held elsewhere, "
+            "wrong node), 503 (history, settings or model unavailable) or 500 with a "
+            "correlation id. "
             "Pings every 5s.  "
             "Body is text/event-stream — the response schema is omitted "
             "from the catalog because OpenAPI 3.1 has no first-class SSE "
@@ -1740,7 +1751,7 @@ CONSOLE_ENDPOINTS: list[EndpointSpec] = [
                 schema_type="integer",
             ),
         ],
-        error_codes=[403, 404, 409, 503],
+        error_codes=[403, 404, 409, 500, 503],
         tags=["Coordinator"],
     ),
     EndpointSpec(
@@ -1841,16 +1852,26 @@ CONSOLE_ENDPOINTS: list[EndpointSpec] = [
     EndpointSpec(
         "/v1/api/workstreams/{ws_id}/restrict",
         "POST",
-        "Revoke tool access on a live coordinator session",
+        "Revoke or restore tool access on a live coordinator session",
         description=(
-            "Adds the named tools to the coordinator session's revoked set "
-            "without closing the session.  The model can keep working on "
-            "whatever is already in flight but cannot invoke the revoked "
-            "tools again.  Idempotent and additive — calling twice with "
-            "disjoint lists unions them.  Revocations do not survive a "
-            "session close / reopen; operators opt in per session.  Writes "
-            "``coordinator.restricted`` with the revocation delta and the "
-            "full post-state."
+            "``revoke`` adds the named tools to the coordinator's revoked set "
+            "without closing the session: the model can keep working on "
+            "whatever is already in flight but cannot invoke them again. "
+            "``restore`` lifts names from the set.  A body carries exactly "
+            "one of the two; idempotent, and revocations union.  Names are "
+            "trimmed; a name with whitespace inside, or a case variant of a "
+            "tool the session knows, is a 400; a name no tool matches is "
+            "applied and listed back in ``unknown_tools``.  A ``restore`` "
+            "takes any name that is in the set as it is.  The set is saved "
+            "with the workstream and re-applied "
+            "whenever the coordinator is loaded again (a console restart, a "
+            "close and reopen, a resume).  A revoke takes effect first and is "
+            "then saved: if the save fails the answer is 503, the restriction "
+            "is active for the running session but will not survive a "
+            "rebuild, and ``revoked_tools`` still lists it.  A restore is "
+            "saved first: if the save fails the answer is 503 and nothing is "
+            "lifted.  Writes ``coordinator.restricted`` with the requested "
+            "names, the full post-state and whether the change was saved."
         ),
         request_model=CoordinatorRestrictRequest,
         response_model=CoordinatorRestrictResponse,
