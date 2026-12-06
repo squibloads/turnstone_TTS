@@ -1776,8 +1776,8 @@ PERSONA_ALLOWLIST_MAX_NAME_LEN = 256
 
 
 # Storage-layer bounds for a voice report row.  The body is a finished child's
-# last assistant turn (or its persisted ``last_error``), already capped by
-# ``coordinator_client.WAIT_MESSAGE_MAX_BYTES`` on the capture path; the
+# last assistant turn (or its persisted ``last_error``), cut to the bound by
+# the capture path (``coordinator_adapter._fit_voice_report_body``); the
 # storage edge rejects anything larger so a future ingress (SDK, scripted
 # backfill) cannot smuggle an unbounded row.  The title is the child's display
 # name, truncated by the capture path to the same bound.
