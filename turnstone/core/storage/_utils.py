@@ -24,6 +24,7 @@ from turnstone.core.project_access import decide_project_access, fold_role_permi
 from turnstone.core.storage._lease import unheld_since_predicate, unleased_predicate
 from turnstone.core.storage._protocol import (
     FORK_RESERVATION_CONFIG_KEY,
+    REVOKED_TOOLS_CONFIG_KEY,
     AttachmentWrite,
     ConversationCommitConflictError,
     ForkCloneExpectation,
@@ -2538,10 +2539,10 @@ def prune_workstreams_shared(
         ),
         workstreams.c.alias.is_(None),
         workstreams.c.updated < orphan_cutoff,
-        # A holder that stopped renewing within the window may still have the
-        # row open. This boundary is measured on the database clock at each
-        # statement; the recheck only re-tests discovered ids, and a renewal
-        # in between only removes a candidate.
+        # A row last held within the window is kept: a holder that stopped renewing may still
+        # have it open, and a clean stop leaves its rows as they were for one window. This
+        # boundary is measured on the database clock at each statement; the recheck only
+        # re-tests discovered ids, and a renewal in between only removes a candidate.
         unheld_since_predicate(dialect_name, orphan_cutoff),
     )
     for ws_id in select_ids(orphan_predicate):
@@ -3101,8 +3102,12 @@ def clone_workstream_transaction(
             workstream_config.c.ws_id == source_ws_id
         )
     ).fetchall()
+    # The fork's config rows and the snapshot its session adopts both come from this dict: the
+    # reservation fence and the source's tool restriction stay with the source.
     source_config: dict[str, str] = {
-        str(row[0]): row[1] for row in config_rows if str(row[0]) != FORK_RESERVATION_CONFIG_KEY
+        str(row[0]): row[1]
+        for row in config_rows
+        if str(row[0]) not in (FORK_RESERVATION_CONFIG_KEY, REVOKED_TOOLS_CONFIG_KEY)
     }
     if expected_session is not None:
         from turnstone.core.personas import snapshot_from_config

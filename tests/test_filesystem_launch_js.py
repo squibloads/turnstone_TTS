@@ -16,7 +16,7 @@ def test_content_links_keep_keyboard_activation_during_pending_approval() -> Non
     keys = extract_braced(source, signature)[len(signature) : -1]
     proc = run_node_source(
         FAKE_DOM
-        + "const {buildFileChip, buildPreviewChip} = await import("
+        + "const {buildFileChip, buildPreviewChip, convKeyBelongsToControl} = await import("
         + json.dumps((_SHARED / "conversation.js").as_uri())
         + ");\n"
         + "const handleKey = function(e) {"
@@ -163,6 +163,9 @@ def test_authority_changes_clear_files_and_update_all_launchers() -> None:
     proc = run_node_source(
         FAKE_DOM
         + """
+// The user-change rule beside the listener is auth.js's (tested in test_shell_js.py); here it
+// never fires, so the guard below pins that an authority change closes no conversation.
+const onUserChange = () => {};
 const buttons = [document.createElement("button"), document.createElement("button")];
 document.querySelectorAll = () => buttons;
 let canWrite = true;
