@@ -22,6 +22,7 @@ from tests._session_helpers import make_session
 from turnstone.console.coordinator_adapter import CoordinatorAdapter
 from turnstone.core.personas import PersonaSnapshot
 from turnstone.core.storage._registry import init_storage, is_storage_initialized, reset_storage
+from turnstone.core.storage._utils import VOICE_REPORT_BODY_MAX_BYTES
 from turnstone.core.tools import COORDINATOR_TOOLS, VOICE_COORDINATOR_TOOLS
 from turnstone.core.voice_config import VOICE_REPORT_STATES
 from turnstone.core.workstream import Workstream, WorkstreamKind
@@ -200,6 +201,51 @@ class TestCapture:
         reports = storage.list_voice_reports(_COORD, None)
         assert len(reports) == 1
         assert "provider 500" in reports[0]["body"]
+
+    def test_a_long_last_message_is_cut_to_the_storage_bound(self, storage: Any) -> None:
+        # The wait helper hands back the whole message; the report row has a
+        # byte bound the storage edge enforces by raising.  Capture must cut
+        # to it, or a long answer leaves no report at all.
+        message = "x" * (VOICE_REPORT_BODY_MAX_BYTES + 500)
+        _seed_child(storage, message=message)
+        adapter = _adapter(storage)
+        _wire(adapter, persona="voice")
+
+        _state(adapter, "idle")
+
+        reports = storage.list_voice_reports(_COORD, None)
+        assert len(reports) == 1
+        assert reports[0]["body"] == "x" * VOICE_REPORT_BODY_MAX_BYTES
+
+    def test_the_cut_never_splits_a_character(self, storage: Any) -> None:
+        # One ASCII byte shifts every two-byte character off the bound, so a
+        # plain byte slice would end in half of one.
+        message = "a" + "é" * VOICE_REPORT_BODY_MAX_BYTES
+        _seed_child(storage, message=message)
+        adapter = _adapter(storage)
+        _wire(adapter, persona="voice")
+
+        _state(adapter, "idle")
+
+        reports = storage.list_voice_reports(_COORD, None)
+        assert len(reports) == 1
+        body = reports[0]["body"]
+        assert body == "a" + "é" * ((VOICE_REPORT_BODY_MAX_BYTES - 1) // 2)
+        assert len(body.encode("utf-8")) <= VOICE_REPORT_BODY_MAX_BYTES
+
+    def test_a_long_error_cause_is_cut_to_the_storage_bound(self, storage: Any) -> None:
+        _seed_child(storage, message="partial output")
+        cause = "provider 500 " + "y" * (VOICE_REPORT_BODY_MAX_BYTES * 2)
+        storage.save_workstream_config(_CHILD, {"last_error": cause})
+        adapter = _adapter(storage)
+        _wire(adapter, persona="voice")
+
+        _state(adapter, "error")
+
+        reports = storage.list_voice_reports(_COORD, None)
+        assert len(reports) == 1
+        assert reports[0]["body"].startswith("provider 500 ")
+        assert len(reports[0]["body"].encode("utf-8")) <= VOICE_REPORT_BODY_MAX_BYTES
 
     def test_text_coordinators_capture_nothing(self, storage: Any) -> None:
         _seed_child(storage)
