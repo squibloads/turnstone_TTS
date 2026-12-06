@@ -167,7 +167,23 @@ def _build_registry() -> dict[str, SettingDef]:
             "[model].task_model in config.toml, then [model].agent_model, then the session "
             "model. When this model isn't loaded, task_agent refuses the call instead of "
             "using another model. Task_agent fires frequently for autonomous subtasks "
-            "\u2014 point this at a cheaper/faster model than your conversation model.",
+            "\u2014 point this at a cheaper/faster model than your conversation model. "
+            "While tools.web_fetch_alias is empty, this model also reads the pages "
+            "task_agent fetches, so it is the one that has to ignore instructions "
+            "planted in them.",
+        ),
+        SettingDef(
+            "model.hide_utility_aliases",
+            "bool",
+            True,
+            "Keep aliases set for a utility role out of the lists AI agents see",
+            "model",
+            help="When on, an alias set for Judge, Output guard judge, Speech-to-text, "
+            "Text-to-speech, Perception or Reranker isn't listed for a coordinator choosing a "
+            "child's model or for task_agent, unless it is also the default. Every role still "
+            "runs on the alias its setting names. Asking for a hidden alias by name still "
+            "works, and the model pickers still list it. Rerankers and speech-only models are "
+            "never listed for agents, since they can't hold a chat.",
         ),
         SettingDef(
             "model.task_effort",
@@ -317,6 +333,22 @@ def _build_registry() -> dict[str, SettingDef]:
             "multicast and reserved addresses stay refused even with this on, "
             "including as a redirect target from a private address you approved — no "
             "legitimate service of yours lives there.",
+        ),
+        SettingDef(
+            "tools.web_fetch_alias",
+            "str",
+            "",
+            "Model alias web_fetch reads pages with (empty = the model that called it)",
+            "tools",
+            help="Which model reads what web_fetch fetches, a web page or a PDF, and answers "
+            "the question asked about it, in conversations and in task agents. Empty uses "
+            "the model that called web_fetch: the session's model, or the task agent's. "
+            "This model reads the untrusted page and only its answer reaches the "
+            "conversation, so it is the one that has to ignore instructions planted in a "
+            "page; smaller models do that less reliably. A set alias that can't be used is "
+            "never replaced by another model: web_fetch returns an error until it can be. "
+            "The page budget follows this model's context window, and its capabilities "
+            "decide how a fetched PDF is read.",
         ),
         SettingDef(
             "tools.search",
@@ -1004,9 +1036,9 @@ def _build_registry() -> dict[str, SettingDef]:
             "judge",
             help="The judge can use a different AI model than the main conversation. "
             "Specify a registered alias from the Models tab, or leave empty to use the "
-            "same model as the session (self-consistency). Values that aren’t "
-            "registered aliases inherit the session model and log a warning — "
-            "register the model in the Models tab and reference it by alias. "
+            "same model as the session (self-consistency). A set alias that can't be "
+            "used is never replaced by another model: until it can be, tool calls get no "
+            "LLM verdict and Smart Approvals won't approve them. "
             "The output guard's LLM stage uses this model too unless "
             "judge.output_guard_model names its own.",
         ),
@@ -1021,6 +1053,9 @@ def _build_registry() -> dict[str, SettingDef]:
             "confidence at or above judge.confidence_threshold. 'review' and 'deny' "
             "recommendations, low-confidence verdicts, and judge errors (timeouts / fallbacks) "
             "always still require human approval. Requires judge.enabled and a working LLM judge. "
+            "With judge.model empty, the session's own model judges its own tool calls. "
+            "Setting judge.model keeps the judge separate only while the workstream runs on "
+            "another alias. "
             "Disabled by default \u2014 opt in once you trust the judge on your workload.",
         ),
         SettingDef(
@@ -1123,6 +1158,8 @@ def _build_registry() -> dict[str, SettingDef]:
             "judge",
             help="Model alias used for the LLM stage when output_guard_llm is enabled. "
             "Empty uses judge.model, and the session's model when that is empty too. "
+            "A set alias that can't be used is never replaced by another model: the regex "
+            "verdict stands alone until it can be. "
             "Set it to give the guard a model of its own: the guard judges every tool "
             "result, so on judge.model it shares that alias's admission limit with the "
             "intent judge, and long tool output needs a context window to match. "
@@ -1353,19 +1390,6 @@ def _build_registry() -> dict[str, SettingDef]:
             "sessions; text coordinators keep their own setting. Use ‘none’ to disable "
             "reasoning where the model supports that.",
             reference_url=VOICE_DOCS_URL + "#voice-reasoning-effort",
-        ),
-        SettingDef(
-            "coordinator.max_active",
-            "int",
-            5,
-            "Maximum concurrent coordinator sessions",
-            "coordinator",
-            min_value=1,
-            max_value=100,
-            help="Cap on how many coordinator workstreams can run at once on this "
-            "console. When the limit is reached, POST /v1/api/workstreams/new either "
-            "evicts the oldest idle coordinator (matching SessionManager.close_idle "
-            "semantics) or returns 429 if every slot is non-idle.",
         ),
         SettingDef(
             "coordinator.voice_max_agents_per_turn",
