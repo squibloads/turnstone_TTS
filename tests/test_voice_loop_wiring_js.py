@@ -207,12 +207,11 @@ const ttsPlayer = {
   play(el, btn) { const r = makeRun(); r.el = el; r.btn = btn; ttsLog.plays.push(r); return r; },
   stop() { ttsLog.stops++; },
 };
-const attached = { closeStreamTransport: () => {}, historyRepair: { clear() {} }, histAttempts: new Map() };
-const closeStreamTransport = attached.closeStreamTransport;
-const historyRepair = attached.historyRepair, histAttempts = attached.histAttempts;
-let staleRetryTimer = null, cancelTimeoutId = null, forceTimeoutId = null, tasksRefreshTimer = null,
-  liveBadgeFlushTimer = null, pruneTimer = null, unmountTranscriptPresentation = null;
-const removeVisibilityHandler = () => {}, _childObserver = null, unregisterTranscriptScroller = () => {};
+const sync = { destroy() {} }, rootListeners = { abort() {} };
+function stopTurnActivity() {}
+let tasksRefreshTimer = null, liveBadgeFlushTimer = null, pruneTimer = null,
+  unmountTranscriptPresentation = null;
+const _childObserver = null, unregisterTranscriptScroller = () => {};
 const scrollFollow = { destroy() {} };
 """
 
