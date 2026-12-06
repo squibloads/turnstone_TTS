@@ -325,7 +325,9 @@ class CreateWorkstreamRequest(BaseModel):
         description=(
             "Optional judge model alias for this workstream. Empty uses the "
             "server's configured judge model. The output guard's LLM stage "
-            "runs on it too unless judge.output_guard_model is set."
+            "runs on it too unless judge.output_guard_model is set. An alias "
+            "that can't be used is never replaced by another model: no LLM "
+            "judges the workstream's tool calls until it can be."
         ),
     )
     auto_approve: bool = Field(default=False, description="Auto-approve all tool calls")
@@ -1064,6 +1066,13 @@ class ResolveFilesystemResponse(ListFilesystemResponse):
             "directory listing is truncated"
         )
     )
+
+
+class UploadFilesystemResponse(BaseModel):
+    root_id: Literal["workspace", "data", "tmp"]
+    path: str = Field(description="Created file path relative to the selected root")
+    name: str = Field(description="Original uploaded filename")
+    size: int = Field(ge=0, le=64 * 1024 * 1024, description="Uploaded file size in bytes")
 
 
 class AvailableModelInfo(BaseModel):

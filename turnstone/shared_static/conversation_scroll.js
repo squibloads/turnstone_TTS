@@ -154,6 +154,9 @@ export function mountConversationScroll(scroller) {
     touchY = y;
   });
   listen(button, "click", jumpToLatest);
+  // Someone opened a full call or a long result to read it: new output must
+  // not scroll it away.
+  listen(scroller, "conv-detail-open", () => setFollowing(false));
   const observer = new ResizeObserver(() => {
     if (!visible()) return;
     if (distanceFromBottom() <= 1) setFollowing(true);
