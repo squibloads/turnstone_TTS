@@ -1,4 +1,4 @@
-"""The hands-free voice loop (``console/static/coordinator/voice_loop.js``).
+"""The hands-free voice loop (``shared_static/voice_loop.js``).
 
 The module is DOM-free by design, so these tests run the shipped source
 directly under node (imports stripped) with recording callbacks: every state
@@ -17,9 +17,7 @@ from tests._js_harness_helpers import demodulize, node_skip, run_node_source
 
 pytestmark = node_skip
 
-_MODULE_PATH = (
-    Path(__file__).resolve().parents[1] / "turnstone/console/static/coordinator/voice_loop.js"
-)
+_MODULE_PATH = Path(__file__).resolve().parents[1] / "turnstone/shared_static/voice_loop.js"
 _MODULE = demodulize(_MODULE_PATH)
 
 # `calls` is the ordered log every callback appends to, so a test can assert

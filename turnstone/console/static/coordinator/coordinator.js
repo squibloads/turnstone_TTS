@@ -78,7 +78,7 @@ import {
   getVoiceRoles,
 } from "/shared/tts_player.js";
 import { createMicController } from "/shared/stt_mic.js";
-import { createVoiceLoop } from "./voice_loop.js";
+import { createVoiceLoop } from "/shared/voice_loop.js";
 import {
   acceptUserTurnEvent,
   clientSendMaySettleForViewer,

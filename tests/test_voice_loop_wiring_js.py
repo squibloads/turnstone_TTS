@@ -28,7 +28,7 @@ pytestmark = node_skip
 
 _STATIC = Path(__file__).resolve().parents[1] / "turnstone"
 _COORD = (_STATIC / "console/static/coordinator/coordinator.js").read_text(encoding="utf-8")
-_LOOP = demodulize(_STATIC / "console/static/coordinator/voice_loop.js")
+_LOOP = demodulize(_STATIC / "shared_static/voice_loop.js")
 
 
 def _fn(sig: str) -> str:
