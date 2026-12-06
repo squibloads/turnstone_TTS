@@ -64,7 +64,7 @@ import {
 } from "./transcript_presentation.js";
 import { redactCredentials, tryPrettyJson } from "./redact_credentials.js";
 import { tryParseMcpError, buildMcpErrorEmbed } from "./mcp_error.js";
-import { authFetch, hasScope, hasPermission } from "./auth.js";
+import { authFetch, authGeneration, hasScope, hasPermission } from "./auth.js";
 import {
   addTtsAction,
   addTtsActionsToFinished,
