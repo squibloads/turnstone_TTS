@@ -42,16 +42,26 @@ _SIGS = (
     "_stopTTS() {",
 )
 _METHODS = ",\n".join(extract_braced(_SRC, sig) for sig in _SIGS)  # object-literal body
-# The real constructor and the lifecycle methods that call _stopTTS() (reset,
-# replayHistory; disconnectSSE deliberately does not); the
-# player tests build their pane from these so a field the constructor fails to
-# initialise breaks them, as it blanked live transcripts on 2026-10-16.
+# The real constructor and the lifecycle methods that call _stopTTS(): reset,
+# replayHistory, and _stopTurnActivity, which the pane's end and a dead stream
+# reach (the latter through _renderStreamStatus).  The player tests build their
+# pane from these so a field the constructor fails to initialise breaks them,
+# as it blanked live transcripts on 2026-10-16.
+# The phase table the stream core ships, so a phase added there is covered.
+_SYNC_JS = Path(__file__).resolve().parents[1] / "turnstone/shared_static/workstream_sync.js"
+_PHASES_SRC = (
+    "const "
+    + extract_braced(_SYNC_JS.read_text(encoding="utf-8"), "STREAM_STATUS_TEXT = Object.freeze({")
+    + ");"
+)
 _PANE_SRC = "\n".join(
     extract_braced(_SRC, sig)
     for sig in (
         "constructor(wsId, opts) {",
         "reset() {",
-        "disconnectSSE() {",
+        "_renderStreamStatus(phase) {",
+        "_stopTurnActivity() {",
+        "_resetLiveState() {",
         "replayHistory(messages) {",
         *_SIGS,
     )
@@ -180,13 +190,21 @@ function button() {
     setAttribute: (k, v) => { attrs[k] = v; },
   };
 }
-// Only what the real constructor, reset(), disconnectSSE() and replayHistory() reach for is
-// stubbed; every _tts* field comes from the constructor under test.
+// Only what the real constructor, reset(), the stream-status handler and replayHistory() reach
+// for is stubbed; every _tts* field comes from the constructor under test.
 let _paneCounter = 0;
 const INTERACTIVE_DEFAULT_HOST = {};
-const createHistoryHandoffRepair = () => ({});
 const createReasoningActivity = () => ({ finish() {} });
-const STALE_RETRY_BASE_MS = 0, STALE_RETRY_JITTER_MS = 0, DEGRADED_COOLDOWN_MAX_MS = 0, DEGRADED_COOLDOWN_BASE_MS = 0;
+const resetCompactionHolder = () => {};
+const StatusBar = { paintStreamPhase() {} };
+PHASES
+// The stream core is not under test: it keeps the handlers the constructor
+// registers, so a case can report a phase the way the core does.
+class WorkstreamSync {
+  constructor() { this.handlers = {}; this.destroyed = false; }
+  on(name, fn) { this.handlers[name] = fn; }
+  destroy() { this.destroyed = true; }
+}
 class Pane {
   PANE
   _createDOM() { this.inputEl = {}; this.attachments = { clearChips() {} }; }
@@ -194,7 +212,7 @@ class Pane {
   _reconcileSendDisabled() {}
   _stopRecording() {}
   showEmptyState() {}
-  _resetStreamingRefs() {}
+  _syncApprovalState() {}
   _clearAgentTracking() {}
 }
 const T = new Pane("ws", {});
@@ -612,7 +630,7 @@ def test_empty_bodies_yield_no_segments() -> None:
 
 
 def _play(body: str) -> Any:
-    return _run(_DOM + _PLAYER.replace("PANE", _PANE_SRC), body)
+    return _run(_DOM + _PLAYER.replace("PHASES", _PHASES_SRC).replace("PANE", _PANE_SRC), body)
 
 
 def test_clips_play_in_order_with_one_fetch_in_flight_and_a_pause_between() -> None:
@@ -947,15 +965,15 @@ console.log(JSON.stringify({ toasts: log.toasts, created: log.created, revoked: 
     assert out["active"] is None
 
 
-def test_real_pane_survives_reset_and_disconnect_before_any_playback() -> None:
-    """reset() and replayHistory() call _stopTTS() on every pane before any
-    playback.  Build the pane from the shipped constructor rather than a
-    pre-populated fake, so a pane that only creates its player on first play
-    (and so throws here) fails this test."""
+def test_real_pane_survives_reset_and_teardown_before_any_playback() -> None:
+    """reset(), _stopTurnActivity() and replayHistory() call _stopTTS() on every
+    pane before any playback.  Build the pane from the shipped constructor
+    rather than a pre-populated fake, so a pane that only creates its player on
+    first play (and so throws here) fails this test."""
     out = _play(
         """
 const had = T._ttsPlayer !== undefined && T._ttsPlayer !== null;
-T.reset(); T.disconnectSSE();
+T.reset(); T._stopTurnActivity();
 T.replayHistory([]);
 console.log(JSON.stringify({ had, active: T._ttsBtnActive, playing: T._ttsPlayer.isPlaying() }));
 """
@@ -1022,17 +1040,35 @@ const state = () => ({ playing: btn.cls.has("is-playing"), active: T._ttsBtnActi
 """
 
 
-def test_hiding_the_tab_does_not_stop_read_aloud() -> None:
-    """The visibility handler closes the stream with disconnectSSE(); listening
-    to a reply in another tab is the point of audio, so it must keep playing."""
+def test_no_stream_phase_short_of_dead_stops_read_aloud() -> None:
+    """The stream core pauses while the tab is hidden and redials on a drop;
+    listening to a reply in another tab is the point of audio, so it must keep
+    playing through every phase the core reports except the stream's end."""
     out = _play(
         _PLAYING
         + """
-T.disconnectSSE();
-console.log(JSON.stringify({ state: state(), toasts: log.toasts }));
+const phases = Object.keys(STREAM_STATUS_TEXT).filter((p) => p !== "dead");
+for (const phase of phases) T.sync.handlers.status(phase);
+console.log(JSON.stringify({ state: state(), toasts: log.toasts, phases }));
 """
     )
-    assert out == {"state": {"playing": True, "active": True, "paused": False}, "toasts": []}
+    assert out["state"] == {"playing": True, "active": True, "paused": False}
+    assert out["toasts"] == []
+    # The phases come from the shipped table, so this guards the slice itself.
+    assert {"paused", "reconnecting", "degraded", "live"} <= set(out["phases"])
+
+
+def test_a_dead_stream_stops_read_aloud() -> None:
+    """Nothing settles a turn once the stream is declared dead, so the pane
+    stops its voice I/O there as it does at its own end."""
+    out = _play(
+        _PLAYING
+        + """
+T.sync.handlers.status("dead");
+console.log(JSON.stringify(state()));
+"""
+    )
+    assert out == {"playing": False, "active": False, "paused": True}
 
 
 def test_a_history_rebuild_stops_read_aloud_before_the_button_is_detached() -> None:
@@ -1059,17 +1095,15 @@ console.log(JSON.stringify(state()));
 
 def test_destroy_stops_read_aloud() -> None:
     """destroy() is a closure in createInteractivePane, so its real source is
-    run against the real Pane: it was covered only through disconnectSSE(),
-    which no longer stops playback."""
+    run against the real Pane and its real _stopTurnActivity()."""
     destroy = strip_js_comments(extract_braced(_SRC, "    destroy() {"))
     out = _play(
         _PLAYING
         + """
-let active = true, connected = true, recoverTimer = null;
+let active = true, connected = true;
 const pane = T;
-pane._historyRepair = { clear() {} };
-pane._removeVisibilityHandler = () => {};
 pane._scrollFollow = { destroy() {} };
+pane._unregisterTranscriptScroller = null;
 pane.el = null;
 const ctl = {
 """

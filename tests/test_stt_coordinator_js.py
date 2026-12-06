@@ -90,10 +90,11 @@ _PRELUDE = "\n".join((TREE_DOM, MIC_DOM, MIC_STUBS, _MIC_MODULE, _STATE, _MIC_DE
 # Everything destroy() touches besides the player and the mic is inert here.
 # Each timer is declared by name so a new one added to destroy() fails loudly.
 _DESTROY_STUBS = """
-const closeStreamTransport = () => {}, historyRepair = { clear() {} }, histAttempts = new Map();
-let staleRetryTimer = null, cancelTimeoutId = null, forceTimeoutId = null, tasksRefreshTimer = null,
-  liveBadgeFlushTimer = null, pruneTimer = null, unmountTranscriptPresentation = null;
-const removeVisibilityHandler = () => {}, _childObserver = null, unregisterTranscriptScroller = () => {};
+const sync = { destroy() {} }, rootListeners = { abort() {} };
+function stopTurnActivity() {}
+let tasksRefreshTimer = null, liveBadgeFlushTimer = null, pruneTimer = null,
+  unmountTranscriptPresentation = null;
+const _childObserver = null, unregisterTranscriptScroller = () => {};
 const scrollFollow = { destroy() {} };
 """
 
