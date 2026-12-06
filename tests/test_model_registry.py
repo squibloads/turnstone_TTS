@@ -7429,6 +7429,7 @@ class TestOfferedAliases:
         keys = set(re.findall(r'aliasKey: "([^"]+)"', roles))
         assert keys - set(UTILITY_ROLE_SETTINGS) == {
             "coordinator.model_alias",
+            "coordinator.voice_model_alias",
             "model.task_alias",
             "channels.default_model_alias",
             "tools.web_fetch_alias",

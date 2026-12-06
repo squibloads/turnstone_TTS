@@ -14977,6 +14977,7 @@ _ROUTING_KEY_STOPS: dict[str, str] = {
     "model.default_alias": _STOPS_CREATES,
     "model.task_alias": "task_agent refuses its calls while model.task_alias names a missing model",
     "coordinator.model_alias": _STOPS_CREATES,
+    "coordinator.voice_model_alias": _STOPS_CREATES,
     "channels.default_model_alias": _STOPS_CREATES,
     "judge.model": _STOPS_JUDGE,
     "judge.output_guard_model": _STOPS_JUDGE,
