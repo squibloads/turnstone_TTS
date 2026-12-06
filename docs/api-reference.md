@@ -606,7 +606,8 @@ action required).
       "func_name": "bash",
       "approval_label": "bash",
       "needs_approval": false,
-      "error": null
+      "error": null,
+      "arguments": "{\"command\": \"ls -la\"}"
     }
   ]
 }
@@ -630,7 +631,8 @@ same time, so clients should echo the event's `cycle_id` (or one member
       "func_name": "bash",
       "approval_label": "bash",
       "needs_approval": true,
-      "error": null
+      "error": null,
+      "arguments": "{\"command\": \"rm -rf /tmp/build\"}"
     }
   ]
 }
@@ -665,6 +667,7 @@ Each item in `items` (shared by `tool_info` and `approve_request`):
 | `approval_label` | string      | Display label for the approval prompt            |
 | `needs_approval` | bool        | Whether this call requires explicit approval     |
 | `error`          | string/null | Error description if the call was malformed      |
+| `arguments`      | string      | The call's arguments exactly as the model wrote them (usually JSON, possibly malformed); the same text `/history` returns for the call. `header` and `preview` shorten long values. Not on the node's cluster-wide `approve_request`, where a verdict's `func_args` still carries the arguments cut at 16 KiB |
 
 **`tool_output_chunk`** -- incremental streaming output from a bash tool execution. Sent line-by-line as stdout is produced. The `call_id` identifies the specific tool invocation (multiple bash tools may run in parallel).
 
@@ -1460,16 +1463,21 @@ Creates a new workstream, subject to the configured
 The endpoint accepts **either** `application/json` (legacy shape) **or**
 `multipart/form-data` when you want to upload attachments at creation
 time.  Multipart requests carry one `meta` field containing the JSON body
-shown below plus zero-or-more `file` parts; each file is validated and
-reserved onto the new workstream's first turn before the dispatch worker
-runs, so queued multimodal turns cannot lose files to racing sends.  If
-validation fails the fresh workstream is rolled back so no published row or
-phantom create/close event leaks.  Validation stops at the first file it
+shown below plus zero-or-more `file` parts.  Every file is checked before the
+workstream is created, so a refused file leaves no row, takes no slot and
+publishes no create or close event.  The check stops at the first file it
 refuses, and the error starts with that file's name (`party.gif: GIF images
-are not supported. Use PNG, JPEG or WebP.`).  An image is stored as
+are not supported. Use PNG, JPEG or WebP.`).  The files are then staged for
+the new workstream: with `initial_message` they are resolved onto that first
+turn before the dispatch worker runs, and otherwise they wait for the next
+send.  An image is stored as
 `POST /v1/api/workstreams/{ws_id}/attachments` stores it, with any
 transparent areas filled in, and the response's `attachment_ids` name the
 stored copies.
+
+A create takes at most ten files. Each one is held to the cap for its kind,
+the same caps `POST /v1/api/workstreams/{ws_id}/attachments` applies, and
+together they may total at most **64 MiB** (`413` above that).
 
 **Request body:**
 
@@ -1492,7 +1500,7 @@ An absent or malformed JSON body returns `400`.
 | `required_node_id` | string/null | none | Require execution on this node. Omission inherits the fork source's requirement; a fresh direct create without it stays flexible. |
 | `skill`           | string        | `""`    | Skill name. Delivers its text as its own message after the system message and applies its session configuration. Returns 400 if missing/disabled; ignored for a fork because the source configuration is cloned. |
 | `persona`         | string        | `""`    | Persona slug; empty selects the kind's default. A fork keeps the source persona. |
-| `judge_model`     | string        | `""`    | Optional judge model alias                                     |
+| `judge_model`     | string        | `""`    | Optional judge model alias. One that can't be used is never replaced by another model: no LLM judges the workstream's tool calls until it can be |
 | `initial_message` | string        | `""`    | First user message to dispatch after publication               |
 | `ws_id`           | 32-hex string | generated | Caller-selected destination ID; required by the cluster multipart routing path |
 | `project_id`      | string/null   | none    | Project to attach. A fork always inherits the source's effective project. |
@@ -1675,7 +1683,7 @@ active interactive session on the addressed node. Through the console, prefix th
 `/node/{node_id}`. An inactive or rehomed session returns `409`; reopen the conversation
 before browsing again.
 
-Listing, preview, and content endpoints accept `root=workspace|data|tmp` (default `workspace`) and a `path`
+Listing, preview, content, and upload endpoints accept `root=workspace|data|tmp` (default `workspace`) and a `path`
 relative to that root. `workspace` uses `[tools] workspace_dir`, then
 `TURNSTONE_WORKSPACE`, then the server working directory. `data` and `tmp` select `/data`
 and `/tmp`. An unknown root returns `400`; a missing root returns `503`. Symlinks and
@@ -1707,9 +1715,19 @@ paths outside the browsable roots and symlinks below a root return `403`.
 
 Serve a supported file under the existing preview content security policy. HTML is
 sandboxed; `assets=1` permits remote images/styles. `probe=1` validates the file and
-returns a bodyless `204`. Text is transcoded to UTF-8. Unsupported content returns `415`;
-files exceeding their preview limit return `413` (text/Markdown 512 KiB, tables 2 MiB,
-HTML/images 4 MiB, PDFs 32 MiB).
+returns a bodyless `204`. Text is transcoded to UTF-8. Unsupported content returns `415`.
+Without `limit`, files exceeding their preview limit return `413` (text/Markdown 512 KiB,
+tables 2 MiB, HTML/images 4 MiB, PDFs 32 MiB).
+
+For text and Markdown, `limit` requests a prefix of 1 to 2,097,152 source bytes instead
+of a complete preview. Invalid limits return `400`; supplying `limit` for another kind
+returns `415`. The response includes `X-Preview-Truncated: true|false`,
+`X-Preview-Bytes` (source bytes shown), and `X-File-Size` (total source bytes). These
+headers are also present with `probe=1`. A prefix may end slightly before the requested
+limit to preserve a UTF-8 character boundary. Transcoding a legacy encoding can make
+the UTF-8 response larger than the source byte count. Increasing `limit` rereads the
+prefix from the current file; clients should replace their previous prefix, not append
+the response. Stored `open_preview` content retains its existing limits.
 
 #### `GET /v1/api/workstreams/{ws_id}/files/content`
 
@@ -1718,12 +1736,31 @@ and the original filename. Downloads are limited to 64 MiB (`413` above the limi
 independently of preview support or preview limits. File responses and successful
 listings use `Cache-Control: private, no-store`.
 
+#### `POST /v1/api/workstreams/{ws_id}/files/upload`
+
+Upload original bytes to an existing directory. This additionally requires `files.write`
+permission; the built-in admin and operator roles receive it, and role overrides can
+revoke it independently of browsing. Send the file as the raw `application/octet-stream`
+request body, with `path` naming the destination directory (empty for the root) and
+`name` naming a single file, without directory separators. Empty files are allowed;
+the maximum is 64 MiB per file (`413` above the limit). Both the node and console proxy
+enforce the limit while receiving bytes. The console forwards the body as a stream,
+and the node writes it into private staging without buffering the complete file in memory.
+
+The file becomes visible only after the upload is complete. A successful request returns
+`201` with the selected `root_id`, created root-relative `path`, original `name`, and byte
+`size`. An existing file, directory, or symlink with that name returns `409` with
+`code: "file_exists"` and is never replaced. An inactive workstream returns `409` with
+`code: "workstream_inactive"`; reopen the conversation before retrying. Invalid names
+return `400`. Uploads do not create directories, add conversation
+attachments, or invoke the model. Submit multiple files as separate requests.
+
 ---
 
 ### `POST /v1/api/workstreams/{ws_id}/attachments`
 
-Upload an image or text document and attach it to the caller's next user
-turn on this workstream.
+Upload an image, PDF, audio file or text document and attach it to the
+caller's next user turn on this workstream.
 
 - Images (png/jpeg/webp) are capped at **4 MiB** and validated via
   magic-byte sniff on upload. GIF is refused, since vision providers do not
@@ -1738,14 +1775,17 @@ turn on this workstream.
   lossless WebP stays lossless. An image over 8.4 megapixels, an animated
   image, a colour-keyed PNG that isn't 8-bit, and one that would grow past the
   cap are stored as uploaded.
+- PDFs are capped at **32 MiB** and recognised by their `%PDF-` header.
+- Audio (WAV, MP3, AAC, OGG, FLAC, M4A or WebM, recognised by its magic
+  bytes) is capped at **25 MiB**.
 - Text documents (any `text/*` MIME, allow-listed application MIMEs, or
   known text extensions) are capped at **512 KiB** and must be UTF-8.
-- Per-(workstream, user) pending cap is **10** attachments.
 
-The attachment moves through three states: `pending → reserved →
-consumed`.  Reservation tokens are threaded through
-`POST /v1/api/workstreams/{ws_id}/send` so a queued multimodal turn cannot lose its file to
-an overlapping send.
+An upload waits in the node's memory until a send attaches it (`attachment_ids`
+on `POST /v1/api/workstreams/{ws_id}/send`, or every staged upload when that
+field is omitted), and only then is it stored. An unsent upload expires after an
+hour and is lost if the node restarts; when unsent uploads pass the node's total
+size ceiling, the oldest are dropped first.
 
 Ownership failures are masked as `404` so non-owners cannot enumerate
 workstream existence.
@@ -2816,10 +2856,15 @@ appears only as `scheme://host:port`. `tls_skip_verify` comes first, as `true`, 
 server that skips verification, and as `false` on the edit that turns it off.
 
 Each server's `status` maps a node id (and `console`, for the console's own connection) to that
-connection's state. `has_error` is true while the last connect failed, and `error` says why. A
-server from a node's configuration file has no row: it is listed with `source: "config"` and the
-transport its nodes report, and with placeholders for its other settings, such as an empty
-`command` and `url` and a `tls_skip_verify` of `false`.
+connection's state. `has_error` is true while the last connect failed, and `error` says why.
+`skipped_tools` lists the tools the server lists but its catalog leaves out, because their input
+schema is not valid JSON Schema: models are not offered them. Each is a `{name, reason}` object
+whose `reason` names the schema field that is wrong and what is wrong with it, never the field's
+value, for example `inputSchema.properties.Offset.type is not one of ['array', 'boolean',
+'integer', 'null', 'number', 'object', 'string'] (2 more errors)`. A server from a node's
+configuration file has no row: it is listed with `source: "config"` and the transport its nodes
+report, and with placeholders for its other settings, such as an empty `command` and `url` and a
+`tls_skip_verify` of `false`.
 
 #### Test connection
 
@@ -2857,6 +2902,7 @@ rest of the URL; a header holding a `secret://` reference is recorded by name wi
 {
   "ok": false,
   "tools": [],
+  "skipped_tools": [],
   "resources": 0,
   "prompts": 0,
   "error": "HTTP 401 Unauthorized: the server requires authorization",
@@ -2865,7 +2911,9 @@ rest of the URL; a header holding a `secret://` reference is recorded by name wi
 }
 ```
 
-On success `ok` is true, `tools` holds the tool names, and `error`, `kind` and `status` are null.
+On success `ok` is true, `tools` holds the names of the tools a save would publish,
+`skipped_tools` the tools it would leave out (as a server's `status` lists them), and `error`,
+`kind` and `status` are null.
 `kind` says what to check: `unreachable` (host or port), `tls` (certificate or scheme), `http`
 (URL path, credentials or the server's sessions, with the HTTP `status`), `timeout` (no answer
 within the connect timeout), `not_mcp` (the URL answers with something else, such as a web page

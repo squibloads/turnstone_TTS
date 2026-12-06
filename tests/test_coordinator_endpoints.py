@@ -69,6 +69,7 @@ from turnstone.core.session_routes import (
     make_create_handler,
     make_dequeue_handler,
     make_detail_handler,
+    make_events_handler,
     make_export_handler,
     make_history_handler,
     make_list_handler,
@@ -139,6 +140,8 @@ _coord_endpoint_config = SessionEndpointConfig(
     list_kind=WorkstreamKind.COORDINATOR,
     # As the console wires it (#1359).
     model_wording=COORDINATOR_MODEL_WORDING,
+    # As the console wires it: a writer's stream resumes a coordinator live at restart.
+    events_resume_live=True,
 )
 
 
@@ -224,6 +227,7 @@ def _make_client(
                     _coord_endpoint_config,
                     audit_emit=_audit_close_coordinator,
                     supports_close_reason=False,
+                    close_unloaded_rows=True,
                 ),
                 methods=["POST"],
             ),
@@ -248,6 +252,11 @@ def _make_client(
             Route(
                 "/v1/api/workstreams/{ws_id}/history",
                 make_history_handler(_coord_endpoint_config),
+                methods=["GET"],
+            ),
+            Route(
+                "/v1/api/workstreams/{ws_id}/events",
+                make_events_handler(_coord_endpoint_config),
                 methods=["GET"],
             ),
             Route(
@@ -950,19 +959,60 @@ def test_create_with_multipart_attachments_and_initial_message_resolves(storage)
         _reg._storage = _old_storage
 
 
-def test_create_attachment_failure_no_phantom_create_close_pair(storage):
-    """Regression for the ``defer_emit_created`` follow-up — when a
-    multipart create rolls back on attachment validation failure,
-    the cluster collector sees zero events: no phantom
-    ``ws_created``, no orphan ``ws_closed``. Pre-fix, coord's
-    ``mgr.create`` fired ``emit_created`` synchronously and the
-    rollback path called ``mgr.close`` which fired ``emit_closed``,
-    surfacing a quick create→close pair on the cluster events
-    stream."""
+def test_create_attachment_failure_no_phantom_create_close_pair(storage, monkeypatch):
+    """A coordinator create whose files fail to stage after ``mgr.create`` is rolled back unseen.
+
+    The create's lifecycle events wait until it commits (``defer_emit_created``), so the rollback
+    discards it without the cluster collector seeing a ``ws_created`` or an orphan ``ws_closed``,
+    and the manager keeps no slot for it.
+    """
+    from turnstone.core import attachments
+
+    def fail_staging(classified, ws_id, user_id):
+        raise RuntimeError("staging failed")
+
+    monkeypatch.setattr(attachments, "stage_classified_files", fail_staging)
     mgr = _build_mgr(storage)
     # Pull the collector MagicMock out of the adapter so we can
     # introspect call counts after the failed create.
     coord_collector = mgr._adapter._collector  # type: ignore[attr-defined]
+    client = _make_client(
+        storage, coord_mgr=mgr, registry=_fake_registry(), raise_server_exceptions=False
+    )
+
+    import turnstone.core.storage._registry as _reg
+
+    _old_storage = _reg._storage
+    _reg._storage = storage
+    try:
+        resp = client.post(
+            "/v1/api/workstreams/new",
+            data={"meta": '{"name": "rollback-target"}'},
+            files={"file": ("notes.md", b"# notes\n", "text/markdown")},
+            headers=_COORD_HEADERS,
+        )
+        assert resp.status_code == 500, resp.text
+        # The rollback discarded the slot.
+        assert mgr.count == 0
+        # ``MagicMock`` records every method call, so no calls to these is the check.
+        assert coord_collector.emit_console_ws_created.call_count == 0
+        assert coord_collector.emit_console_ws_closed.call_count == 0
+    finally:
+        _reg._storage = _old_storage
+
+
+def test_create_refuses_an_empty_file_before_creating(storage, monkeypatch):
+    """A refused file stops a coordinator create before ``mgr.create``: no slot, no events."""
+    mgr = _build_mgr(storage)
+    coord_collector = mgr._adapter._collector  # type: ignore[attr-defined]
+    creates: list[str] = []
+    real_create = mgr.create
+
+    def counting_create(*args, **kwargs):
+        creates.append(kwargs.get("name", ""))
+        return real_create(*args, **kwargs)
+
+    monkeypatch.setattr(mgr, "create", counting_create)
     client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
 
     import turnstone.core.storage._registry as _reg
@@ -970,22 +1020,16 @@ def test_create_attachment_failure_no_phantom_create_close_pair(storage):
     _old_storage = _reg._storage
     _reg._storage = storage
     try:
-        # Empty file body → ``validate_and_save_uploaded_files``
-        # returns the 400 "Empty file" path which the lifted body
-        # surfaces directly. The rollback path runs after.
         resp = client.post(
             "/v1/api/workstreams/new",
-            data={"meta": '{"name": "rollback-target"}'},
+            data={"meta": '{"name": "refused"}'},
             files={"file": ("blank.bin", b"", "application/octet-stream")},
             headers=_COORD_HEADERS,
         )
         assert resp.status_code == 400, resp.text
-        # Manager is empty — slot was discarded.
+        assert resp.json()["error"] == "blank.bin: Empty file"
+        assert creates == []
         assert mgr.count == 0
-        # The collector saw NEITHER create nor close events for any
-        # ws_id. ``MagicMock`` records every method call, so an empty
-        # list of calls to these specific methods is the regression
-        # check.
         assert coord_collector.emit_console_ws_created.call_count == 0
         assert coord_collector.emit_console_ws_closed.call_count == 0
     finally:
@@ -2740,13 +2784,16 @@ def test_coord_events_replay_yields_only_connected_when_no_pending():
 
 
 def test_coord_events_returns_404_on_missing_ws(storage):
-    """Cross-kind / missing ws_id surfaces as 404 with
-    ``cfg.not_found_label`` ("coordinator not found") via the lifted
-    body's ``mgr.get`` None-return contract."""
+    """A missing ws_id surfaces as 404 with ``cfg.not_found_label``
+    ("coordinator not found"), even for a writer on a mount that resumes
+    live coordinators: the tenant check refuses it before any open. The
+    body pins that the handler answered, not an unmatched route."""
     mgr = _build_mgr(storage)
     client = _make_client(storage, coord_mgr=mgr, registry=_fake_registry())
     resp = client.get("/v1/api/workstreams/nonexistent-id/events", headers=_COORD_HEADERS)
     assert resp.status_code == 404
+    assert resp.json() == {"error": "coordinator not found"}
+    assert mgr.get("nonexistent-id") is None
 
 
 # ---------------------------------------------------------------------------
@@ -2799,7 +2846,7 @@ def test_open_rehydrates_when_not_in_memory(storage, monkeypatch):
     assert "already_loaded" not in body
     # The open takes a single positional arg now — no per-caller
     # ownership / admin plumbing.
-    mgr.open_with_outcome.assert_called_once_with("coord-rehy")
+    mgr.open_with_outcome.assert_called_once_with("coord-rehy", refuse_closed=False)
 
 
 def test_open_returns_404_when_unknown_ws_id(storage, monkeypatch):

@@ -336,59 +336,88 @@ Fetch a web page or PDF and extract specific information from it.
 | `url`      | string | yes      | The URL to fetch (must start with `http://` or `https://`). |
 | `question` | string | yes      | What to extract or answer from the page or PDF. |
 
-- **What it does**: Fetches the URL and uses the LLM to answer the question from
-  the fetched content. HTML is stripped to plain text. A PNG, JPEG, GIF or WebP
-  image, or other binary content that isn't a PDF (a NUL character among the
-  first 8,192 characters of its decoded text), is refused with an error giving
-  its size and, if known, its type; nothing is extracted. A response whose bytes
-  begin with PDF magic uses the attachment PDF ladder: native document input
-  when the active model supports it, ordered page images for a vision model,
-  configured perception, then local text extraction. If none can read the PDF,
-  the tool returns an explicit error instead of asking the model to infer from
-  an empty document. Local PDF rendering and text extraction run in a one-shot
-  child under memory, CPU, wall-time, and output limits; exceeding that shared
-  attachment safety envelope fails the fetch explicitly, and so does a host that
-  can't run that child. Decoded HTML/plain text and locally extracted PDF text
-  use at most half the active model lane's calibrated context after prompt,
-  response, and safety reserves; the final request is checked again before
-  provider I/O. If no document allowance remains, the tool returns an error
-  instead of invoking extraction without source content. The fixed worker output
-  envelope is an additional PDF-only host-safety ceiling. Rasterization supplies
-  at most ten pages and explicitly tells the model when later pages were
-  omitted; that notice survives the perception cache. Fetched PDFs are
-  request-local and are not added to conversation history or attachment storage.
-  Every hop, the URL itself included, is SSRF-screened before it is requested,
-  and a hostname is looked up only once its call is approved, so a denied call
-  makes no DNS query. Private/internal addresses are refused by default; enable
-  `tools.allow_private_network` (console Settings → Tools) to make them
-  approvable for self-hosted setups whose services live on the local network.
-  The approval prompt marks such requests. A private IP address is marked from
-  the first request; a hostname is marked after an executed request has found
-  it private, which refuses that request and asks the model to repeat the
-  call, so the repeat is approved as a private-network request. Task agents
+- **What it does**: Fetches the URL and has a model answer the question from
+  the fetched content. HTML becomes plain text that keeps each link as
+  `[text](url)`, its target resolved to an absolute URL against the address the
+  page was served from (after any redirects, without credentials) or against its
+  `<base href>`; a link to a named place in the page reads `[text](#fragment)`.
+  A link keeps only its text when its target could mislead: when it leads to the
+  page itself, to anything but an http, https or mailto URL, or to a target over
+  2,048 characters; when a browser would refuse or resolve its href differently
+  (a backslash, three slashes, an empty host, a bad port); and, after a note
+  saying so, once the page's links have used up the resolution work one fetch
+  allows, unless the same href was resolved earlier. Title and textarea content
+  is text, and the conversion stops once its text passes 10,485,760 characters,
+  saying where it stopped. Both the page and the PDF extraction model are told
+  to treat the source as untrusted, to give each URL exactly as the content has
+  it, resolving a relative one against the page URL (the address after
+  redirects, with the requested fragment), and never to invent one. A PNG, JPEG,
+  GIF or WebP image, or other binary content that isn't a PDF (a NUL character
+  among the first 8,192 characters of its decoded text), is refused with an
+  error giving its size and, if known, its type; nothing is extracted. A
+  response whose bytes begin with PDF magic uses the attachment PDF ladder:
+  native document input when the reading model supports it, ordered page images
+  for a vision model, configured perception, then local text extraction. If none
+  can read the PDF, the tool returns an explicit error instead of asking the
+  model to infer from an empty document. Local PDF rendering and text extraction
+  run in a one-shot child under memory, CPU, wall-time, and output limits;
+  exceeding that shared attachment safety envelope fails the fetch explicitly,
+  and so does a host that can't run that child. Decoded HTML/plain text and
+  locally extracted PDF text use at most half the reading model's calibrated
+  context after prompt, response, and safety reserves; the final request is
+  checked again before provider I/O. If no document allowance remains, the tool
+  returns an error instead of invoking extraction without source content. The
+  fixed worker output envelope is an additional PDF-only host-safety ceiling.
+  Rasterization supplies at most ten pages and explicitly tells the model when
+  later pages were omitted; that notice survives the perception cache. Fetched
+  PDFs are request-local and are not added to conversation history or attachment
+  storage. Every hop, the URL itself included, is SSRF-screened before it is
+  requested, and a hostname is looked up only once its call is approved, so a
+  denied call makes no DNS query. Private/internal addresses are refused by
+  default; enable `tools.allow_private_network` (console Settings → Tools) to
+  make them approvable for self-hosted setups whose services live on the local
+  network. The approval prompt marks such requests. A private IP address is
+  marked from the first request; a hostname is marked after an executed request
+  has found it private, which refuses that request and asks the model to repeat
+  the call, so the repeat is approved as a private-network request. Task agents
   also send these tagged requests through the approval gate, including its
   configured approval policies. If a remembered hostname no longer resolves
-  wholly private, that request is refused and its private tag is forgotten;
-  a now-public hostname can be retried as an ordinary request. A public site
-  redirecting into private space is refused regardless. Cloud metadata
-  endpoints and link-local, multicast and reserved addresses are refused even
-  with the opt-in enabled, including as a redirect target from a private address
-  you approved. An address is judged by what it actually reaches, so an IPv6
+  wholly private, that request is refused and its private tag is forgotten; a
+  now-public hostname can be retried as an ordinary request. A public site
+  redirecting into private space is refused regardless. Cloud metadata endpoints
+  and link-local, multicast and reserved addresses are refused even with the
+  opt-in enabled, including as a redirect target from a private address you
+  approved. An address is judged by what it actually reaches, so an IPv6
   transition address (NAT64, 6to4, Teredo) wrapping an internal IPv4 is treated
-  as an internal destination. A local-use NAT64 wrapper in `64:ff9b:1::/48`
-  is refused when any valid layout decodes into a refused range, even if its
-  actual IPv4 destination is public; the private-network opt-in cannot restore
-  access. The standard `64:ff9b::/96` DNS64 prefix still admits public IPv4
-  destinations. Each hop connects only to the addresses returned by its
-  screen, without another hostname lookup. The original hostname is kept for
-  HTTP routing, TLS SNI, and certificate verification. Certificates are
-  verified against the operating system's trust store; `SSL_CERT_FILE` or
-  `SSL_CERT_DIR` replaces it with a custom CA bundle for the whole process, so
-  that bundle must also hold any public roots other connections need. A
-  redirect gets a fresh screen and connection. Requests routed through
-  `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY` are refused because a proxy could
-  resolve the destination independently. Hosts excluded by `NO_PROXY` can
-  connect directly.
+  as an internal destination. A local-use NAT64 wrapper in `64:ff9b:1::/48` is
+  refused when any valid layout decodes into a refused range, even if its actual
+  IPv4 destination is public; the private-network opt-in cannot restore access.
+  The standard `64:ff9b::/96` DNS64 prefix still admits public IPv4
+  destinations. Each hop connects only to the addresses returned by its screen,
+  without another hostname lookup. The original hostname is kept for HTTP
+  routing, TLS SNI, and certificate verification. Certificates are verified
+  against the operating system's trust store; `SSL_CERT_FILE` or `SSL_CERT_DIR`
+  replaces it with a custom CA bundle for the whole process, so that bundle must
+  also hold any public roots other connections need. A redirect gets a fresh
+  screen and connection. Requests routed through `HTTP_PROXY`, `HTTPS_PROXY`, or
+  `ALL_PROXY` are refused because a proxy could resolve the destination
+  independently. Hosts excluded by `NO_PROXY` can connect directly.
+- **Which model reads the page**: The alias set in `tools.web_fetch_alias`
+  (console **Models → Roles → Web fetch**), in conversations and task agents
+  alike. When it's empty, the model that called web_fetch reads: the session's
+  model, or the task agent's model at the effort its own turns use. A set alias
+  reads with its own settings, even when it is the session's alias. While it
+  can't be used (it isn't loaded, or its client can't be built), web_fetch
+  refuses the call before asking for approval, and it never reads with another
+  model instead. The reading model sees the raw, untrusted page and only its
+  answer reaches the conversation, so it is the one that has to ignore
+  instructions planted in a page; smaller models do that less reliably. The
+  output guard checks that answer by pattern, and with its LLM stage only when
+  `judge.output_guard_llm` is on (off by default). The page and the question go
+  to the reading model whatever model the conversation runs on: with the setting
+  pointing at a hosted model, a conversation on a local model sends its fetches
+  there, and with the setting empty, so does a task agent running on a hosted
+  model.
 - **Request headers**: Every request, redirects included, identifies as
   `User-Agent: turnstone/1.0` and prefers HTML and English (`Accept`,
   `Accept-Language`). As in browsers, requests to https URLs and loopback hosts
@@ -516,18 +545,83 @@ Show the user rich content in a preview pane beside the conversation.
 
 ---
 
-## Agent
+## Sub-agents
 
-The tool name uses the `_agent` suffix — bare `task` collides with
-chat-template channel names on some local models.
+Delegate general-purpose tasks to autonomous sub-agents.
+
+### spawn_batch
+
+| Parameter  | Type   | Required | Description |
+|------------|--------|----------|-------------|
+| `children` | array  | yes      | Up to 10 child specs. Each spec mirrors spawn_workstream args. An empty `initial_message` creates an idle child that waits for send_to_workstream. |
+
+- **What it does**: Create up to 10 child workstreams in one call. The children
+  are created concurrently, so their creation order can differ from the input
+  order. Returns `{results: {idx: {child_ws_id, name, node_id}}, denied: [{idx, reason}]}`
+  — `results` keyed by stringified input-array index, `denied` collects
+  per-item validation / spawn failures. A `results` row for a child created
+  without its initial message adds `initial_message_status` and a
+  `note`: `queue_full` means the node had no room for the message, so send it
+  with send_to_workstream; `refused_closed` means the child was closed while it
+  was being created, so spawn it again if you still need it. Collect the
+  `child_ws_id` values and pass them as a list to
+  `wait_for_workstream(ws_ids=[...], mode='all')` to synthesise the N outputs
+  once every child has finished. For >10 children make multiple calls (the
+  batch hard-errors rather than truncating). Lifecycle state at spawn isn't
+  returned — call inspect_workstream if you need it.
+- **Auto-approve**: No -- requires user confirmation.
+- **Agent availability**: Coordinator only.
+
+---
+
+### spawn_workstream
+
+| Parameter         | Type   | Required | Description |
+|-------------------|--------|----------|-------------|
+| `initial_message` | string | no       | First user message to dispatch to the new workstream. If empty, the workstream is created idle and waits for send_to_workstream. |
+| `skill`           | string | no       | Skill name to apply to the new workstream. |
+| `name`            | string | no       | Display name for the new workstream. Auto-generated when empty. |
+| `model`           | string | no       | Model alias for the new workstream. Normally omitted by a coordinator unless explicitly requested by the user. |
+| `target_node`     | string | no       | A node_id. Execution stays bound to this identity after close, timeout, or restart. An unavailable node fails without fallback. Omit for flexible placement; select a node when its local files, devices, or environment are required. |
+| `project`         | string | no       | The project_id to attach the child to, overriding the project it would otherwise inherit from this coordinator. Omit to inherit the coordinator's project (the common case). The child only gains project access if its owning user can access the project. |
+| `persona`         | string | no       | Persona name for the child (children are always interactive-kind, so the persona must apply to interactive workstreams). The persona is resolved and snapshotted at spawn time. Omit for the interactive default persona — the child never inherits this coordinator's persona. |
+
+- **What it does**: Create a new child workstream, optionally dispatching an
+  initial message. Kick off a focused sub-task on a different skill or node
+  while the coordinator stays in charge. The child runs independently — drive
+  it with send_to_workstream / inspect_workstream / close_workstream. Returns
+  `{child_ws_id, name, node_id, routing_strategy}` — pass `child_ws_id` into
+  `wait_for_workstream(ws_ids=[...])` and the other `ws_id`-taking tools. When
+  the child was created without its initial message, the result adds
+  `initial_message_status` and a `note`: `queue_full` means the node had no
+  room for the message, so send it with send_to_workstream; `refused_closed`
+  means the child was closed while it was being created, so spawn it again if
+  you still need it. For this tool, `routing_strategy` is `rendezvous`
+  (default placement on the live-node set) or `target_node` (an explicit
+  execution requirement). An explicit target remains required after close or
+  restart; unavailable targets do not fall back. Automatic placement remains
+  flexible. The returned `node_id` describes placement at creation, not an
+  exclusive ownership lease. Don't cache `node_id` for long-running callbacks
+  — re-read with inspect_workstream. Lifecycle state (idle / running / etc.)
+  is not in this response — read it via inspect_workstream.
+- **Auto-approve**: No -- requires user confirmation.
+- **Agent availability**: Coordinator only.
+
+---
 
 ### task_agent
 
 Delegate a general-purpose task to an autonomous sub-agent.
 
+The tool name uses the `_agent` suffix — bare `task` collides with
+chat-template channel names on some local models.
+
 | Parameter | Type   | Required | Description |
 |-----------|--------|----------|-------------|
 | `prompt`  | string | yes      | Complete task description for the sub-agent. |
+| `skill`   | string | no       | Skill name providing capability and procedure (reference material) the sub-agent applies to the task — NOT its identity. Use `skills(action='find', query='...')` to discover available names. An empty value is acceptable and yields a competent general-purpose task helper. |
+| `persona` | string | no       | Persona name setting the sub-agent's identity (base system prompt), resolved against interactive-kind personas. Omit for the default autonomous task-agent identity. |
+| `model`   | string | no       | Model alias to run this task agent on. Omit to use the current session model. (No alternative aliases configured in this session. |
 
 - **What it does**: Spawns a sub-agent that inherits the production
   `TASK_AGENT_TOOLS` set (read, write, edit, search, bash, and web tools). The
@@ -894,6 +988,22 @@ MCP-compatible service.
 
 3. **Schema conversion**: Each MCP tool's `inputSchema` is converted to OpenAI
    function-calling format. The tool name is prefixed: `mcp__{server}__{tool}`.
+   A tool whose `inputSchema` is not valid JSON Schema is left out of the catalog, for
+   every model, including models that would have accepted it: providers that check
+   tool schemas refuse a whole request when one is invalid, so the tool would fail
+   every request that offers it (with tool search, every request after a search loads
+   it). The schema is checked against the metaschema of the dialect its `$schema`
+   names when that is draft-06, draft-07, 2019-09 or 2020-12 (under either URI
+   scheme), and against 2020-12 otherwise. Only its structure is checked: a `pattern`
+   is not compiled, since JSON Schema patterns follow ECMA-262 syntax rather than
+   Python's. A schema holding NaN or an infinity, which no JSON request can carry, is
+   left out too. Rules a provider adds beyond JSON Schema are not checked: a provider
+   that refuses, say, an array schema without `items` still refuses requests that
+   offer such a tool. The server's other tools are published as usual. Its status
+   lists each tool left out with the schema field that is wrong (`skipped_tools`,
+   shown in the admin console's MCP Servers tab), and a warning in the log names them
+   when a catalog first leaves them out and whenever they change (once for each user's
+   catalog of a per-user server).
 
 4. **Merging**: MCP tools are appended after the role's built-in tools via
    `merge_mcp_tools()`. Built-in tools appear first, giving them natural LLM priority.
