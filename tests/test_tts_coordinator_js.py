@@ -242,10 +242,11 @@ console.log(JSON.stringify({ first, stopped, switched, paused: log.audios.map((x
 # Everything destroy() touches besides the player is inert here.  Each timer is
 # declared by name so a new one added to destroy() fails this harness loudly.
 _DESTROY_STUBS = """
-const closeStreamTransport = () => {}, historyRepair = { clear() {} }, histAttempts = new Map();
-let staleRetryTimer = null, cancelTimeoutId = null, forceTimeoutId = null, tasksRefreshTimer = null,
-  liveBadgeFlushTimer = null, pruneTimer = null, unmountTranscriptPresentation = null;
-const removeVisibilityHandler = () => {}, _childObserver = null, unregisterTranscriptScroller = () => {};
+const sync = { destroy() {} }, rootListeners = { abort() {} };
+function stopTurnActivity() {}
+let tasksRefreshTimer = null, liveBadgeFlushTimer = null, pruneTimer = null,
+  unmountTranscriptPresentation = null;
+const _childObserver = null, unregisterTranscriptScroller = () => {};
 const scrollFollow = { destroy() {} };
 """
 
@@ -272,23 +273,28 @@ def _body(sig: str) -> str:
 
 
 def test_a_history_rebuild_stops_playback_before_it_detaches_the_speaker() -> None:
-    body = _body("  async function refetchHistory(seedCursor = false) {")
+    # renderHistory is the one place the column is wiped.  Whether a render
+    # happens at all is the sync core's decision (a skipped render keeps the
+    # column, and so keeps playing), so the stop sits with the wipe.
+    body = _body("  function renderHistory(messages) {")
     assert "ttsPlayer.stop()" in body
-    stop = body.index("ttsPlayer.stop()")
-    # After the render-time supersession gate (a skipped render keeps the column,
-    # and so keeps playing) and immediately before the wipe.
-    assert body.index("if (currentAssistantEl || currentReasoningEl) return;") < stop
-    assert stop < body.index("messagesEl.replaceChildren()")
+    assert body.index("ttsPlayer.stop()") < body.index("messagesEl.replaceChildren()")
+    assert body.count("messagesEl.replaceChildren()") == 1
 
 
 def test_an_sse_reconnect_does_not_stop_playback() -> None:
+    # The stream and its recovery are the sync core's, which has no player; the
+    # pane hears about a redial only through these, and none of them stops it.
     for sig in (
-        "  function closeStreamTransport() {",
-        "  function connectSSE() {",
-        "  function suspendStream() {",
+        "  function renderStreamStatus(phase) {",
+        "  function stopTurnActivity() {",
+        "  function resetLiveState() {",
+        "  function refreshSidebarAfterGap() {",
         "  function onLogin() {",
     ):
         assert "ttsPlayer" not in _body(sig), sig
+    core = (_STATIC / "shared_static/workstream_sync.js").read_text(encoding="utf-8")
+    assert "ttsplayer" not in core.lower()
 
 
 def test_voice_roles_come_from_the_console_and_the_player_uses_its_base() -> None:
