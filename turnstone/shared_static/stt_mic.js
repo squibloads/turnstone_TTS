@@ -17,7 +17,7 @@
 //  ES module.  House style: programmatic DOM, NO innerHTML.
 // ===========================================================================
 
-import { authFetch } from "./auth.js";
+import { authFetch } from "./auth_bridge.js";
 import { showToast } from "./toast.js";
 import { makeAnnouncer } from "./utils.js";
 
