@@ -13,7 +13,11 @@
 // never innerHTML.  Builders return a detached element and let the caller append
 // + scroll, so they stay pane- and transport-agnostic.
 
-import { redactCredentials } from "./redact_credentials.js";
+import {
+  privateKeyBeginIndex,
+  redactCredentials,
+  redactNamedValue,
+} from "./redact_credentials.js";
 
 // ANSI / CSI escape stripper — a tool that emits control sequences (bash through
 // MCP, or a child node) must land as readable text in the result block.
@@ -24,6 +28,33 @@ export function stripAnsi(s) {
     /\x1b(?:\[[0-9;?]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[()#][A-Za-z0-9]|.)/g,
     "",
   );
+}
+
+// Control characters in the model's own words (a command, a preview, the full
+// call), shown rather than stripped: an escape sequence or carriage return
+// could otherwise hide what follows it from the reader while a shell still
+// runs it.  Each becomes its Control Pictures symbol (ESC shows as U+241B);
+// line feed and tab stay as they are.  Tool output goes through stripAnsi.
+// The terminal client's show_controls (turnstone/ui/colors.py) shows the same
+// symbols, C1 controls as well, which some terminals act on, and lone
+// surrogates as U+FFFD, as a browser shows them anyway.
+function _showControls(text) {
+  return text.replace(
+    // eslint-disable-next-line no-control-regex
+    /[\x00-\x08\x0b-\x1f\x7f]/g,
+    (c) =>
+      String.fromCharCode(c === "\x7f" ? 0x2421 : 0x2400 + c.charCodeAt(0)),
+  );
+}
+
+// A call's text as the cards show it (its command line, preview or approval
+// block): credentials redacted, then the model's control characters shown.
+// `redacted` says whether redaction changed it, so a bash card can say part
+// of its command is hidden.
+export function convShownText(text) {
+  const raw = String(text == null ? "" : text);
+  const hidden = redactCredentials(raw);
+  return { text: _showControls(hidden), redacted: hidden !== raw };
 }
 
 // Structured `.msg.watch-result` card for a `watch_triggered` operator-context
@@ -627,6 +658,15 @@ function _batchHasProtectedFocus(batch) {
   return !head || !head.contains(active);
 }
 
+// A full call or result someone opened to read: an automatic fold would hide
+// it, so the fold skips this batch, as it does for focused detail.  Closing it
+// later does not fold the batch; the reader can fold it by hand.
+function _batchHasOpenDetail(batch) {
+  return !!batch.querySelector(
+    '.conv-row[data-full-call="open"], [data-expanded="true"]',
+  );
+}
+
 // Focus a non-interactive element without pre-selecting an answer: a
 // temporary tabindex, so the element takes focus (and a visible ring)
 // while Space and Enter stay unarmed on any action button or link inside
@@ -723,7 +763,13 @@ export function setConvBatchExpanded(batch, expanded, options) {
   }
   const playing = _playingBatchMedia(batch);
   if (!expanded && !options.manual) {
-    if (_batchHasProtectedFocus(batch) || playing.length) return false;
+    if (
+      _batchHasProtectedFocus(batch) ||
+      playing.length ||
+      _batchHasOpenDetail(batch)
+    ) {
+      return false;
+    }
   }
   if (!expanded && options.manual) {
     for (const media of playing) {
@@ -869,13 +915,18 @@ export function buildConvRow(item, opts) {
     name.appendChild(auto);
   }
   call.appendChild(name);
+  let redactedCommand = false;
   if (opts.argsText) {
     const args = document.createElement("span");
     args.className = "conv-row-args";
-    args.textContent = redactCredentials(opts.argsText);
+    const shown = convShownText(opts.argsText);
+    redactedCommand = shown.redacted && item.func_name === "bash";
+    args.textContent = shown.text;
     call.appendChild(args);
   }
   row.appendChild(call);
+  // A bash card's summary is its command: say when redaction changed it.
+  if (redactedCommand) row.appendChild(_redactionNote("command"));
   return row;
 }
 
@@ -885,19 +936,25 @@ export function buildConvRow(item, opts) {
 export function buildConvCmd(item) {
   item = item || {};
   const frag = document.createDocumentFragment();
-  const headerText = stripAnsi(item.header || "");
+  // The server sends the header and preview as plain text: a control
+  // character in them is the model's, and shows.
+  const headerText = String(item.header || "");
   const cleaned = headerText.replace(/^[^\s]+\s+\w+:\s*/, "");
   const cmdText = cleaned || headerText;
+  let redacted = false;
   if (cmdText) {
     const cmd = document.createElement("div");
     cmd.className = "conv-row-cmd";
+    const shown = convShownText(cmdText);
+    if (shown.redacted) redacted = true;
+    const shownCmd = shown.text;
     if (item.func_name === "bash") {
       const dollar = document.createElement("span");
       dollar.className = "conv-row-cmd-dollar";
       dollar.textContent = "$ ";
-      cmd.append(dollar, redactCredentials(cmdText));
+      cmd.append(dollar, shownCmd);
     } else {
-      cmd.textContent = redactCredentials(cmdText);
+      cmd.textContent = shownCmd;
     }
     frag.appendChild(cmd);
   }
@@ -914,9 +971,9 @@ export function buildConvCmd(item) {
     // Redact credentials ONCE on the full text before splitting, rather than
     // running 7 regex sweeps per line (~2800 passes at 400 lines).
     const MAX_PREVIEW_LINES = 400;
-    const raw = stripAnsi(item.preview);
-    const redacted = redactCredentials(raw);
-    let lines = redacted.split("\n");
+    const shown = convShownText(item.preview);
+    if (shown.redacted) redacted = true;
+    let lines = shown.text.split("\n");
     const omitted = lines.length - MAX_PREVIEW_LINES;
     if (omitted > 0) lines = lines.slice(0, MAX_PREVIEW_LINES);
     lines.forEach((line, i) => {
@@ -949,6 +1006,30 @@ export function buildConvCmd(item) {
       more.textContent = "… " + omitted + " more preview lines not shown";
       frag.appendChild(more);
     }
+  }
+  if (redacted && item.func_name === "bash") {
+    frag.appendChild(_redactionNote("command"));
+  }
+  return frag;
+}
+
+// What a call awaiting approval does, as the coordinator's children tree
+// shows it: its preview, or its header line when it has none (a one-line
+// bash command), shown as the cards show it.  Whole, not cut at the cards'
+// line count: the block has no full call to open, and its box scrolls.  A
+// bash call whose text redaction changed says part of the command is hidden.
+// Null when the item carries neither.
+export function buildConvApprovalPreview(item) {
+  item = item || {};
+  const shown = convShownText(item.preview || item.header || "");
+  if (!shown.text) return null;
+  const frag = document.createDocumentFragment();
+  const pre = document.createElement("pre");
+  pre.className = "approval-preview";
+  pre.textContent = shown.text;
+  frag.appendChild(pre);
+  if (shown.redacted && item.func_name === "bash") {
+    frag.appendChild(_redactionNote("command"));
   }
   return frag;
 }
@@ -1270,20 +1351,575 @@ export function buildConvResult(output, opts) {
   // above: the server ships tool output verbatim, and a single multi-MB
   // result (an agent cat-ing a large file) becomes a multi-MB pre-wrap text
   // node that stalls layout on insert and is rebuilt on every full
-  // re-render.  The transcript shows the head; the full output stays in
-  // history/storage.
-  const RAW_CAP = 64 * 1024;
-  if (pretty.length > RAW_CAP) {
-    pretty =
-      pretty.slice(0, RAW_CAP) +
-      "\n… (" +
-      pretty.length.toLocaleString() +
-      " chars total — truncated for display)";
-  }
+  // re-render.  The transcript shows the head; "show all" renders the rest
+  // when someone asks for it.
+  const isCut = pretty.length > RAW_CAP;
   const body = document.createElement("span");
-  body.textContent = redactCredentials(pretty);
+  body.textContent = isCut ? _redactedHead(pretty) : redactCredentials(pretty);
   block.appendChild(body);
+  // A result longer than its box gets "show all", which also renders the
+  // characters past the cut, on request (convResultExpandControl hands the
+  // control to the caller that places the box).
+  const expand = buildConvResultExpand(block, {
+    text: pretty,
+    boxLines: CONV_RESULT_BOX_LINES,
+    cut: isCut ? { body, full: () => redactCredentials(pretty) } : null,
+  });
+  if (expand) _resultExpands.set(block, expand);
   return block;
+}
+
+// Text longer than this renders as its head and a note until someone asks for
+// all of it (RAW_CAP: see buildConvResult).
+const RAW_CAP = 64 * 1024;
+// How far past the cut a head is redacted before it is cut: longer than any
+// credential the redaction rules match.
+const REDACT_WINDOW = 16 * 1024;
+
+// The redacted head of text past RAW_CAP, and a note of its length.  The head
+// is redacted over a window reaching REDACT_WINDOW past the cut, so a secret
+// the cut runs through is matched whole.  When the text runs past the window,
+// the head shows nothing the window could not see whole: a secret the
+// window's own end runs through is left as it is, at the very end of the
+// redacted window and shorter than REDACT_WINDOW, so the window's last
+// REDACT_WINDOW characters never show, however much earlier redactions
+// shortened it; and a private-key block still open in the window (neither its
+// END nor another BEGIN in it) may close past it, where show all redacts it,
+// so the head stops before it.
+function _redactedHead(text) {
+  const head = redactCredentials(text.slice(0, RAW_CAP + REDACT_WINDOW));
+  let safe = head.length;
+  if (text.length > RAW_CAP + REDACT_WINDOW) {
+    safe = Math.max(0, head.length - REDACT_WINDOW);
+    const open = privateKeyBeginIndex(head);
+    if (open !== -1) safe = Math.min(safe, open);
+  }
+  return _displayCut(head.slice(0, Math.min(RAW_CAP, safe)), text.length);
+}
+
+// The head of `text` and a note of its length, for text past RAW_CAP.
+// `total`: the length to report when `text` is a window of longer text.
+function _displayCut(text, total) {
+  const length = total == null ? text.length : total;
+  if (length <= RAW_CAP) return text;
+  return (
+    text.slice(0, RAW_CAP) +
+    "\n… (" +
+    length.toLocaleString() +
+    " chars total — truncated for display)"
+  );
+}
+
+// The lines a capped .conv-row-result shows, at 11px type and a 1.5 line
+// height: its cap is 13 lines plus its 12px of padding (conversation.css).
+const CONV_RESULT_BOX_LINES = 13;
+// The same for a capped argument value in an open full call: 14 lines, no
+// padding.
+const CONV_ARG_BOX_LINES = 14;
+
+// ===========================================================================
+// Complete tool call and long results
+//
+// A row's summary (the server's header and preview, or replay's `key: value`
+// lines) shortens long values.  "full call" opens the call's arguments as the
+// model wrote them: live tool events carry that text as `arguments`, and
+// /history serves the same text for the stored call, so a live row and its
+// replay open the same view.  A long result, and a long argument value in an
+// open full call, has its own "show all", so opening one never unfolds
+// another.  A click that opens either tells the pane to stop following new
+// output (the bubbling `conv-detail-open` event), so the next token can't
+// scroll it away.
+// ===========================================================================
+
+let _fullCallSeq = 0;
+// row -> {text, toggle, panel}: the raw text stays off the DOM until opened,
+// and the panel is made on the first open.
+const _fullCalls = new WeakMap();
+
+// The pieces of a row that summarize its call.  The panel goes right after
+// them, ahead of any verdict or result, so it reads as their expansion.
+const _SUMMARY_CLASSES = [
+  "conv-row-call",
+  "conv-row-cmd",
+  "conv-row-diff",
+  "conv-diff-omit",
+  "conv-redaction-note",
+];
+
+function _noteDetailOpened(el) {
+  if (typeof el.dispatchEvent !== "function") return;
+  if (typeof CustomEvent !== "function") return;
+  el.dispatchEvent(new CustomEvent("conv-detail-open", { bubbles: true }));
+}
+
+// No text, or an empty JSON object: a full call would only say so.
+function _noArguments(text) {
+  const trimmed = text.trim();
+  return trimmed === "" || /^\{\s*\}$/.test(trimmed);
+}
+
+// What follows a row's call goes after this: its full-call panel once it has
+// one, else the last piece of its summary.
+export function convCallSummaryEnd(row) {
+  const entry = row ? _fullCalls.get(row) : null;
+  if (entry && entry.panel) return entry.panel;
+  let end = null;
+  for (const child of Array.from((row && row.children) || [])) {
+    if (_SUMMARY_CLASSES.some((cls) => child.classList.contains(cls))) {
+      end = child;
+    }
+  }
+  return end;
+}
+
+// Add the "full call" control to a .conv-row (from buildConvRow).  Anything
+// but a string `argumentsText` with something in it leaves the row as it is,
+// so an event without the field keeps just the summary.  Idempotent: a row
+// keeps the control (and its open state) it already has.
+export function attachConvFullCall(row, argumentsText) {
+  if (!row || typeof argumentsText !== "string" || _fullCalls.has(row)) return;
+  if (_noArguments(argumentsText)) return;
+  const callLine = Array.from(row.children || []).find((child) =>
+    child.classList.contains("conv-row-call"),
+  );
+  if (!callLine) return;
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "conv-row-full-toggle";
+  toggle.setAttribute("aria-expanded", "false");
+  const name = row.dataset.toolName;
+  toggle.setAttribute("aria-label", name ? "Full call: " + name : "Full call");
+  // Its caret is CSS (::before), turned while the call is closed.
+  toggle.textContent = "full call";
+  toggle.addEventListener("click", () => {
+    const open = row.dataset.fullCall !== "open";
+    setConvFullCallOpen(row, open);
+    if (open) _noteDetailOpened(toggle);
+  });
+  callLine.appendChild(toggle);
+  _fullCalls.set(row, { text: argumentsText, toggle, panel: null });
+}
+
+// A row's full-call panel, made on its first open: right after the summary,
+// and named by its caption, since it does not follow its toggle in the DOM.
+function _makeFullCallPanel(row, toggle) {
+  const panel = document.createElement("div");
+  panel.className = "conv-row-full";
+  panel.id = "conv-row-full-" + (_fullCallSeq += 1);
+  panel.hidden = true;
+  panel.setAttribute("role", "group");
+  panel.setAttribute("aria-labelledby", panel.id + "-caption");
+  const end = convCallSummaryEnd(row);
+  const next = end ? end.nextSibling : null;
+  if (next) row.insertBefore(panel, next);
+  else row.appendChild(panel);
+  toggle.setAttribute("aria-controls", panel.id);
+  return panel;
+}
+
+// Open or close a row's full call.  The panel's content is built on each open
+// and dropped on close, so a closed call holds no DOM.
+export function setConvFullCallOpen(row, open) {
+  const entry = row ? _fullCalls.get(row) : null;
+  if (!entry) return false;
+  if (open && !entry.panel) {
+    entry.panel = _makeFullCallPanel(row, entry.toggle);
+  }
+  const panel = entry.panel;
+  if (open) {
+    const caption = document.createElement("div");
+    caption.className = "conv-full-args-caption";
+    caption.id = panel.id + "-caption";
+    caption.textContent = "arguments · as written";
+    panel.replaceChildren(
+      caption,
+      buildConvFullCallArguments(entry.text, {
+        shell: row.dataset.toolName === "bash",
+      }),
+    );
+    row.dataset.fullCall = "open";
+  } else {
+    if (panel) panel.replaceChildren();
+    delete row.dataset.fullCall;
+  }
+  if (panel) panel.hidden = !open;
+  entry.toggle.setAttribute("aria-expanded", open ? "true" : "false");
+  return true;
+}
+
+function _argControl(arg) {
+  if (!arg) return null;
+  return (
+    Array.from(arg.children).find((child) =>
+      child.classList.contains("conv-result-expand"),
+    ) || null
+  );
+}
+
+// What a reader has open in the full calls under `root`, by call id (with the
+// values they showed in full, by position), and which of those controls has
+// focus: a toggle, or a value's "show all".  A pane that rebuilds a batch in
+// place (the early-paint shell upgrading) hands this to restoreConvFullCalls
+// afterwards, so a call someone is reading stays as they left it.
+export function captureConvFullCalls(root) {
+  const open = new Map();
+  let focused = null;
+  const active = document.activeElement;
+  for (const row of root ? root.querySelectorAll(".conv-row") : []) {
+    const entry = _fullCalls.get(row);
+    const id = row.dataset.callId;
+    if (!entry || !id) continue;
+    if (active === entry.toggle) focused = { id, value: null };
+    if (row.dataset.fullCall !== "open" || !entry.panel) continue;
+    const shown = new Set();
+    entry.panel.querySelectorAll(".conv-full-arg").forEach((arg, index) => {
+      const control = _argControl(arg);
+      if (!control) return;
+      if (control.dataset.expanded === "true") shown.add(index);
+      if (active === control) focused = { id, value: index };
+    });
+    open.set(id, shown);
+  }
+  return { open, focused };
+}
+
+export function restoreConvFullCalls(root, captured) {
+  if (!root || !captured) return;
+  for (const row of root.querySelectorAll(".conv-row")) {
+    const entry = _fullCalls.get(row);
+    const id = row.dataset.callId;
+    if (!entry || !id) continue;
+    const shown = captured.open.get(id);
+    if (shown && row.dataset.fullCall !== "open") {
+      setConvFullCallOpen(row, true);
+    }
+    const args =
+      shown && entry.panel
+        ? entry.panel.querySelectorAll(".conv-full-arg")
+        : [];
+    args.forEach((arg, index) => {
+      if (shown.has(index)) setConvResultShown(_argControl(arg), true);
+    });
+    const focused = captured.focused;
+    if (!focused || focused.id !== id) continue;
+    const target =
+      focused.value === null ? entry.toggle : _argControl(args[focused.value]);
+    if (target) target.focus({ preventScroll: true });
+  }
+}
+
+// While a call awaits approval, both panes read Enter as approve and Escape as
+// deny.  A key aimed at a control in the transcript is that control's: Enter
+// on a button, link, disclosure, select or role=button element (rendered
+// markdown's image placeholder is one) runs it, and Escape on a full call or a
+// "show all" does nothing, so neither key decides the call from there.
+// True when the approval shortcuts should leave `key` alone.  A text field is
+// not such a control: the interactive pane's feedback field approves on
+// Enter.
+const _ENTER_CONTROLS = 'button, a[href], summary, select, [role="button"]';
+const _READING_CONTROLS =
+  ".conv-row-full, .conv-row-full-toggle, .conv-result-expand";
+
+export function convKeyBelongsToControl(key, el) {
+  if (!el || typeof el.closest !== "function") return false;
+  if (key === "Enter") return !!el.closest(_ENTER_CONTROLS);
+  if (key === "Escape") return !!el.closest(_READING_CONTROLS);
+  return false;
+}
+
+// Whether an automatic focus move would take focus from no one: nothing has
+// it, or only the page, the pane's transcript, or the pane's root or something
+// around it (the console's focusable pane section, which a click on transcript
+// text focuses) does.  Anything else focused is someone's (a control in the
+// transcript, a composer, a field in another pane), and moving focus would
+// hand their next key to the card.  Panes check this when the move runs, not
+// when they schedule it.
+export function convFocusIsFree(active, root, transcript) {
+  return (
+    !active ||
+    active === document.body ||
+    active === transcript ||
+    (typeof active.contains === "function" && active.contains(root))
+  );
+}
+
+// A number keeps the digits the model wrote: plain parsing rounds integers
+// past 2^53 (snowflake-style ids) and drops a trailing ".0".  An engine
+// without JSON.rawJSON parses as usual.
+const _keepNumberSource =
+  typeof JSON.rawJSON === "function"
+    ? (_key, value, context) =>
+        typeof value === "number" &&
+        context &&
+        typeof context.source === "string"
+          ? JSON.rawJSON(context.source)
+          : value
+    : undefined;
+
+function _isRawJson(value) {
+  return typeof JSON.isRawJSON === "function" && JSON.isRawJSON(value);
+}
+
+// Said under a bash command, or a value of a bash call's full call, that
+// redaction changed.  A redaction marker can stand for more than a secret (a
+// quote, an escaped space, ";" or "$(", whole arguments inside a key block),
+// so the command shown may not parse as the one that runs.  Said whenever
+// redaction changed it, not only when it can tell: the reader learns that
+// something is hidden, never what.
+function _redactionNote(what) {
+  const note = document.createElement("div");
+  note.className = "conv-redaction-note";
+  note.textContent = "part of this " + what + " is hidden by redaction";
+  return note;
+}
+
+// One string as the full call shows it: redacted alone and by the name it is
+// under ("password": …), then its control characters shown.
+function _redactArgumentString(key, value, state) {
+  let hidden = redactCredentials(value);
+  if (key !== null) hidden = redactNamedValue(key, hidden);
+  if (hidden !== value) state.redacted = true;
+  return _showControls(hidden);
+}
+
+// The parsed arguments with every string redacted on its own, under its
+// nearest key, so no rule runs over text spanning two values and swallows a
+// neighbour.  Keys below the top level print as written.
+function _redactArguments(value, key, state) {
+  if (typeof value === "string") {
+    return _redactArgumentString(key, value, state);
+  }
+  if (value === null || typeof value !== "object" || _isRawJson(value)) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => _redactArguments(item, key, state));
+  }
+  const out = Object.create(null); // a "__proto__" key stays a key
+  for (const name of Object.keys(value)) {
+    out[name] = _redactArguments(value[name], name, state);
+  }
+  return out;
+}
+
+// [{key, text, redacted}, …]: one per top-level value of an object, none for
+// no arguments, one with a null key for anything else (other JSON printed, or
+// text that does not parse, redacted whole as written).
+function _fullCallEntries(raw) {
+  if (!raw.trim()) return [];
+  const entry = (key, value) => {
+    const state = { redacted: false };
+    const shown = _redactArguments(value, key, state);
+    const text =
+      typeof shown === "string" ? shown : JSON.stringify(shown, null, 2);
+    return { key, text, redacted: state.redacted };
+  };
+  let parsed;
+  try {
+    parsed = JSON.parse(raw, _keepNumberSource);
+  } catch (_e) {
+    return [entry(null, raw)];
+  }
+  try {
+    if (
+      parsed !== null &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      !_isRawJson(parsed)
+    ) {
+      return Object.keys(parsed).map((key) => entry(key, parsed[key]));
+    }
+    return [entry(null, parsed)];
+  } catch (_e) {
+    // A structure too deep to walk or print.
+    return [entry(null, raw)];
+  }
+}
+
+// The call's arguments as labelled values: each top-level key over its value,
+// a string as written (line breaks kept), anything else as indented JSON.  A
+// long value gets a capped box of its own with "show all", like a result, so
+// every name and the approval buttons stay in reach.  Each string is redacted
+// on its own (_redactArguments).  opts.shell: a bash call, whose values say so
+// when redaction changed them.
+export function buildConvFullCallArguments(text, opts) {
+  const shell = !!(opts && opts.shell);
+  const wrap = document.createElement("div");
+  wrap.className = "conv-full-args";
+  const entries = _fullCallEntries(String(text == null ? "" : text));
+  if (!entries.length) {
+    const none = document.createElement("div");
+    none.className = "conv-full-args-none";
+    none.textContent = "(no arguments)";
+    wrap.appendChild(none);
+    return wrap;
+  }
+  for (const { key, text: full, redacted } of entries) {
+    const arg = document.createElement("div");
+    arg.className = "conv-full-arg";
+    if (key !== null) {
+      const name = document.createElement("div");
+      name.className = "conv-full-arg-name";
+      name.textContent = convShownText(key).text;
+      arg.appendChild(name);
+    }
+    const shown = _displayCut(full);
+    const value = document.createElement("div");
+    value.className = "conv-full-arg-value";
+    value.textContent = shown;
+    arg.appendChild(value);
+    const expand = buildConvResultExpand(value, {
+      text: full,
+      boxLines: CONV_ARG_BOX_LINES,
+      cut: shown === full ? null : { body: value, full: () => full },
+    });
+    if (expand) arg.appendChild(expand);
+    if (shell && redacted) arg.appendChild(_redactionNote("value"));
+    wrap.appendChild(arg);
+  }
+  return wrap;
+}
+
+let _resultBoxSeq = 0;
+// How many characters a line of a box is taken to hold when estimating how
+// far text wraps: about a card's width of monospace type.  Text estimated to
+// run past its box is capped behind "show all"; anything shorter shows whole,
+// so no box clips text without a way to open it.  A wide pane may fit capped
+// text in fewer lines, so "show all" there can open little.
+const CONV_LINE_CHARS = 100;
+// box -> its "show all" control, for a caller that places it (buildConvResult).
+const _resultExpands = new WeakMap();
+// control -> show(all), for a pane restoring what someone had shown.
+const _resultShows = new WeakMap();
+
+// Hard lines, a final line break starting none (pre-wrap shows no line after
+// it).
+function _countLines(text) {
+  const end = text.endsWith("\n") ? text.length - 1 : text.length;
+  let lines = 1;
+  for (let i = text.indexOf("\n"); i !== -1 && i < end; ) {
+    lines += 1;
+    i = text.indexOf("\n", i + 1);
+  }
+  return lines;
+}
+
+// Whether text runs past `boxLines` lines, a long line counting as several.
+function _runsPast(text, boxLines) {
+  const end = text.endsWith("\n") ? text.length - 1 : text.length;
+  let lines = 0;
+  for (let start = 0; start <= end; ) {
+    let stop = text.indexOf("\n", start);
+    if (stop === -1 || stop > end) stop = end;
+    lines += Math.max(1, Math.ceil((stop - start) / CONV_LINE_CHARS));
+    if (lines > boxLines) return true;
+    start = stop + 1;
+  }
+  return false;
+}
+
+function _countLabel(n, unit) {
+  return n.toLocaleString() + " " + unit + (n === 1 ? "" : "s");
+}
+
+function _selectingText() {
+  const selection =
+    typeof window !== "undefined" && typeof window.getSelection === "function"
+      ? window.getSelection()
+      : null;
+  return !!selection && String(selection) !== "";
+}
+
+function _scrollParent(el) {
+  if (typeof getComputedStyle !== "function") return null;
+  for (let node = el.parentElement; node; node = node.parentElement) {
+    const overflowY = getComputedStyle(node).overflowY;
+    if (overflowY === "auto" || overflowY === "scroll") return node;
+  }
+  return null;
+}
+
+// Collapsing a long box above the viewport would yank the page under the
+// reader: keep the control where it was on screen.  `edge` is the side of
+// `el` that stays put: its top, or its bottom for a card folding up from its
+// end.
+function _keepInView(el, change, edge = "top") {
+  const scroller =
+    typeof el.getBoundingClientRect === "function" ? _scrollParent(el) : null;
+  const before = scroller ? el.getBoundingClientRect()[edge] : 0;
+  change();
+  if (scroller) scroller.scrollTop += el.getBoundingClientRect()[edge] - before;
+}
+
+// The "show all" control for a box (the coordinator's .conv-row-result, the
+// interactive pane's .tool-output, an argument value), or null when the text
+// fits.  Text estimated to run past `boxLines` lines, or cut for display, is
+// capped: the box gets data-expanded="false", which its CSS caps, and "show
+// all" lifts the cap (data-expanded="true"), its label turning to "collapse".
+// A box without the control has no cap.  The caller places the control right
+// after the box.  opts:
+//   text      -- the whole text
+//   boxLines  -- the lines the capped box shows (0: any text is capped)
+//   fold      -- the cap is the interactive pane's short preview
+//                (.collapsed); a click on the preview shows all
+//   cut       -- {body, full}: `body` shows a cut of the text; showing all
+//                puts full() there (and collapsing, the cut again)
+export function buildConvResultExpand(box, opts) {
+  opts = opts || {};
+  const text = String(opts.text == null ? "" : opts.text);
+  const boxLines = Math.max(0, Number(opts.boxLines) || 0);
+  const cut = opts.cut || null;
+  if (!cut && (!text || !_runsPast(text, boxLines))) return null;
+  const fold = !!opts.fold;
+  const lines = _countLines(text);
+  if (!box.id) box.id = "conv-result-" + (_resultBoxSeq += 1);
+  const size =
+    lines > boxLines
+      ? _countLabel(lines, "line")
+      : _countLabel(text.length, "char");
+  const control = document.createElement("button");
+  control.type = "button";
+  control.className = "conv-result-expand";
+  control.setAttribute("aria-controls", box.id);
+  const cutText = cut ? cut.body.textContent : null;
+  const show = (all) => {
+    box.dataset.expanded = all ? "true" : "false";
+    control.dataset.expanded = all ? "true" : "false";
+    if (fold) box.classList.toggle("collapsed", !all);
+    if (cut) cut.body.textContent = all ? cut.full() : cutText;
+    control.textContent = all ? "collapse" : "show all · " + size;
+  };
+  show(false);
+  _resultShows.set(control, show);
+  control.addEventListener("click", () => {
+    if (box.dataset.expanded === "true") {
+      _keepInView(control, () => show(false));
+    } else {
+      show(true);
+      _noteDetailOpened(control);
+    }
+  });
+  if (fold) {
+    box.addEventListener("click", () => {
+      if (!box.classList.contains("collapsed") || _selectingText()) return;
+      show(true);
+      _noteDetailOpened(box);
+    });
+  }
+  return control;
+}
+
+// Show all of a box, or collapse it, as its control would but without a
+// click: a pane restoring what someone had shown.  Not an opening by the
+// reader, so it leaves following alone.
+export function setConvResultShown(control, all) {
+  const show = control ? _resultShows.get(control) : null;
+  if (show) show(!!all);
+}
+
+// The "show all" control buildConvResult made for its box, if any.
+export function convResultExpandControl(box) {
+  return (box && _resultExpands.get(box)) || null;
 }
 
 // Shared open-content control for file results and stored previews. Callers
@@ -1423,11 +2059,44 @@ export function buildAgentCardBody() {
   const body = document.createElement("div");
   body.className = "conv-agent-body";
   body.id = bodyId;
-  toggle.addEventListener("click", () => {
-    const collapsed = wrap.dataset.collapsed === "true";
-    wrap.dataset.collapsed = collapsed ? "false" : "true";
-    toggle.setAttribute("aria-expanded", collapsed ? "true" : "false");
+  const setCollapsed = (collapsed) => {
+    wrap.dataset.collapsed = collapsed ? "true" : "false";
+    toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  };
+  // Set by a fold from the card's end, and held through the rest of that
+  // double- or triple-click, which the header lets go (below).
+  let foldedFromEnd = false;
+  toggle.addEventListener("click", (event) => {
+    const echo = foldedFromEnd && event.detail > 1;
+    foldedFromEnd = echo;
+    if (!echo) setCollapsed(wrap.dataset.collapsed !== "true");
   });
-  wrap.append(toggle, body);
+  // An open card's steps can run far past the screen, so the card's end
+  // repeats the collapse.  CSS shows this control only while the card is open
+  // with a step in it and no step waiting for approval, where it would sit
+  // just under Approve and Deny.  Folding keeps the card's bottom edge where it
+  // was on screen, so what follows doesn't move and the header comes to rest
+  // under the pointer.  The rest of a double- or triple-click lands there, and
+  // the header lets it go, so the card folds once instead of reopening at its
+  // first step.  Pointer only: not a button, so nothing can focus it (a
+  // tabindex="-1" button still takes focus from a click or a find-in-page
+  // match), out of the accessibility tree, and a press leaves focus where it
+  // was.  The header is the keyboard's and a screen reader's way to fold the
+  // card.
+  const foot = document.createElement("div");
+  foot.className = "conv-agent-foot";
+  foot.setAttribute("aria-hidden", "true");
+  const footCaret = document.createElement("span");
+  footCaret.className = "conv-agent-foot-caret";
+  footCaret.textContent = "▴";
+  const footLabel = document.createElement("span");
+  footLabel.textContent = "hide steps";
+  foot.append(footCaret, footLabel);
+  foot.addEventListener("mousedown", (event) => event.preventDefault());
+  foot.addEventListener("click", () => {
+    foldedFromEnd = true;
+    _keepInView(wrap, () => setCollapsed(true), "bottom");
+  });
+  wrap.append(toggle, body, foot);
   return { wrap, body, label, context, issue, toggle };
 }

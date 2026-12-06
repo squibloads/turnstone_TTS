@@ -187,7 +187,7 @@ All fields are optional:
   - **specific node ID** — requires execution on that node, including after restart or close.
 - `name` — workstream display name. Auto-generated if omitted.
 - `model` — model alias from the target node's registry. Uses the node's default model if omitted. When that model isn't loaded on the node, the create fails with 503 and `"code": "model_not_loaded"`; no other model is used.
-- `judge_model` — optional judge-model alias for this workstream.
+- `judge_model` — optional judge-model alias for this workstream. One that can't be used is never replaced by another model: no LLM judges its tool calls until it can be.
 - `initial_message` — first message dispatched after the workstream is published.
 - `skill` — enabled profile/skill to snapshot onto a fresh workstream.
 - `persona` — enabled persona slug; empty uses the interactive default.
@@ -202,9 +202,10 @@ All fields are optional:
   a specific `node_id` when both are supplied.
 
 The endpoint also accepts the same multipart create shape as a node: one
-JSON-encoded `meta` field plus up to ten `file` parts. Files require an
-`initial_message` in the dashboard launcher. Files cannot be combined with
-`resume_ws`; fork first and upload on the new workstream.
+JSON-encoded `meta` field plus up to ten `file` parts, at most 64 MiB in
+total. Files require an `initial_message` in the dashboard launcher. Files
+cannot be combined with `resume_ws`; fork first and upload on the new
+workstream.
 
 Response:
 
@@ -442,8 +443,22 @@ sandbox: scripts are disabled and remote images/styles require an explicit opt-i
 Folder icons, type labels, and a breadcrumb address bar identify the current location
 and its contents. In the cluster console the address bar starts with the conversation's
 node ID, such as `node-5:`, because each node has its own locations. Recognized source
-files use the shared syntax highlighter; files over 100,000 characters remain fully
-readable and copyable with highlighting skipped.
+files use the shared syntax highlighter; text over 100,000 characters skips highlighting.
+Text and Markdown previews start with up to 256 KiB of source. **Load more** expands
+the visible prefix in 256 KiB steps, up to 2 MiB. Partial Markdown is shown as plain
+source. The pane states when a preview is partial, and **Copy shown text** copies only
+that visible portion. **Download** saves the complete original file within the download
+limit.
+
+Select **Upload** to choose files, or drag files onto the directory browser, to upload
+them to the displayed directory. Uploads require `files.write` in addition to browsing
+access; the built-in admin and operator roles include both permissions, and role
+overrides can revoke them separately. The destination stays fixed for the upload batch
+even if you browse elsewhere. Files upload one at a time, with each result shown in the
+pane. Existing names are reported as conflicts and are never overwritten. Uploads are
+limited to 100 files per batch and 64 MiB per file; empty files are allowed. The console
+streams upload bytes to private staging on the node, and the file appears after the
+upload completes. Folder uploads are not supported.
 
 **Workspace** is the node's configured `[tools] workspace_dir` (or `TURNSTONE_WORKSPACE`,
 normally `/workspace` in Docker), falling back to the server's working directory when
@@ -451,11 +466,14 @@ neither is set. **/data** and **/tmp** browse those directories on the same node
 locations are shared by workstreams; they are not private per-conversation filesystems.
 Browsing stays inside the selected root and does not follow symlinks. An unavailable
 location is reported as an error. Listings examine at most 1,000 entries and downloads
-are limited to 64 MiB. Preview limits are 512 KiB for text/Markdown, 2 MiB for tables,
-4 MiB for HTML/images, and 32 MiB for PDFs; files above a preview limit remain downloadable
+are limited to 64 MiB. Text and Markdown previews show at most the first 2 MiB; files
+within the download limit can be downloaded in full. Larger text files can still be
+previewed, with the download limit explained and Download disabled. Complete previews
+are limited to 2 MiB for tables,
+4 MiB for HTML/images, and 32 MiB for PDFs; files above those limits remain downloadable
 within the download limit.
 
-The pane is read-only and opened by the user. It does not edit or delete files,
+The pane is opened by the user. Uploads create files; the pane does not edit or delete files,
 automatically open generated files, or launch from coordinator conversations.
 Closing the Files pane leaves the conversation and files intact.
 
@@ -536,6 +554,10 @@ session is reachable; sorting and searching pause while rows are selected for
 deletion. Opening a saved coordinator rehydrates it in the console; opening a
 saved interactive session resolves its node, calls `open`, and then connects the
 node-proxied pane.
+
+Console-hosted coordinator sessions have no count limit. The
+`server.workstream_idle_timeout` setting still controls their idle cleanup; at
+`0`, a loaded coordinator stays loaded until it is closed.
 
 The filtered live table carries STATE, NAME, MODEL, NODE, TASK, TOKENS, and CTX
 columns. The browser maintains a local `clusterState` initialized from the
@@ -620,21 +642,26 @@ The tab has two views toggled via a pill control: **Servers** and
   retries. Saving refuses a Streamable HTTP URL that cannot be parsed and
   a header that no request could carry (a stray space at either end of a
   value, a character outside ASCII), whether the server comes from the
-  form, an import or the registry
+  form, an import or the registry. A connected server that lists a tool
+  whose input schema is not valid JSON Schema shows a **tools skipped**
+  badge: models are not offered that tool, and the server's details name
+  each tool left out and the schema field that is wrong. Its other tools
+  work as usual
 - **Test connection** -- the add and edit forms test a Streamable HTTP
   server with no authorization or static headers before you save it. The
   console connects once with the form's values, the way a save would, and
   shows the server's tools and its resource and prompt counts, or why the
   connection failed: the HTTP status, a TLS failure, a timeout, a URL that
   serves a web page or other non-MCP content, or the catalog entry that
-  fails validation. Nothing is saved. The test runs from the console's
-  network position; nodes connect from their own, so a host that only
-  nodes can reach fails the test but works once saved. OAuth servers need
-  a sign-in first and stdio servers run on each node, so neither can be
-  tested. The console runs two tests at a time and turns away a third
-  until one ends. Each test is audited (`mcp_server.test`, with the
-  scheme, host, port and outcome, and whether certificate verification
-  was skipped)
+  fails validation. It also lists the tools a save would leave out because
+  their input schema is not valid JSON Schema. Nothing is saved. The test
+  runs from the console's network position; nodes connect from their own,
+  so a host that only nodes can reach fails the test but works once saved.
+  OAuth servers need a sign-in first and stdio servers run on each node, so
+  neither can be tested. The console runs two tests at a time and turns
+  away a third until one ends. Each test is audited (`mcp_server.test`,
+  with the scheme, host, port and outcome, and whether certificate
+  verification was skipped)
 - **Skip certificate verification** -- the form offers it for a Streamable
   HTTP server with no authorization or static headers. It is off by
   default, and the form explains the risk: the console and every node
