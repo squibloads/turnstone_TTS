@@ -167,6 +167,8 @@
   color: var(--err);
 }
 .conv-batch-summary {
+  min-width: 0;
+  overflow-wrap: anywhere; /* a long tool name wraps inside a narrow card */
   font-family: var(--font-mono);
   font-weight: 500;
   letter-spacing: 0;
@@ -420,6 +422,20 @@
   gap: 8px;
   min-width: 0;
 }
+/* The coordinator's line (args summary, status pill) wraps, so a pill too
+   long to sit beside the name takes a line of its own.  "full call"'s -4px
+   block margins leave 4px of the row gap around it when it wraps. */
+.conv-row-call:has(> .conv-row-args, > .conv-row-status) {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+/* On a wrapping line the index stays beside a long name, which wraps
+   instead. */
+.conv-row-call:has(> .conv-row-args, > .conv-row-status)
+  > .conv-row-idx
+  + .conv-row-name {
+  max-width: calc(100% - 5em);
+}
 .conv-row-idx {
   flex-shrink: 0;
   padding: 1px 6px;
@@ -432,7 +448,10 @@
   border-radius: 3px;
 }
 .conv-row-name {
-  flex-shrink: 0;
+  /* Wraps rather than pushing the line's controls off a narrow card (an MCP
+     tool name can be longer than a split pane is wide). */
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-weight: 600;
   color: var(--ink);
@@ -442,12 +461,25 @@
 }
 .conv-row-args {
   flex: 1;
-  min-width: 0;
+  min-width: min(5ch, 100%); /* a few characters, or a line of its own */
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--font-mono);
   color: var(--ink-3);
+}
+/* A pill keeps its own width; a long one wraps onto the next line at the
+   line's full width, and a long word inside it breaks rather than spilling.
+   The row gap spaces a wrapped pill.  Its text is the server's message, as
+   written: tool names, paths and echoed arguments keep their case. */
+.conv-row-call > .conv-row-status {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 0;
+  overflow-wrap: anywhere;
+  text-transform: none;
+  letter-spacing: 0;
 }
 /* Inline auto-approve tag next to the tool name — surfaces tools that
    bypassed the operator gate (skill allowlist / blanket / "Approve all"). */
@@ -505,6 +537,123 @@
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--ink-3);
+}
+
+/* "full call" — the end of the call line.  Opens the arguments as the model
+   wrote them, under the row's shortened summary (conversation.js
+   attachConvFullCall); its caret (::before) turns from the one aria-expanded
+   state.  The negative block margins keep its hit target from growing the
+   line. */
+.conv-row-full-toggle {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  margin: -4px 0 -4px auto;
+  padding: 0 6px;
+  font: inherit;
+  font-size: 10px;
+  color: var(--ink-3);
+  background: none;
+  border: 1px solid var(--hair);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+}
+.conv-row-full-toggle:hover {
+  border-color: var(--ink-4);
+  color: var(--ink);
+}
+.conv-row-full-toggle[aria-expanded="true"] {
+  color: var(--ink-2);
+  background: var(--panel-2);
+  border-color: var(--ink-4);
+}
+.conv-row-full-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.conv-row-full-toggle::before {
+  content: "▾";
+  display: inline-block;
+  transition: transform 0.12s ease;
+}
+.conv-row-full-toggle[aria-expanded="false"]::before {
+  transform: rotate(-90deg); /* ▾ -> ▸ */
+}
+@media (prefers-reduced-motion: reduce) {
+  .conv-row-full-toggle::before {
+    transition: none;
+  }
+}
+/* The arguments: a captioned frame, outlined rather than filled so it reads
+   apart from the preview and result boxes it sits among.  Each name over its
+   value, a string with its own line breaks; a long value is capped in a box
+   of its own with "show all", like a result. */
+.conv-row-full {
+  margin-top: 6px;
+  padding: 6px 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  background: none;
+  border: 1px solid var(--hair);
+  border-left: 2px solid var(--ink-4);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+}
+.conv-row-full[hidden] {
+  display: none;
+}
+.conv-full-args-caption {
+  margin-bottom: 6px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+.conv-full-arg + .conv-full-arg {
+  margin-top: 6px;
+}
+.conv-full-arg-name {
+  font-weight: 600;
+  color: var(--ink-3);
+}
+.conv-full-arg-value {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+/* Capped only while its "show all" is offered and not taken
+   (buildConvResultExpand); shorter values show whole. */
+.conv-full-arg-value[data-expanded="false"] {
+  max-height: calc(14 * 1.5em); /* 14 whole lines: CONV_ARG_BOX_LINES */
+  overflow: auto;
+}
+/* A dimmed row (denied batch, memory/recall) keeps an open call readable. */
+.conv-batch--denied .conv-row[data-full-call="open"],
+.conv-row[data-tool-name="memory"][data-full-call="open"],
+.conv-row[data-tool-name="recall"][data-full-call="open"] {
+  opacity: 1;
+}
+.conv-batch--denied .conv-row-full-toggle {
+  color: var(--ink);
+}
+.conv-full-args-none {
+  color: var(--ink-3);
+}
+/* Under a value or command whose redaction took shell syntax (";", "|",
+   "$(" …) with the secret: part of what runs is not shown.  Darkened off raw
+   --warn to clear AA on the light panels, as the pending kicker is. */
+.conv-redaction-note {
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: color-mix(in srgb, var(--warn) 78%, var(--ink-2));
+}
+.conv-redaction-note::before {
+  content: "⚠ ";
 }
 
 /* Verdict badge — interactive's rich shape (risk + rec + conf, expandable
@@ -719,8 +868,8 @@
   white-space: pre-wrap;
 }
 
-/* Tool result block — paired under its row, mono pre-block.  Capped at
-   240px with internal scroll so a long output doesn't push the chat
+/* Tool result block — paired under its row, mono pre-block.  A long one is
+   capped at 13 lines behind "show all" (below), so it doesn't push the chat
    off-screen. */
 .conv-row-result:where(:not(.conv-content-chip)) {
   margin-top: 6px;
@@ -734,8 +883,6 @@
   border-radius: 0 3px 3px 0;
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 240px;
-  overflow: auto;
 }
 .conv-row.error .conv-row-result:where(:not(.conv-content-chip)) {
   border-left-color: var(--err);
@@ -746,6 +893,46 @@
   margin-right: 4px;
   color: var(--ink-4);
   font-weight: 600;
+}
+/* A long result is capped while its "show all" is offered and not taken
+   (buildConvResultExpand); a result without one shows whole. */
+.conv-row-result[data-expanded="false"] {
+  max-height: calc(13 * 1.5em + 12px); /* 13 whole lines: CONV_RESULT_BOX_LINES */
+  overflow: auto;
+}
+
+/* "show all" — right under a result too long for its box, in either pane,
+   and under a long argument value (conversation.js buildConvResultExpand).
+   Shows the whole text, then reads "collapse". */
+.conv-result-expand {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: fit-content;
+  min-height: 24px;
+  margin: 2px 0 0 auto;
+  padding: 0 6px;
+  font: inherit;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-3);
+  background: none;
+  border: 1px solid var(--hair);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+}
+.conv-result-expand:hover {
+  border-color: var(--ink-4);
+  color: var(--ink);
+}
+/* The interactive pane's results run to the card edge, which would clip the
+   control's focus ring. */
+.conv-result-wrap > .conv-result-expand {
+  margin-right: 10px;
+}
+.conv-result-expand:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 /* Per-row status pill (auto-approved, error). */
@@ -929,7 +1116,8 @@
   border-radius: var(--r-sm);
   background: var(--panel-2);
 }
-.conv-agent-toggle {
+.conv-agent-toggle,
+.conv-agent-foot {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -947,7 +1135,8 @@
   cursor: pointer;
   text-align: left;
 }
-.conv-agent-toggle:hover {
+.conv-agent-toggle:hover,
+.conv-agent-foot:hover {
   color: var(--ink-2);
   background: color-mix(in srgb, var(--ink) 5%, transparent);
 }
@@ -1052,6 +1241,27 @@
 .conv-agent-body:empty {
   border-top: 0; /* no orphan hairline before the first step paints */
 }
+/* The open card's end repeats the collapse (buildAgentCardBody), its words
+   set like the header's label.  Gone while the card is shut, before its first
+   step, and while a step in it waits for approval, where it would sit just
+   under Approve and Deny. */
+.conv-agent-foot {
+  border-top: 1px solid var(--hair);
+  letter-spacing: 0;
+  text-transform: none;
+}
+.conv-agent-foot-caret {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.conv-agent[data-collapsed="true"] > .conv-agent-foot,
+.conv-agent-body:empty + .conv-agent-foot {
+  display: none;
+}
+/* Its own rule: a browser that can't parse :has() drops this one alone. */
+.conv-agent:has(.conv-actions) > .conv-agent-foot {
+  display: none;
+}
 /* Nested step rows read a touch lighter than top-level tool rows. */
 .conv-agent-body .conv-row {
   padding: 6px 10px;
@@ -1089,8 +1299,20 @@
 .conv-agent-body .tool-output-stream + .conv-row {
   border-top: 1px solid var(--hair);
 }
+/* A step's result (and its "show all") ends before the next step starts. */
+.conv-agent-body .conv-result-wrap + .conv-row,
+.conv-agent-body .tool-output + .conv-row {
+  border-top: 1px solid var(--hair);
+}
+/* The last step's "show all" sits on the card's end control: keep a gap so a
+   click a pixel low doesn't fold the whole card (and the same air above the
+   next step's hairline elsewhere). */
+.conv-agent-body .conv-result-wrap > .conv-result-expand {
+  margin-bottom: 4px;
+}
 @media (max-width: 700px) {
-  .conv-agent-toggle {
+  .conv-agent-toggle,
+  .conv-agent-foot {
     min-height: 44px; /* WCAG 2.5.5 touch target */
   }
 }

@@ -36,7 +36,7 @@ import functools
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, cast
 
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -314,7 +314,7 @@ CreateKwargsBuilder = Callable[
     dict[str, Any],
 ]
 # (request, ws, body, uid) -> extra response fields. Optional
-# kind-specific transaction gate fired after attachment validation but
+# kind-specific transaction gate fired after the attachments are staged but
 # before ``mgr.commit_create`` / audit / lifecycle publication. Interactive
 # uses it for the atomic storage fork; coord has no pre-commit work today.
 # Expected failures raise :class:`CreatePreCommitError`, causing the generic
@@ -517,16 +517,28 @@ class SessionEndpointConfig:
     # aliases ("my-debug-ws") map to canonical hex ids. Coord wires
     # ``None`` — coord uses hex ids only.
     open_resolve_alias: AliasResolver | None = None
-    # (request, ws) -> None. Kind-specific post-load callback fired
-    # by the lifted ``open`` body after ``mgr.open(ws_id)`` returns
-    # the workstream. Interactive uses it to send the UI-replay
-    # events (``clear_ui`` + history) and to enqueue a handler-side
-    # ``ws_created`` onto the global SSE queue (out-of-band path —
-    # see :class:`SessionKindAdapter` docstring for why interactive's
-    # creation events stay outside the manager's emit_*). Coord
-    # wires ``None`` and lets the cluster collector handle the
-    # transition via ``CoordinatorAdapter.emit_rehydrated``.
+    # (request, ws) -> None. Kind-specific post-load callback, fired once by whichever request
+    # loaded the workstream: the lifted ``open`` body, the ``detail`` body's cold open, and the
+    # ``events`` body's resume (``events_resume_live``). Interactive uses it to send the UI-replay
+    # events (``clear_ui`` + history) and to enqueue a handler-side ``ws_created`` onto the global
+    # SSE queue (out-of-band path — see :class:`SessionKindAdapter` docstring for why
+    # interactive's creation events stay outside the manager's emit_*). Coord wires ``None`` and
+    # lets the cluster collector handle the transition via ``CoordinatorAdapter.emit_rehydrated``.
     open_post_load: OpenPostLoad | None = None
+    # When ``True``, an ``events`` request that finds the workstream not loaded resumes it first,
+    # when the caller may (:func:`_may_resume_live`): the manager is uncapped (checked per
+    # request, since an eviction writes nothing durable and a resume would undo it), and the
+    # caller passes the gates a cold open through ``detail`` asks for (the permission gate and
+    # tenant check above, plus write scope). The open refuses a ``closed`` row, and one this
+    # process unloaded on purpose without recording it (see
+    # :meth:`SessionManager.open_with_outcome`). A stream that dials back after its process
+    # restarted gets its session back without anyone reopening it; a caller who may not resume
+    # keeps the plain 404. Only a kind may set it whose every deliberate unload writes ``closed``
+    # (so a row left live means its process stopped, not that someone unloaded it) and whose
+    # stream clients bound their retries (each refused resume is one more retry). The console's
+    # coordinator mount sets it; the interactive kind does not, since its capacity eviction
+    # writes nothing durable and an open tab would undo the eviction.
+    events_resume_live: bool = False
     # (ws, ui, request) -> Iterable[dict]. Kind-specific initial SSE replay
     # payload the lifted ``events`` body yields before the live event loop.
     # The shared handler pins viewer-specific project metadata on ``request``;
@@ -645,12 +657,13 @@ class AttachmentHandlers:
 
 @dataclass(frozen=True)
 class FilesystemHandlers:
-    """Read-only node-workspace routes, mounted only by interactive nodes."""
+    """Node-workspace routes, mounted only by interactive nodes."""
 
     list: Handler
     preview: Handler
     content: Handler
     resolve: Handler
+    upload: Handler
 
 
 @dataclass(frozen=True)
@@ -827,6 +840,7 @@ def register_session_routes(
         routes.append(Route(f"{p}/{{ws_id}}/files/preview", fs.preview, methods=["GET"]))
         routes.append(Route(f"{p}/{{ws_id}}/files/content", fs.content, methods=["GET"]))
         routes.append(Route(f"{p}/{{ws_id}}/files/resolve", fs.resolve, methods=["GET"]))
+        routes.append(Route(f"{p}/{{ws_id}}/files/upload", fs.upload, methods=["POST"]))
 
     # --- Bare ``{ws_id}`` detail (GET) registers LAST so the verb-
     #     suffixed patterns above win for ``{ws_id}/...`` paths.
@@ -1045,7 +1059,7 @@ def make_approve_handler(
 
 
 CloseAuditEmitter = Callable[
-    ["Request", str, "Workstream", str],
+    ["Request", str, "Workstream | None", str],
     None,
 ]
 
@@ -1055,6 +1069,7 @@ def make_close_handler(
     *,
     audit_emit: CloseAuditEmitter | None = None,
     supports_close_reason: bool = False,
+    close_unloaded_rows: bool = False,
     accepted_permissions: tuple[str, ...] = (),
 ) -> Handler:
     """Lifted body for ``POST {prefix}/{ws_id}/close``.
@@ -1073,8 +1088,10 @@ def make_close_handler(
         audit_emit: kind's audit emitter for the close event.
             Receives ``(request, ws_id, ws_before, reason)``; ``reason``
             is the empty string when ``supports_close_reason`` is
-            ``False`` or no reason was provided. ``None`` skips the
-            audit entirely (only valid when neither kind cares).
+            ``False`` or no reason was provided, and ``ws_before`` is
+            ``None`` when the close wrote ``closed`` for a row not loaded
+            here (``close_unloaded_rows``). ``None`` skips the audit
+            entirely (only valid when neither kind cares).
         supports_close_reason: when ``True``, the handler reads a
             ``reason`` field from the JSON body, caps it at 512 UTF-8
             bytes, redacts credentials, persists it via
@@ -1083,6 +1100,13 @@ def make_close_handler(
             ``workstream_config`` from unbounded growth on a model-
             generated dump; the redact protects audit logs from
             captured-secret leakage under prompt injection.
+        close_unloaded_rows: when ``True``, every close goes through
+            :meth:`SessionManager.close_persisted_with_outcome`, which also
+            writes ``closed`` for a row still live in storage that no slot
+            here holds, without building a session; another process's
+            lease answers 409 and a close that could not be recorded 503.
+            Only a kind whose rows left live mean a stopped process, and
+            whose closes are not re-routed to a holder on 404, may set it.
 
     Behavior change vs the pre-lift handlers:
 
@@ -1140,9 +1164,23 @@ def make_close_handler(
                 return err_tenant
 
         ws_before = mgr.get(ws_id)
-        if ws_before is None:
+        if close_unloaded_rows:
+            # Every close, not only a miss: one that meets a slot an events resume is still
+            # building waits on the per-id lane, then closes the slot, or writes ``closed`` for
+            # the row when that build failed.
+            try:
+                close_outcome = await asyncio.to_thread(mgr.close_persisted_with_outcome, ws_id)
+            except (WorkstreamLeaseHeldError, WorkstreamLeaseLostError) as exc:
+                return lease_refusal_response(exc)
+        elif ws_before is None:
             return JSONResponse({"error": cfg.not_found_label}, status_code=404)
-        close_outcome = await asyncio.to_thread(mgr.close_with_outcome, ws_id)
+        else:
+            close_outcome = await asyncio.to_thread(mgr.close_with_outcome, ws_id)
+        if close_outcome is CloseOutcome.STORAGE_UNAVAILABLE:
+            return JSONResponse(
+                {"error": "the close could not be recorded; try again shortly"},
+                status_code=503,
+            )
         if close_outcome is CloseOutcome.UNRESOLVED_PERSISTENCE:
             return JSONResponse(
                 {"error": "workstream has unresolved persistence"},
@@ -2498,17 +2536,36 @@ def make_command_handler(
     return command
 
 
-# Per caller: (factory-misconfig log, internal-failure log, verb in the 500 body).
-_OPEN_FAILURE_WORDING: dict[str, tuple[str, str, str]] = {
-    "open": (
+_OpenCaller = Literal["open", "detail", "events"]
+
+
+class _OpenWording(NamedTuple):
+    """One caller's log events around an open, and the verb its 500 body uses."""
+
+    misconfig_log: str
+    failed_log: str
+    verb: str
+    post_load_log: str
+
+
+_OPEN_FAILURE_WORDING: dict[str, _OpenWording] = {
+    "open": _OpenWording(
         "ws.open.factory_misconfig ws_id=%s exc=%r",
         "ws.open.rehydrate_failed correlation_id=%s ws_id=%s",
         "open",
+        "ws.open.post_load_failed ws=%s",
     ),
-    "detail": (
+    "detail": _OpenWording(
         "ws.detail.factory_misconfig ws_id=%s exc=%r",
         "ws.detail.rehydrate_failed correlation_id=%s ws_id=%s",
         "rehydrate",
+        "ws.detail.post_load_failed ws=%s",
+    ),
+    "events": _OpenWording(
+        "ws.events.factory_misconfig ws_id=%s exc=%r",
+        "ws.events.resume_failed correlation_id=%s ws_id=%s",
+        "resume",
+        "ws.events.post_load_failed ws=%s",
     ),
 }
 
@@ -2517,18 +2574,20 @@ async def _open_or_refusal(
     mgr: SessionManager,
     ws_id: str,
     cfg: SessionEndpointConfig,
-    caller: Literal["open", "detail"],
+    caller: _OpenCaller,
+    *,
+    refuse_closed: bool = False,
 ) -> tuple[Workstream | None, bool] | JSONResponse:
     """Open ``ws_id`` off the event loop, or return the response its failure maps to.
 
-    Shared by the open and detail handlers (``caller`` picks their log events
-    and wording).
+    Shared by the open, detail and events handlers (``caller`` picks their log events and
+    wording).
     """
-    misconfig_log, failed_log, verb = _OPEN_FAILURE_WORDING[caller]
+    misconfig_log, failed_log, verb, _post_load_log = _OPEN_FAILURE_WORDING[caller]
     try:
         # Off the event loop: opening builds a session, takes the owner lease
         # and can retire a stopped copy here.
-        return await asyncio.to_thread(mgr.open_with_outcome, ws_id)
+        return await asyncio.to_thread(mgr.open_with_outcome, ws_id, refuse_closed=refuse_closed)
     except NodeAffinityError as exc:
         return JSONResponse(exc.as_dict(), status_code=exc.status_code)
     except (WorkstreamLeaseHeldError, WorkstreamLeaseLostError) as exc:
@@ -2589,6 +2648,73 @@ async def _open_or_refusal(
             },
             status_code=500,
         )
+
+
+async def _run_open_post_load(
+    cfg: SessionEndpointConfig,
+    request: Request,
+    ws: Workstream,
+    caller: _OpenCaller,
+) -> None:
+    """Run the kind's post-load for a workstream this request loaded.
+
+    Off the event loop: interactive's post-load does blocking storage I/O (a workstream
+    display-name lookup). Post-load is observational, so a hook that raises is logged under the
+    caller's own event and never blocks the response.
+    """
+    if cfg.open_post_load is None:
+        return
+    try:
+        await asyncio.to_thread(cfg.open_post_load, request, ws)
+    except Exception:
+        log.debug(_OPEN_FAILURE_WORDING[caller].post_load_log, ws.id[:8], exc_info=True)
+
+
+def _may_resume_live(request: Request, mgr: SessionManager, cfg: SessionEndpointConfig) -> bool:
+    """Whether this ``events`` request may resume a workstream that is not loaded here.
+
+    The mount opted in (``cfg.events_resume_live``), the manager is uncapped (an eviction writes
+    nothing durable, so a resume would undo it), and the caller has write scope, as a cold open
+    through ``detail`` asks.
+    """
+    auth = getattr(request.state, "auth_result", None)
+    return (
+        cfg.events_resume_live
+        and mgr.max_active is None
+        and auth is not None
+        and auth.has_scope("write")
+    )
+
+
+async def _load_or_refusal(
+    request: Request,
+    mgr: SessionManager,
+    ws_id: str,
+    cfg: SessionEndpointConfig,
+    caller: _OpenCaller,
+    *,
+    refuse_closed: bool,
+) -> Workstream | JSONResponse:
+    """The loaded workstream for ``ws_id``, opening it here if need be, or the refusal.
+
+    ``None`` from the open (a missing, wrong-kind, provisional or tombstoned row, and with
+    ``refuse_closed`` a ``closed`` one or one this process unloaded on purpose without recording
+    it; see :meth:`SessionManager.open_with_outcome`) is the plain 404, and every other refusal
+    is ``_open_or_refusal``'s non-2xx answer. A request that loads it IS an open, so the kind's
+    post-load runs, once: a concurrent open that loaded it first already ran it. Skipping it
+    would leave the now-live session without a watch dispatch registration (each watch fire
+    would take the restore path to find it) and never tell dashboards the workstream came live
+    (``ws_created``).
+    """
+    opened = await _open_or_refusal(mgr, ws_id, cfg, caller, refuse_closed=refuse_closed)
+    if isinstance(opened, JSONResponse):
+        return opened
+    ws, loaded_now = opened
+    if ws is None:
+        return JSONResponse({"error": cfg.not_found_label}, status_code=404)
+    if loaded_now:
+        await _run_open_post_load(cfg, request, ws, caller)
+    return ws
 
 
 def make_open_handler(
@@ -2703,21 +2829,7 @@ def make_open_handler(
         # handler-side ws_created enqueue; coord: None and the
         # cluster collector handles the fan-out via the adapter's
         # emit_rehydrated path).
-        if cfg.open_post_load is not None:
-            try:
-                # Off-loop: interactive's post_load does blocking
-                # storage I/O (a workstream display-name lookup) that
-                # would otherwise stall the event loop on every
-                # workstream open.
-                await asyncio.to_thread(cfg.open_post_load, request, ws)
-            except Exception:
-                # Post-load is observational — never let a hook bug
-                # block the open. Log + continue.
-                log.debug(
-                    "ws.open.post_load_failed ws=%s",
-                    ws.id[:8],
-                    exc_info=True,
-                )
+        await _run_open_post_load(cfg, request, ws, "open")
 
         if audit_emit is not None:
             try:
@@ -2752,6 +2864,11 @@ def make_events_handler(cfg: SessionEndpointConfig) -> Handler:
     registration, the ``ws_closed`` exit, the disconnect detection,
     and the SSE-connect/disconnect metric recording are uniform.
 
+    A workstream that is not loaded answers 404, unless the caller may resume it
+    (:func:`_may_resume_live`): such a caller always goes through the open
+    (:func:`_load_or_refusal`), which resumes a row that is not ``closed`` and waits for any
+    open, close or delete in flight.
+
     Pre-lift behaviour preserved on both kinds with two small
     convergence wins:
 
@@ -2768,9 +2885,10 @@ def make_events_handler(cfg: SessionEndpointConfig) -> Handler:
       uses both — whichever fires first wins.
 
     Args:
-        cfg: per-kind policy bundle. ``events_replay`` is the only
-             field the events body reads beyond the standard
-             permission_gate / manager_lookup / tenant_check prelude.
+        cfg: per-kind policy bundle. Beyond the standard permission_gate /
+             manager_lookup / tenant_check prelude, ``events_replay`` and
+             ``sse_executor_lookup`` shape the stream, and
+             ``events_resume_live`` (with ``open_post_load``) decides a miss.
     """
     # Lazy-imported at factory call time so the metrics module isn't
     # dragged into ``session_routes.py``'s top-level import graph
@@ -2804,9 +2922,20 @@ def make_events_handler(cfg: SessionEndpointConfig) -> Handler:
             if err_tenant is not None:
                 return err_tenant
 
-        ws = mgr.get(ws_id)
-        if ws is None:
-            return JSONResponse({"error": cfg.not_found_label}, status_code=404)
+        if _may_resume_live(request, mgr, cfg):
+            # A caller who may resume always goes through the open: it returns a loaded slot at
+            # once (no storage read) and otherwise waits on the per-id lane for any open, close or
+            # delete in flight and takes that outcome, so a refused build is one refusal per tab,
+            # never a 200 that ends like a reconnect. Readers stream the slot as is.
+            loaded = await _load_or_refusal(request, mgr, ws_id, cfg, "events", refuse_closed=True)
+            if isinstance(loaded, JSONResponse):
+                return loaded
+            ws = loaded
+        else:
+            found = mgr.get(ws_id)
+            if found is None:
+                return JSONResponse({"error": cfg.not_found_label}, status_code=404)
+            ws = found
         ui = ws.ui
         # The listener-queue methods aren't on the ``SessionUI``
         # Protocol surface (they live on ``SessionUIBase``), so
@@ -3193,14 +3322,12 @@ def make_events_handler(cfg: SessionEndpointConfig) -> Handler:
                         }
 
                     if replay_status == "truncated":
-                        # Node-side visibility for every replay-window
-                        # miss (evicted ring AND the empty-ring
-                        # rehydrate case) — pairs with the client's
-                        # ``_streamHealth.truncatedGaps`` counter so
-                        # a field report of missing turns can be
-                        # matched to server evidence.  ``lost_count``
-                        # is a lower bound on the evicted path, exact
-                        # on the empty-ring path.
+                        # Node-side visibility for every replay-window miss (evicted ring AND
+                        # the empty-ring rehydrate case) — pairs with the client sync core's
+                        # ``health.truncatedGaps`` counter (``sync.inspect()``) so a field
+                        # report of missing turns can be matched to server evidence.
+                        # ``lost_count`` is a lower bound on the evicted path, exact on the
+                        # empty-ring path.
                         log.info(
                             "ws.events.replay_truncated ws=%s lost>=%d earliest=%d",
                             ws_id[:8],
@@ -3430,17 +3557,17 @@ def make_create_handler(
     """Lifted body for ``POST {prefix}/new`` — workstream creation.
 
     Both kinds share the create sequence (parse body → resolve uid
-    → kind-specific validate → resolve skill → ``mgr.create`` (with
-    ``defer_emit_created=True``) → save attachments → optional pre-commit
-    gate → ``mgr.discard`` on failure / ``mgr.commit_create`` on success
-    → audit → kind-specific post-install → respond). Per-kind divergence
-    captured by the cfg + ``audit_emit``:
+    → kind-specific validate → resolve skill → check attachments →
+    ``mgr.create`` (with ``defer_emit_created=True``) → stage attachments
+    → optional pre-commit gate → ``mgr.discard`` on failure /
+    ``mgr.commit_create`` on success → audit → kind-specific post-install
+    → respond). Per-kind divergence captured by the cfg + ``audit_emit``:
 
     - ``cfg.create_supports_attachments`` — when ``True``, the body
       may arrive as ``multipart/form-data`` with a ``meta`` JSON
-      field + ``file`` parts; uploads are validated post-create and
-      the workstream is rolled back if any file fails (interactive's
-      pre-lift pattern, lifted to coord here for parity).
+      field + ``file`` parts; each file is classified before the create
+      and staged after it, and an exception while staging rolls the
+      workstream back. Both kinds take files this way, for parity.
     - ``cfg.create_supports_user_id_override`` — when ``True``, a
       ``user_id`` body field overrides the auth-derived uid if the
       auth token is from a trusted service. Interactive ``True`` so
@@ -3452,7 +3579,7 @@ def make_create_handler(
     - ``cfg.create_build_kwargs`` — kind-specific kwargs for
       ``mgr.create``. Required when the kind mounts a create handler.
     - ``cfg.create_pre_commit`` — kind-specific atomic gate after attachment
-      validation and before any audit/lifecycle publication (interactive's
+      staging and before any audit/lifecycle publication (interactive's
       transactional fork; coord has none).
     - ``cfg.create_post_install`` — kind-specific tail end (e.g.
       interactive's UI bookkeeping + skill_config + initial-message worker
@@ -3462,14 +3589,14 @@ def make_create_handler(
 
     Ordering invariants (load-bearing — easy to break in a refactor):
 
-    1. ``mgr.create(defer_emit_created=True)`` runs FIRST so the
-       slot + storage row + session exist before any post-create
-       work touches them.
-    2. Attachment validation runs BEFORE ``commit_create`` so a
-       rejected upload produces zero lifecycle events. Failure path
-       is ``mgr.discard`` + ``delete_workstream``; success path
-       falls through.
-    3. ``cfg.create_pre_commit`` runs after validation but BEFORE commit,
+    1. ``mgr.create(defer_emit_created=True)`` runs before any
+       post-create work, so the slot + storage row + session exist
+       before that work touches them.
+    2. Attachments are classified BEFORE ``mgr.create``, so a refused file
+       reserves no slot and produces zero lifecycle events. Staging the
+       classified files after the create can fail only by an exception,
+       which the rollback (``mgr.discard`` + ``delete_workstream``) covers.
+    3. ``cfg.create_pre_commit`` runs after staging but BEFORE commit,
        audit, and publication. A refusal discards the destination while its
        deferred lifecycle is still invisible.
     4. ``mgr.commit_create(ws)`` runs BEFORE ``audit_emit`` and
@@ -3519,12 +3646,10 @@ def make_create_handler(
       other shared verb returns 200), at the cost of leaving REST-
       strictly-correct semantics on the table — a one-time release
       note rather than ongoing client churn.
-    - **Both kinds converge on the manager-at-capacity 429
-      semantic.** Pre-lift interactive translated mgr.create's
-      ``RuntimeError`` to 400 ("invalid create request"); coord
-      already translated to 429. RuntimeError on ``SessionManager.create``
-      is documented as "manager at capacity" — 429 (rate-limit /
-      try-later) is the correct shape for both.
+    - **A full manager answers 429.** ``SessionCapacityError`` is the only
+      capacity refusal, and 429 (rate-limit / try-later) is its shape; an
+      uncapped manager never raises it. Any other ``RuntimeError`` takes the
+      correlation_id'd 500 below.
     - **Both kinds converge on the factory-misconfig 503
       semantic.** Pre-lift interactive let ``ValueError`` (raised by
       the session factory on a misconfigured model alias) propagate
@@ -3564,9 +3689,11 @@ def make_create_handler(
         import secrets
 
         from turnstone.core.attachments import (
-            IMAGE_SIZE_CAP,
+            CREATE_ATTACHMENTS_TOTAL_CAP,
+            LARGEST_KIND_SIZE_CAP,
             any_upload_needs_flattening,
-            validate_and_save_uploaded_files,
+            classify_uploaded_files,
+            stage_classified_files,
         )
         from turnstone.core.auth import require_any_permission
         from turnstone.core.web_helpers import (
@@ -3594,17 +3721,17 @@ def make_create_handler(
         # default content type for both kinds.
         content_type = (request.headers.get("content-type") or "").lower()
         uploaded_files: list[tuple[str, str, bytes]] = []
+        classified: list[tuple[str, str, str, bytes]] = []
         body: dict[str, Any]
         if cfg.create_supports_attachments and content_type.startswith("multipart/form-data"):
-            # Multipart cap: up to 10 files × the image cap, plus slack
-            # for JSON meta + multipart framing. Per-file size is
-            # enforced inside :func:`validate_and_save_uploaded_files`
-            # against the kind-specific cap.
+            # Multipart cap: up to 10 files, none over the largest kind cap and all of them
+            # within the create total, plus slack for JSON meta + multipart framing. Each file's
+            # own kind cap is enforced by :func:`classify_uploaded_files` before the create.
             parsed = await read_multipart_create_or_400(
                 request,
                 max_files=10,
-                max_per_file_bytes=IMAGE_SIZE_CAP,
-                max_total_bytes=10 * IMAGE_SIZE_CAP,
+                max_per_file_bytes=LARGEST_KIND_SIZE_CAP,
+                max_total_bytes=CREATE_ATTACHMENTS_TOTAL_CAP,
             )
             if isinstance(parsed, JSONResponse):
                 return parsed
@@ -3713,7 +3840,7 @@ def make_create_handler(
         # propagate to a stack-traced 500; the lifted body keeps the
         # 500 status but redacts the message (operator gets the
         # correlation id; logs carry the full ``exc_info``). The
-        # ``RuntimeError`` (capacity) and ``ValueError`` (factory
+        # ``SessionCapacityError`` and ``ValueError`` (factory
         # misconfig) branches stay specific to ``mgr.create``: the
         # skill-lookup path doesn't raise either of those.
         if cfg.create_build_kwargs is None:
@@ -3952,8 +4079,16 @@ def make_create_handler(
                 # **extra_session_kwargs into the session factory.
                 kwargs["persona"] = persona_snapshot.name
                 kwargs["persona_snapshot"] = persona_snapshot
-            # Deferred emit — committed below post-attachment-
-            # validation. See handler docstring's Ordering invariants.
+            # Classify the files before ``mgr.create``, so a refused file creates nothing: no
+            # slot, no row and no event. The classified list is staged after the create.
+            if uploaded_files:
+                classified, file_refusal = await asyncio.to_thread(
+                    classify_uploaded_files, uploaded_files
+                )
+                if file_refusal is not None:
+                    return file_refusal
+            # Deferred emit — committed below, after the attachments are
+            # staged. See handler docstring's Ordering invariants.
             create_task = asyncio.ensure_future(
                 asyncio.to_thread(mgr.create, defer_emit_created=True, **kwargs)
             )
@@ -3991,15 +4126,12 @@ def make_create_handler(
         except NodeAffinityError as exc:
             return JSONResponse(exc.as_dict(), status_code=exc.status_code)
         except (WorkstreamLeaseHeldError, WorkstreamLeaseLostError) as exc:
-            # A RuntimeError subclass: map it before the capacity arm below.
             return lease_refusal_response(exc)
         except WorkstreamHistoryUnavailableError as exc:
-            # Also a RuntimeError: the new session's settings read failed. Transient.
+            # The new session's settings read failed. Transient.
             return JSONResponse({"error": str(exc)}, status_code=503)
-        except RuntimeError as exc:
-            # ``SessionManager.create`` documents RuntimeError as
-            # "manager at capacity" — translate to 429 (rate-limit /
-            # try-later) on both kinds.
+        except SessionCapacityError as exc:
+            # Every slot busy and none evictable: try later, as an open is told.
             return JSONResponse({"error": str(exc)}, status_code=429)
         except UnknownModelAliasError as exc:
             # The model this create builds on isn't loaded here: a fork's
@@ -4046,8 +4178,8 @@ def make_create_handler(
                 status_code=500,
             )
 
-        # --- Attachment validation + save + rollback --------------------
-        # Validate post-create so ``ws_id`` is bound. Rollback uses
+        # --- Attachment staging + rollback ------------------------------
+        # Stage post-create so ``ws_id`` is bound. Rollback uses
         # ``mgr.discard`` (no ``emit_closed`` because the create was
         # deferred) + ``delete_workstream`` for the storage row. See
         # handler docstring's Ordering invariants for the rationale.
@@ -4067,8 +4199,8 @@ def make_create_handler(
         committed = False
         try:
             attachment_ids: list[str] = []
-            if uploaded_files:
-                # Saving flattens the images, so when one may need it, the save takes the
+            if classified:
+                # Staging flattens the images, so when one may need it, the staging takes the
                 # surface's flatten gate and waits for it on the loop, as an upload does (see
                 # gated_upload_content).
                 helpers = cfg.attachment_helpers
@@ -4076,20 +4208,9 @@ def make_create_handler(
                     any_upload_needs_flattening, uploaded_files
                 )
                 async with helpers.flatten_gate if helpers and gated else contextlib.nullcontext():
-                    saved_ids, save_err = cast(
-                        "tuple[list[str], JSONResponse | None]",
-                        await _finish_before_unwind(
-                            asyncio.to_thread(
-                                validate_and_save_uploaded_files,
-                                uploaded_files,
-                                ws.id,
-                                uid,
-                            )
-                        ),
+                    attachment_ids = await _finish_before_unwind(
+                        asyncio.to_thread(stage_classified_files, classified, ws.id, uid)
                     )
-                if save_err is not None:
-                    return save_err
-                attachment_ids = saved_ids
 
             # --- Kind-specific transaction gate -------------------------
             # Interactive performs its storage fork here: after every upload
@@ -5442,35 +5563,10 @@ def make_detail_handler(cfg: SessionEndpointConfig) -> Handler:
                 return JSONResponse(
                     {"error": "Reopening a saved session requires write scope"}, status_code=403
                 )
-            opened = await _open_or_refusal(mgr, ws_id, cfg, "detail")
-            if isinstance(opened, JSONResponse):
-                return opened
-            ws, loaded_now = opened
-            if ws is None:
-                # ``mgr.open`` returns None for missing rows, kind
-                # mismatch, and tombstoned rows — all surface as 404.
-                return JSONResponse({"error": cfg.not_found_label}, status_code=404)
-
-            # A detail GET that lazily rehydrates IS an open — run the
-            # same kind-specific post-load the open handler runs, once:
-            # a concurrent open that loaded it first already ran it.
-            # Skipping it leaves the now-live session without a watch
-            # dispatch registration (each watch fire would take the
-            # restore path to find it) and never tells dashboards the
-            # workstream came live (``ws_created``).
-            if loaded_now and cfg.open_post_load is not None:
-                try:
-                    # Off-loop: interactive's post_load does blocking
-                    # storage I/O (display-name lookup).
-                    await asyncio.to_thread(cfg.open_post_load, request, ws)
-                except Exception:
-                    # Post-load is observational — never let a hook bug
-                    # block the detail response. Log + continue.
-                    log.debug(
-                        "ws.detail.post_load_failed ws=%s",
-                        ws.id[:8],
-                        exc_info=True,
-                    )
+            loaded = await _load_or_refusal(request, mgr, ws_id, cfg, "detail", refuse_closed=False)
+            if isinstance(loaded, JSONResponse):
+                return loaded
+            ws = loaded
 
         # A client is looking at it: a watch restore's blanket approval ends here.
         ws.note_client()
@@ -6452,7 +6548,7 @@ def make_attachment_handlers(cfg: SessionEndpointConfig) -> AttachmentHandlers:
 
     async def upload(request: Request) -> Response:
         from turnstone.core.attachment_buffer import get_attachment_buffer
-        from turnstone.core.attachments import PDF_SIZE_CAP, gated_upload_content
+        from turnstone.core.attachments import LARGEST_KIND_SIZE_CAP, gated_upload_content
         from turnstone.core.web_helpers import read_multipart_file_or_400
 
         # The file-classification policy (sniff order, per-kind caps, allowlists)
@@ -6476,7 +6572,9 @@ def make_attachment_handlers(cfg: SessionEndpointConfig) -> AttachmentHandlers:
         if err:
             return err
 
-        got = await read_multipart_file_or_400(request, field="file", max_bytes=PDF_SIZE_CAP)
+        got = await read_multipart_file_or_400(
+            request, field="file", max_bytes=LARGEST_KIND_SIZE_CAP
+        )
         if isinstance(got, JSONResponse):
             return got
         filename, claimed_mime, data = got

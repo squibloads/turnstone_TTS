@@ -4213,12 +4213,74 @@ function _onSettingsHeaderKey(e, el) {
 
 function _toggleSettingsSection(headerEl) {
   const section = headerEl.parentElement;
-  if (section.hasAttribute("data-collapsed")) {
-    section.removeAttribute("data-collapsed");
-    headerEl.setAttribute("aria-expanded", "true");
-  } else {
-    section.setAttribute("data-collapsed", "");
-    headerEl.setAttribute("aria-expanded", "false");
+  _setSettingsSectionCollapsed(
+    section,
+    !section.hasAttribute("data-collapsed"),
+  );
+}
+
+function _setSettingsSectionCollapsed(section, collapsed) {
+  if (collapsed) section.setAttribute("data-collapsed", "");
+  else section.removeAttribute("data-collapsed");
+  section
+    .querySelector(".settings-section-header")
+    .setAttribute("aria-expanded", collapsed ? "false" : "true");
+}
+
+// The expand all / collapse all button in the Settings and Node Metadata
+// toolbars.  Its aria-controls names the container its tab renders sections
+// into, and it reads their data-collapsed state each time, so it keeps no flag
+// of its own: it expands every section while any is collapsed and collapses
+// them all once every one is open.
+function _expandAllContainer(btn) {
+  return document.getElementById(btn.getAttribute("aria-controls"));
+}
+
+function _anySectionCollapsed(sections) {
+  for (let i = 0; i < sections.length; i++) {
+    if (sections[i].hasAttribute("data-collapsed")) return true;
+  }
+  return false;
+}
+
+function _syncExpandAll(btn, container) {
+  const sections = container.querySelectorAll(".settings-section");
+  btn.disabled = sections.length === 0;
+  btn.textContent =
+    sections.length === 0 || _anySectionCollapsed(sections)
+      ? "expand all"
+      : "collapse all";
+}
+
+function toggleAllSections(btn) {
+  const sections =
+    _expandAllContainer(btn).querySelectorAll(".settings-section");
+  const collapse = !_anySectionCollapsed(sections);
+  for (let i = 0; i < sections.length; i++) {
+    _setSettingsSectionCollapsed(sections[i], collapse);
+  }
+}
+
+// Each button watches its container: a render or a loading or error message
+// replaces the container's children, and a section toggle flips
+// data-collapsed, so the observer sees every change and no render path has to
+// remember to refresh the button.  The container is looked up once, here:
+// closing the admin pane takes it out of the document, and a load that
+// finishes after the close still writes into it.
+function _initExpandAllButtons() {
+  const buttons = document.querySelectorAll(".settings-expand-all");
+  for (let i = 0; i < buttons.length; i++) {
+    const btn = buttons[i];
+    const container = _expandAllContainer(btn);
+    new MutationObserver(function () {
+      _syncExpandAll(btn, container);
+    }).observe(container, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-collapsed"],
+    });
+    _syncExpandAll(btn, container);
   }
 }
 
@@ -4562,6 +4624,8 @@ function _renderMcpServers(items) {
     let totalTools = 0,
       totalRes = 0,
       totalPrompts = 0;
+    // Names of the tools any connected node leaves out of the catalog.
+    const skippedNames = new Set();
     // Phase 9: aggregate the most-recent refresh entry across nodes
     // so the admin pill reflects "the freshest known state" rather
     // than picking an arbitrary node.
@@ -4574,6 +4638,9 @@ function _renderMcpServers(items) {
         totalTools += ns.tools || 0;
         totalRes += ns.resources || 0;
         totalPrompts += ns.prompts || 0;
+        const skipped = Array.isArray(ns.skipped_tools) ? ns.skipped_tools : [];
+        for (let k = 0; k < skipped.length; k++)
+          skippedNames.add(skipped[k].name);
       }
       if (ns.error || ns.has_error) {
         anyError = true;
@@ -4679,6 +4746,23 @@ function _renderMcpServers(items) {
       s.tls_skip_verify === true
         ? ' <span class="scope-badge scope-scan-medium" title="Certificate verification is off: any certificate this server presents is accepted">no cert check</span>'
         : "";
+    // Amber too: connected, but some of its tools are not offered to models.
+    // The title names ten at most; the server's details list every one.
+    const skippedList = Array.from(skippedNames);
+    const skippedBadge = skippedList.length
+      ? ' <span class="scope-badge scope-scan-medium" title="' +
+        escapeHtml(
+          "Left out because the input schema is not valid JSON Schema: " +
+            skippedList.slice(0, 10).join(", ") +
+            (skippedList.length > 10
+              ? " and " + (skippedList.length - 10) + " more"
+              : "") +
+            ". Open the server for details.",
+        ) +
+        '">' +
+        escapeHtml(_mcpCount(skippedList.length, "tool") + " skipped") +
+        "</span>"
+      : "";
     const detailAttr = isConfig
       ? 'data-mcp-detail-name="' + escapeHtml(s.name) + '"'
       : 'data-mcp-detail="' + escapeHtml(s.server_id) + '"';
@@ -4751,6 +4835,7 @@ function _renderMcpServers(items) {
       "</a>" +
       nameBadge +
       tlsBadge +
+      skippedBadge +
       "</span>" +
       '<span class="admin-col admin-col-mtransport"><span class="mcp-transport-badge ' +
       transportCls +
@@ -5404,6 +5489,21 @@ function testMcpConnection() {
         );
         if (d.tools.length)
           resultDiv.appendChild(_detectResultLine(d.tools.join(", ")));
+        const skipped = Array.isArray(d.skipped_tools) ? d.skipped_tools : [];
+        if (skipped.length) {
+          resultDiv.appendChild(
+            _detectResultLine(
+              "⚠ " +
+                _mcpCount(skipped.length, "tool") +
+                " left out: input schema not valid JSON Schema",
+              "yellow",
+            ),
+          );
+          for (let i = 0; i < skipped.length; i++)
+            resultDiv.appendChild(
+              _detectResultLine(skipped[i].name + ": " + skipped[i].reason),
+            );
+        }
       } else {
         resultDiv.appendChild(_detectResultLine("✗ " + d.error, "red"));
       }
@@ -5619,6 +5719,22 @@ function _openMcpDetail(s) {
           '<br><span style="color:var(--red);font-size:11px">' +
           escapeHtml(ns.error) +
           "</span>";
+      }
+      const skipped = Array.isArray(ns.skipped_tools) ? ns.skipped_tools : [];
+      if (skipped.length) {
+        nodeInfo +=
+          '<br><span style="color:var(--yellow);font-size:11px">' +
+          escapeHtml(
+            _mcpCount(skipped.length, "tool") +
+              " left out: input schema not valid JSON Schema",
+          ) +
+          "</span>";
+        for (let k = 0; k < skipped.length; k++) {
+          nodeInfo +=
+            '<br><span style="color:var(--fg-dim);font-size:11px">' +
+            escapeHtml(skipped[k].name + ": " + skipped[k].reason) +
+            "</span>";
+        }
       }
       // The dot alone would make the healthy state color-only — pair it
       // with a text token, mirroring the error-text sibling above.
@@ -6617,18 +6733,21 @@ function _rememberModelResponseControl(spec) {
 // settings-registry key onto a UX label.  ``effortKey`` is optional —
 // roles whose registry entry has a paired ``*.reasoning_effort``
 // setting render a second selector inline.  Adding a new role (e.g.
-// ``perception.audio.model``) is purely additive: drop a row here once
-// the SettingDef lands in turnstone/core/settings_registry.py.
+// ``perception.audio.model``) takes a row here once the SettingDef lands
+// in turnstone/core/settings_registry.py, and a place in
+// UTILITY_ROLE_SETTINGS (turnstone/core/model_registry.py) if the role gives
+// a model one narrow job; test_every_role_in_the_roles_tab_is_classified
+// fails until it is classified one way or the other.
 // ``fallbackKind`` controls how the empty/blank option in the alias
-// dropdown is labelled.  Coordinator and Judge fall back to a single
-// well-defined alias (model.default_alias / coordinator alias) so we
-// surface that concrete model in the placeholder.  The Task agent
-// cascades through ``[model].task_model → [model].agent_model →
-// session model`` per turnstone/core/settings_registry.py, and the
-// Output guard judge through ``judge.output_guard_model → judge.model →
-// session model`` — there's no single "default" to advertise, so the
-// blank reads "(inherit)" to match the vocabulary of the
-// reasoning-effort dropdowns.
+// dropdown is labelled.  The Coordinator falls back to a single
+// well-defined alias (model.default_alias) so we surface that concrete
+// model in the placeholder.  The Task agent cascades through
+// ``[model].task_model → [model].agent_model → session model`` per
+// turnstone/core/settings_registry.py, the Judge is the session's own
+// model, Web fetch reads with the model that called it, and the Output
+// guard judge cascades through ``judge.model → session model`` — there's
+// no single "default" to advertise, so the blank reads "(inherit)" to
+// match the vocabulary of the reasoning-effort dropdowns.
 const MODEL_ROLES = [
   {
     label: "Coordinator",
@@ -6641,9 +6760,9 @@ const MODEL_ROLES = [
   {
     label: "Judge",
     description:
-      "Intent-validation judge that scores tool calls before approval. Also runs the output guard when no output guard judge is set.",
+      "Intent-validation judge that scores tool calls before approval. Also runs the output guard when no output guard judge is set. Empty uses the session's model.",
     aliasKey: "judge.model",
-    fallbackKind: "default",
+    fallbackKind: "inherit",
   },
   {
     label: "Output guard judge",
@@ -6661,6 +6780,13 @@ const MODEL_ROLES = [
     fallbackKind: "inherit",
   },
   {
+    label: "Web fetch",
+    description:
+      "Reads what web_fetch fetches (a web page or PDF) and answers the AI's question about it, in conversations and task agents. It reads untrusted pages, so it has to ignore instructions planted in them; smaller models do that less reliably. Empty uses the model that called web_fetch: the session's model, or the task agent's.",
+    aliasKey: "tools.web_fetch_alias",
+    fallbackKind: "inherit",
+  },
+  {
     label: "Channel adapter",
     description:
       "Workstreams created by channel adapters (Discord, Slack) when no model is specified at creation time.",
@@ -6670,7 +6796,7 @@ const MODEL_ROLES = [
   {
     label: "Speech-to-text",
     description:
-      "Transcribes microphone audio in the workstream composer (voice input), and is the preferred transcript for audio attachments. Point at a transcription model (Whisper-style) or an audio-capable omni model — the omni path transcribes via chat. Empty disables the mic affordance; audio attachments then fall back to the Perception model if one is configured.",
+      "Transcribes microphone audio in the workstream composer (voice input), and audio attachments for a chat model that can't take audio. Point at a transcription model (Whisper-style) or an audio-capable omni model — the omni path transcribes via chat. If it can't transcribe an attachment, or hears no speech in it, the chat model gets a placeholder; the attachment never goes to the Perception model. Empty disables the mic affordance; audio attachments then go to the Perception model if one is configured.",
     aliasKey: "audio.stt_model_alias",
     fallbackKind: "disabled",
     mediaCapability: "supports_transcription",
@@ -7297,8 +7423,8 @@ function _renderModelRoles(container, values, schema) {
     // Format the blank/inherit option in the same "alias (model)" shape
     // as the other rows so the dropdown reads consistently — without
     // this the empty row was bare "(default — flatspark)" while every
-    // other row carried a "(/models/...)" suffix.  Plan/Task agent and
-    // the Output guard judge fall back through a multi-step chain
+    // other row carried a "(/models/...)" suffix.  Plan/Task agent, the
+    // Judge and the Output guard judge inherit through a chain
     // (config.toml → agent_model → session; judge.model → session) that
     // has no single concrete "default", so they get a plain "(inherit)"
     // instead of the misleading "(default — <coordinator-alias>)".
@@ -9239,8 +9365,8 @@ function _renderNodeMetadata() {
       "<span>" +
       escapeHtml(nid) +
       " <small>(" +
-      meta.length +
-      " keys)</small></span>";
+      (meta.length === 1 ? "1 key" : meta.length + " keys") +
+      ")</small></span>";
     html += "</div>";
     html +=
       '<div class="settings-section-body" id="nm-body-' +
@@ -9435,3 +9561,7 @@ function _deleteNodeMeta(nodeId, key) {
 // console <body>, so the document-level delegation below covers every admin
 // table (including those rendered by governance.js, which loads after).
 _initKebabMenus();
+
+// The expand all buttons and their containers are static markup above this
+// script, so they can be wired now.
+_initExpandAllButtons();
