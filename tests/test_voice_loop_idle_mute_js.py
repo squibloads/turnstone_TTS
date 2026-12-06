@@ -22,9 +22,7 @@ from tests._js_harness_helpers import demodulize, node_skip, run_node_source
 
 pytestmark = node_skip
 
-_MODULE = demodulize(
-    Path(__file__).resolve().parents[1] / "turnstone/console/static/coordinator/voice_loop.js"
-)
+_MODULE = demodulize(Path(__file__).resolve().parents[1] / "turnstone/shared_static/voice_loop.js")
 
 # `timers` holds every armed timer; `live()` the ones not yet cleared or fired.
 _PRELUDE = """
