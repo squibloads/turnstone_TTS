@@ -29,7 +29,7 @@ from turnstone.core.log import get_logger
 from turnstone.core.memory import get_workstream_display_name, get_workstream_display_names
 from turnstone.core.metacognition import sanitize_name
 from turnstone.core.storage import get_storage, is_storage_initialized
-from turnstone.core.storage._utils import VOICE_REPORT_TITLE_MAX
+from turnstone.core.storage._utils import VOICE_REPORT_BODY_MAX_BYTES, VOICE_REPORT_TITLE_MAX
 from turnstone.core.idle_nudge_watcher import wake_workstream_if_pending
 from turnstone.core.nudge_queue import NudgeQueue
 from turnstone.core.settings_registry import SETTINGS
@@ -58,6 +58,21 @@ log = get_logger(__name__)
 # / ``attention`` / ``evaluation``) is work in progress and must not queue a
 # report — it also re-arms capture for the child's NEXT finish.
 _VOICE_REPORT_CAPTURE_STATES: frozenset[str] = frozenset({"idle", "error"})
+
+
+def _fit_voice_report_body(text: str) -> str:
+    """Cut ``text`` to the report row's byte bound, on a character boundary.
+
+    The wait helper returns a finished child's whole message, and the storage
+    edge rejects a body over its bound instead of cutting it.  Uncut, a long
+    answer raises there and the child leaves no report at all.  The head is
+    kept: that is where an answer states its result.
+    """
+    encoded = text.encode("utf-8")
+    if len(encoded) <= VOICE_REPORT_BODY_MAX_BYTES:
+        return text
+    # ``errors="ignore"`` drops only the character the cut split.
+    return encoded[:VOICE_REPORT_BODY_MAX_BYTES].decode("utf-8", errors="ignore")
 
 
 def _emit_coord_ui(ui: Any, ws: Workstream, hook: str, *args: Any) -> None:
@@ -942,7 +957,7 @@ class CoordinatorAdapter:
             # ``last_error`` first for ``error``, and a hedged sentinel when
             # the tail holds nothing usable.  ``None`` means the read itself
             # failed; a report with no body is not worth offering.
-            message, _truncated = _wait_message_for(storage, child_ws_id, state)
+            message = _wait_message_for(storage, child_ws_id, state)
             if message is None:
                 log.debug(
                     "coord_adapter.voice_report_no_body child=%s state=%s",
@@ -959,7 +974,7 @@ class CoordinatorAdapter:
                 coord_ws_id,
                 child_ws_id,
                 title=title,
-                body=message,
+                body=_fit_voice_report_body(message),
             )
         except Exception:
             log.warning(
