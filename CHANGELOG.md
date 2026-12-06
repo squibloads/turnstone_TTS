@@ -10,6 +10,456 @@ All development now integrates on `main`. Supported release lines are maintained
 on `stable/X.Y` branches; `stable/1.8` preserves the former stable branch.
 The separate `dev` branch is retired. See [the release process](docs/releasing.md).
 
+## [2026-11-30]
+
+### Changed
+
+- **httpx2 2.16.2 is the minimum, and a redirect with an unusable `Location` is
+  handled as the redirect it is.** From 2.16.2 a client that does not follow
+  redirects gets such a 3xx as a reply, where earlier releases raised. The
+  console's proxies now relay it instead of answering 502, and `web_fetch` and
+  `open_preview` follow a `Location` that has the request's scheme and no host,
+  such as `http:foo`, as a path on the same host, which is looked up and
+  screened like every other hop. A `Location` that is not a URL, or that names
+  another scheme and no host, is still a fetch error.
+- **A `NO_PROXY` entry written `*.example.com` excludes that domain's
+  subdomains for every outbound connection.** httpx2 2.16.2 reads the entry
+  that way, so requests to those hosts from model providers, MCP servers, the
+  console's connections to nodes and the SDK now connect directly where they
+  went through `HTTP_PROXY` or `HTTPS_PROXY` before. The domain itself is still
+  proxied; write `example.com` to exclude both.
+- **A redirect is an error to the coordinator's tools and to the SDK.** A
+  coordinator's send, close, delete or spawn answered with a 3xx reported
+  success; it now reports `HTTP 302`. The SDK raises `TurnstoneAPIError` for a
+  3xx it did not follow, as the documentation says of every non-2xx reply,
+  where it raised a JSON error or returned an empty attachment: any 3xx with
+  an `httpx_client` that does not follow redirects, and one with no `Location`
+  otherwise. A scheduled task whose create is answered that way is tried again
+  like one answered with a 4xx, where the firing was recorded as unresolved.
+
+### Fixed
+
+- **URL fetches read `NO_PROXY` the way every other connection does.** The
+  fetch tools kept their own reading of it: a network such as `10.0.0.0/8`, a
+  bracketed IPv6 address or `*.example.com` was not honored, so the fetch was
+  refused with a request to configure `NO_PROXY`, and an entry with a path,
+  which excludes nothing, let fetches skip the proxy. They now use the HTTP
+  client's own reading.
+- **Adding an MCP server whose address redirects to an unusable `Location`
+  reports the redirect.** The status named an MCP protocol error from the
+  server.
+
+## [2026-11-11]
+
+### Fixed
+
+- **Assistant replies are styled the same in the console as on a node's own
+  page.** Tables, callouts, headings, emphasis, quotes, images, `<details>`
+  blocks, definition lists and footnotes were styled only on a node's page,
+  opened directly or as a proxied node view. In a workstream pane on the
+  console, and in a coordinator pane, a table had no borders, a callout was
+  plain text and headings were uncoloured. All three now use the node page's
+  styling, so a coordinator's replies change the most.
+- **A workstream pane behaves the same in the console as on a node's own
+  page.** In the console's pane an info line, such as a command's output, now
+  keeps its line breaks, your own messages use the brighter text colour, the
+  "Drop file to attach" overlay shows while a file is dragged over the pane,
+  and the composer's buttons stop animating when reduced motion is requested.
+  In a coordinator pane your own messages take the brighter colour too.
+- **Attachment chips above the message box are the same on every page.** A
+  node's own page still drew them as 280px pills, which pushed the remove
+  button onto a row of its own and clipped a text file's preview. It now
+  draws the chip the console already had.
+- **Copying a table with Enter shows its outcome on a node's page.** The
+  outline that flashes on a copied fence or diagram now flashes on a table
+  there too; the table's own focus ring used to cover it.
+- **Keyboard focus shows inside a `<details>` block in a reply.** The block's
+  summary showed no focus ring while closed, and a code fence or diagram
+  placed directly in the block showed only the top and bottom of its ring.
+  Both now show the whole ring.
+
+## [2026-11-10]
+
+> **Before upgrading:** the database advances from migration 088 to 089.
+> Migrations run automatically; upgrade every process that shares the database
+> together.
+>
+> - 089 adds an index on `audit_events`. PostgreSQL builds it without blocking
+>   writes, so with a large audit table the first start after the upgrade takes
+>   longer while it builds. A build that is interrupted is dropped and rebuilt
+>   at the next start.
+> - Tool restrictions placed on a coordinator with `/restrict` before the
+>   upgrade were held in memory only and are lost at the upgrade restart.
+>   Re-apply them afterwards; from then on they are saved.
+> - An open coordinator tab no longer keeps its coordinator loaded. One that the
+>   idle timeout closes now stays closed and its pane closes; open it again to
+>   continue. See **Changed** below.
+
+### Added
+
+- **Coordinator panes come back after a console restart.** A coordinator
+  pane's event stream now resumes a coordinator that was running when the
+  console stopped, so an open pane reconnects without a click, including one
+  that was reopened from the saved list and only read. A coordinator that was
+  closed, by a user, the idle timeout or the orphan sweep, stays closed. The
+  resume needs write scope. A console that takes longer than about a minute to
+  come back leaves the pane on its reconnect banner.
+- **Tool restrictions on a coordinator are saved and can be lifted.**
+  Restrictions placed with `POST /v1/api/workstreams/{ws_id}/restrict` now
+  survive a console restart and a close and reopen, which used to lift them
+  silently. `{"restore": [...]}` lifts restrictions. A call carries exactly one
+  of `revoke` and `restore`. Names are trimmed, a name with whitespace inside
+  or one that differs only in case from a known tool is refused, and a name no
+  tool matches is applied and listed in `unknown_tools`. When the change can't
+  be saved the call answers 503: a revoke stays active for the running session,
+  a restore lifts nothing. A fork does not inherit restrictions. See
+  [the coordinator API tour](docs/coordinator-api-tour.md).
+
+### Changed
+
+- **The interactive and coordinator panes share one stream and recovery
+  implementation (#904, #905).** They now behave the same when a stream drops,
+  a tab is hidden, a server restarts or the history has to be reloaded:
+  - A refused stream is redialled after 1, 2, 4, 8, 16 and 30 s and given up
+    after seven refusals in a row, about a minute; the pane then says
+    Disconnected and offers a reconnect. The interactive pane used to give up
+    after about 15 s, and the coordinator pane retried forever.
+  - The status bar names each phase in both panes: loading, connecting,
+    reconnecting, paused while hidden, catching up, history out of date, sign
+    in to reconnect, disconnected.
+  - Signing in again leaves a healthy stream alone and reloads no history.
+    When a different user signs in, the open workstream panes close and the
+    standalone coordinator page reloads.
+  - Events that arrive while the history reloads are held and shown after it,
+    so a rewind or retry no longer drops or repeats rows of a turn that is
+    already running.
+  - Every history load is bounded: 15 s, doubling to 120 s while loads keep
+    expiring.
+  - An edit-and-resend written before the signed-in user changed is not sent.
+    The text goes back to the composer with a note.
+  - Stream messages in the browser console name the workstream.
+- **A stream error no longer reopens a coordinator.** The coordinator pane
+  used to request its workstream on every stream error, which reloaded a
+  coordinator that had been closed elsewhere or by the idle timeout for as long
+  as a tab stayed open. Closing a pane still leaves its session running; only
+  closing the session ends it.
+- **Closing a coordinator that isn't loaded closes it.** The close used to
+  answer 404 and the coordinator came back on the next open. It now answers 409
+  `workstream_lease_held` while another console holds the coordinator, and 503
+  when the close can't be recorded.
+- **Idle cleanup waits one window after a clean stop.** A process that stops
+  cleanly now records when it last held each workstream, as a crashed one
+  already did through its lease. The idle close and the pruning of old
+  workstreams leave a row alone for one window after that (the idle timeout
+  for the idle close; the orphan grace or the retention period for pruning),
+  where a clean stop used to make a workstream with an old last-use time
+  eligible at once. A coordinator reopened to read is therefore still
+  resumable after a console restart. Workstreams on nodes follow the same
+  rule. A custom storage backend gets it by setting the lease expiry to the
+  release time in `release_workstream_lease` instead of clearing it.
+- **`coordinator.restricted` audit rows** carry `restored` and `saved` beside
+  `revoked`.
+
+### Fixed
+
+- **A coordinator pane closes when its session is closed elsewhere**, from
+  another tab, by the idle timeout or by a delete, instead of staying open on a
+  reconnect banner. Unsent text in its composer is lost, as in an interactive
+  pane.
+- **Opening a session no longer reads every auto-approval in the audit log.**
+  The lookup of a workstream's recent auto-approvals uses the index migration
+  089 adds, so a wave of opens, such as the resumes after a console restart,
+  no longer queues behind it.
+- **Interactive pane:** a node restart shorter than a minute no longer needs a
+  manual reconnect, and hiding the tab no longer cancels the Stop button's
+  timers or voice playback.
+- **Coordinator pane:** a history reload that crossed a reconnect no longer
+  draws over the replayed events (#904).
+
+## [1.9.4]
+
+> **Before upgrading:** the database stays at migration 088.
+>
+> - A config file named by `--config` or `TURNSTONE_CONFIG` must exist, and a
+>   config.toml that can't be read or parsed now stops the process instead of
+>   running without its settings. Check that each service starts.
+> - With `tools.web_fetch_alias` empty, a task agent's `web_fetch` reads pages
+>   with the task agent's model, so a task agent on its own model sends the
+>   pages it fetches to that model's endpoint. See **Changed** below.
+> - The Helm chart needs Kubernetes 1.29 or newer and a JWT signing secret
+>   (`auth.existingSecret` or `auth.jwtSecret`), and its pods no longer share a
+>   process namespace, so `kubectl debug` needs `--target`.
+
+### Added
+
+- **Pick the model `web_fetch` reads pages with (#1590).** Models → Roles → Web
+  fetch (`tools.web_fetch_alias`) names the model that reads a fetched page or
+  PDF and answers the question, in conversations and task agents; empty keeps
+  the model that called `web_fetch`. A set alias that can't be used makes
+  `web_fetch` refuse the call before approval rather than read with another
+  model. This model reads the untrusted page itself, so it has to ignore
+  instructions planted in it; smaller models do that less reliably. See
+  [the settings guide](docs/settings.md#web_fetch-model).
+- **`[auth] jwt_secret` and `[oidc] client_secret` may be `secret://`
+  references (#1335).** In config.toml or in `TURNSTONE_JWT_SECRET` and
+  `TURNSTONE_OIDC_CLIENT_SECRET`. Each is resolved once at startup: the server,
+  console and channel gateway stop when it can't be, and a tool warns and goes
+  on without it. A rotated value takes effect at the next start, and the JWT
+  secret must match everywhere, so restart the console, every node and the
+  gateway together. A model key or MCP header reference that resolves to either
+  secret is refused, so a bootstrap secret kept in the store stays out of reach
+  of anyone who can write a reference. `tls list` and `/cluster` now read the
+  JWT secret from `[auth] jwt_secret` as well as the environment.
+- **Helm: a configuration file and secret mounts.** `config.file` holds a
+  config.toml, rendered into a Secret and mounted read-only in the server and
+  console pods, and a change rolls them; `config.existingSecret` mounts your own
+  Secret instead, and `config.secretMounts` mounts Kubernetes Secrets at the
+  paths you give. Together they turn on `secret://` references on Kubernetes
+  and give startup secrets the chart could not take before, such as the
+  `[security]` encryption keys, a place. See
+  [the chart README](deploy/helm/turnstone/README.md#configuration-file).
+- **Helm: single sign-on from values.** `oidc.issuer`, `oidc.clientId`,
+  `oidc.redirectBase` and the client secret (`oidc.clientSecret` or
+  `oidc.existingSecret`, which may be a `secret://` reference) turn on login
+  through an OpenID Connect provider; `oidc.scopes` and `oidc.providerName` are
+  optional, and `oidc.redirectBase` alone serves per-user MCP authorization
+  without single sign-on. The render stops when a required value is missing.
+  Rarer `[oidc]` settings go in `config.file`, which may not repeat the keys the
+  values set. See
+  [the chart README](deploy/helm/turnstone/README.md#single-sign-on).
+- **Helm: MCP servers as sidecars of the server pod (#1326).** `server.sidecars`
+  lists containers that share the server pod's `/workspace` with the model's
+  shell and file tools, each a container spec plus the `port` it listens on; the
+  install notes print the localhost URL to register in the console. Sidecars
+  get none of the chart's secret env and no service-account token. Read
+  [the chart README](deploy/helm/turnstone/README.md#mcp-servers) first: it says
+  what a sidecar can reach and what reaches it.
+
+### Changed
+
+- **A config file that is missing or broken stops the process.** A path named
+  by `--config` or `TURNSTONE_CONFIG` that doesn't exist, or a config.toml that
+  can't be read or parsed, used to run as an empty configuration with at most a
+  warning; every service now stops at startup with the path and reason logged.
+  Only the default path may be absent. `turnstone-doctor` notes a missing named
+  path and reads the configuration files it discovered instead.
+- **A task agent's `web_fetch` reads with the task agent's model.** With
+  `tools.web_fetch_alias` empty, it used the conversation's model. A task agent
+  on its own model (`model.task_alias`, `[model].task_model` or
+  `[model].agent_model` in config.toml, or the call's `model=`) now sends the
+  raw pages it fetches, approved private-network pages included, to that
+  model's endpoint, against its bill and context window, and that model has to
+  ignore instructions planted in them. A task agent on the conversation's model
+  reads at the task effort when one is set. Set `tools.web_fetch_alias` to
+  choose the model that reads pages.
+- **Helm: Kubernetes 1.29 or newer.** Sidecars render as native sidecars, which
+  need it; `kubeVersion` stops an install or upgrade on an older cluster.
+- **Helm: a render without a JWT signing secret stops.** With
+  `auth.existingSecret` and `auth.jwtSecret` both empty, the server used to exit
+  at startup; the render now stops with the reason.
+- **Helm: the server and console run under tini as PID 1.** The chart's
+  `command:` replaced the image's entrypoint, so the pods shared a process
+  namespace to have orphaned processes, such as a stdio MCP server's helpers,
+  reaped. Each container's command now names tini, as the image's entrypoint
+  does, and the pods no longer share a process namespace, so `kubectl debug`
+  needs `--target` to see a service's processes.
+
+### Removed
+
+- **The startup warning that config.toml is group- or world-readable.** A
+  read-only container mount is root-owned and readable by design, and a process
+  that doesn't own the file can't change its mode.
+
+### Fixed
+
+- **PDF and audio files can be attached when starting a workstream.** The
+  dashboard composer, the New workstream dialog and the console launcher refused
+  them, and a create held every file to the 4 MiB image cap. Each file now has
+  its own type's cap (PDF 32 MiB, audio 25 MiB, images 4 MiB, text 512 KiB), one
+  create's files may total 64 MiB, and a file the server refuses stops the
+  create before anything is created.
+- **A refused file no longer hides or drops the rest of a drop.** The files
+  dropped before it went out with the create without showing, and the files
+  after it were lost. All three composers now say why a file was refused and
+  still stage and show the others.
+- **The dashboard clears after starting a workstream.** Its message and staged
+  files stayed and went out again with the next create. A file staged while the
+  create runs is kept.
+- **A speech-to-text alias that can't run no longer hands audio to perception
+  (#1572).** When `audio.stt_model_alias` names an alias that is missing, can't
+  transcribe or fails, an audio attachment gets a placeholder naming the alias,
+  and an empty transcript gets one saying the alias found no speech. Perception
+  still takes audio attachments when the setting is empty.
+
+### Security
+
+- **A `[secrets.file]` root may not contain the pod's service-account token.**
+  Where Kubernetes mounts one, such a root is refused at startup, as a root
+  holding config.toml or the Vault login credential already was; a
+  `secret://file` reference under it could have sent the token to a URL of its
+  author's choosing.
+
+## [1.9.3]
+
+> **Before upgrading:** the database advances from migration 086 to 088.
+> Migrations run automatically; upgrade every process that shares the database
+> together.
+>
+> - 087 deletes the retired `coordinator.max_active` setting, since coordinators
+>   no longer have a session cap.
+> - 088 gives the built-in admin and operator roles the new `files.write`
+>   permission. Holders can upload files into a node's workspace, `/data` and
+>   `/tmp` from the Files pane. Revoke it with a role override where that is too
+>   broad; viewer and custom roles are unchanged.
+> - A `judge.model`, `judge.output_guard_model` or per-workstream `judge_model`
+>   that names a model that isn't loaded, such as a raw model id or a removed
+>   alias, no longer runs on another model: that judge stays off until it names
+>   a loaded model. Check these settings after upgrading.
+> - The `wait_ended` event no longer carries the children's messages, and a
+>   session create that fails for any reason but a full node answers `500`
+>   instead of `429`. See **Changed** and **Fixed** below.
+
+### Added
+
+- **Upload files from the Files pane.** Select **Upload**, or drag files onto the
+  directory browser, to upload them to the directory shown. Uploads need
+  `files.write` as well as browsing access, never replace an existing name
+  (`409`), take up to 100 files per batch and 64 MiB per file, and don't create
+  directories. The console streams the bytes to private staging on the node, and
+  a file appears once its upload completes. See
+  [Files pane](docs/console.md#files-pane) and
+  [its API](docs/api-reference.md#workspace-files).
+- **Large text files preview in part.** Text and Markdown previews in the Files
+  pane start with the first 256 KiB, and **Load more** extends them in 256 KiB
+  steps up to 2 MiB; above 512 KiB they used to be refused. **Copy shown text**
+  copies the visible part, and **Download** still saves the whole file. The
+  preview API takes `limit` for a prefix and reports it in `X-Preview-Truncated`,
+  `X-Preview-Bytes` and `X-File-Size`.
+- **Tool cards show the whole call and the whole result.** Each card's call line
+  has a **full call** button that opens the arguments exactly as the model wrote
+  them, credentials redacted, on live cards, after a reload, in sub-agent cards
+  and on calls awaiting approval, so a call can be read in full before it is
+  approved. A result too long for its box gets a **show all** button, which also
+  shows past the 64 KiB display cut. The `tool_pending`, `tool_info` and
+  `approve_request` events now carry each call's `arguments`. Sub-agent cards
+  rebuilt after a reload keep each call's arguments whole instead of cutting
+  them at 2,000 characters; the store they come from is capped at 16 MB of text
+  per open workstream.
+- **Coordinators and `task_agent` are no longer offered models meant for other
+  jobs (#1529).** A new setting, `model.hide_utility_aliases`, on by default,
+  keeps an alias set for Judge, Output guard judge, Speech-to-text,
+  Text-to-speech, Perception or Reranker out of a coordinator's `list_nodes` and
+  `task_agent`'s alias list. Rerankers and speech-only models, which can't hold a
+  chat, are never listed. The default alias stays listed, naming a hidden alias
+  still works, and the admin console still shows every alias. Rows in
+  `node_metadata`'s `models` entry gain an `offered` flag.
+- **A task agent's open step list closes from its end.** A **hide steps** control
+  under the last step folds the card back to its "N steps" bar. It is absent
+  while a step in the card waits for approval.
+- **Expand all on the admin Settings and Nodes tabs.** A toolbar button opens
+  every section, then reads **collapse all**. A node with one metadata key now
+  reads "(1 key)", not "(1 keys)".
+
+### Changed
+
+- **`wait_ended` carries each child's state without its message.** Its per-child
+  `results` hold `state`, `tokens`, `updated` and `name`, as `wait_progress`
+  does; a consumer that read messages there reads them from the wait's tool
+  result instead.
+- **The container image runs npx-based MCP servers on Node.js 26** (was 24).
+
+### Fixed
+
+- **A judge model that can't be used is never replaced by another model
+  (#1529).** A set `judge.model`, `judge.output_guard_model` or per-workstream
+  `judge_model` whose alias isn't loaded, or whose client can't be built, used to
+  run on another model, such as the session's own, so the model doing the work
+  could approve its own tool calls through Smart Approvals. That judge now
+  doesn't run: tool calls get no verdict, each waits for a person unless a
+  policy or blanket approval covers it, and the output guard's regex stage
+  judges alone. Each try logs `judge.model_unavailable`, the web UI and terminal
+  show a one-time note, and the judge tries again after Sync to Nodes, a
+  settings edit or a model reload.
+- **Judge settings stay visible and in force (#1529).** The Models tab refuses to
+  delete, disable or rename a model that `judge.model` or
+  `judge.output_guard_model` names (`409 model_in_use`); the model pickers show
+  an unloaded `judge.model` as configured instead of blank; an edit of
+  `judge.model` reaches open workstreams at their next judge batch; and a stored
+  setting that stops decoding keeps the value that last loaded instead of its
+  default. `task_agent` says why a model it named can't run and no longer
+  suggests others.
+- **Opening more coordinators no longer evicts idle ones.** The five-session
+  coordinator cap is removed, so opening coordinators no longer evicts idle
+  sessions and churns the sidebar across browsers. Idle cleanup still applies.
+- **A session create reports a full node only when every slot is busy.** Any
+  other failure answered `429` with the raw error text, which the browser
+  retried as a rate limit; it now answers `500` with a correlation id, and a
+  scheduled task records the firing as unresolved instead of retrying it.
+- **An MCP tool with an invalid input schema no longer breaks the conversations
+  that offer it.** A provider that checks tool schemas refused every request
+  offering such a tool. A tool whose input schema is not valid JSON Schema, or
+  holds NaN or an infinity, is now left out of its server's catalog, and the
+  server's other tools stay available. The log, the server's status
+  (`skipped_tools`), the admin console's MCP Servers list (**tools skipped**) and
+  the connection test name each tool left out and the field that is wrong.
+  Provider rules beyond JSON Schema are not checked. `jsonschema` is now a
+  direct dependency.
+- **`wait_for_workstream` brings a child's message whole when the coordinator
+  has room for it.** It cut every message at 10 KiB, and on a small context a
+  large wait could be cut mid-JSON, losing children's ids and states. The result
+  is now fitted to the room the coordinator's context grants it: when the
+  messages don't all fit, as many as fit stay whole, smallest first, and the
+  rest share what is left, each cut from the end and marked `truncated` with
+  `message_chars`.
+- **`web_fetch` keeps the links on a page.** Each link now reads `[text](url)`,
+  its target resolved to an absolute URL, so the extraction model no longer has
+  to guess a link it was asked for; a target that could mislead keeps only its
+  text. The page and PDF extraction prompts tell the model to give URLs exactly
+  as the content has them and never invent one. Links lengthen a page's text, so
+  a long page reaches its extraction budget sooner. The HTML conversion also
+  drops comments and iframe content, keeps the text after a stray `<`, and no
+  longer spills markup from attribute values into the text.
+- **HTML handling in `web_fetch` and `open_preview` takes linear time (#1568).**
+  On some malformed markup, converting a page, or finding its title and where its
+  `<base href>` goes, took time growing with the square of its size.
+- **The output guard reads an `inspect_workstream` result's text, not its JSON
+  (#1522).** Every inspect raised a role-injection advisory from the child's own
+  system turns, while secrets and injection text escaped inside the JSON went
+  unseen. A value that is exactly a redaction marker also no longer counts as a
+  new credential leak each time a child's redacted result is read.
+
+### Security
+
+- **Keys and focus no longer approve a call no one meant to approve.** In the
+  interactive and coordinator panes, Enter on a focused **Deny** button approved
+  the call, and a newly arrived approval card or verdict took focus from
+  wherever it was, a text field included, so the next keys typed approved or
+  denied it. A focused control now handles its own Enter, focus moves to a card
+  only when nothing holds it and never in a pane scrolled back, and in the
+  interactive pane Ctrl, Cmd and Alt combinations no longer approve or deny.
+- **Control characters a model or tool writes are shown, not obeyed (#1559).**
+  Tool cards, the approval preview and full call, the terminal client and the
+  coordinator's children tree show them as symbols (an escape as `␛`), so a
+  carriage return or escape sequence can no longer make a command read `ls -la`
+  when it goes on to fetch and run a script. An MCP server's error text, log
+  messages and skipped tool names show every unprintable character, direction
+  overrides and zero-width characters included, as a space.
+- **The children tree redacts a call awaiting approval.** Its preview, the
+  verdict and the policy-block banner showed credentials in the clear, and a
+  one-line bash command showed no command at all; it now shows the call's
+  header line.
+- **More secrets are redacted.** Passwords in `postgres://` URLs, and DSA,
+  encrypted and PGP private keys, are redacted in tool results, the judge's
+  input, logs and the web cards. A private key cut by the coordinator's 64 KiB
+  display limit no longer shows its first lines, and redacting `.env`-style lines
+  or private keys no longer takes time growing with the square of the text's
+  length (9 seconds for 320 KB on the server).
+- **Discord and Slack approval cards show model-written text as written.**
+  Markdown in a command or the judge's summary is escaped, so it can't hide part
+  of a command or add a verdict line or link beneath the real one; the summary
+  is one line of at most 400 characters. On Slack, a call with no preview shows
+  its header line instead of only the tool's name.
+
 ## [1.9.2]
 
 > **Before upgrading:** the database advances from migration 084 to 086.

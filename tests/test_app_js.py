@@ -13,14 +13,18 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from tests._js_harness_helpers import run_node_source, slice_braced_block
+from tests._js_harness_helpers import extract_braced, run_node_source, slice_braced_block
 from tests._js_harness_helpers import strip_js_comments as _strip_js_comments
 
 _APP_JS = Path(__file__).resolve().parent.parent / "turnstone/ui/static/app.js"
 _INTERACTIVE_JS = Path(__file__).resolve().parent.parent / "turnstone/shared_static/interactive.js"
+_WORKSTREAM_SYNC_JS = (
+    Path(__file__).resolve().parent.parent / "turnstone/shared_static/workstream_sync.js"
+)
 _MCP_ERROR_JS = Path(__file__).resolve().parent.parent / "turnstone/shared_static/mcp_error.js"
 _SHELL_JS = Path(__file__).resolve().parent.parent / "turnstone/shared_static/shell.js"
 _REDACT_CREDENTIALS_JS = (
@@ -255,169 +259,6 @@ def test_replay_history_renders_persisted_verdict_badge() -> None:
         "otherwise the audit-trail data persisted to intent_verdicts "
         "doesn't surface on saved-workstream replays."
     )
-
-
-def test_refetch_history_seeds_resume_cursor_only_on_initial_connect() -> None:
-    """``_refetchHistory`` must seed ``_lastEventId`` from a non-null
-    ``data.cursor`` so the initial ``connectSSE`` opens with
-    ``?last_event_id=`` and takes the ``replay_ok`` fast-forward —
-    rebuilding the executing in-flight turn that ``/history`` omitted
-    (the fresh-connect-during-parallel-batch fix).
-
-    Two load-bearing guards are pinned here:
-
-    1. The seed is gated on ``seedCursor`` so ONLY callers that
-       reconnect (``_loadHistoryThenConnect`` — first paint, ws switch,
-       and both truncated-resync branches) seed it; the clear_ui
-       re-render caller runs on a LIVE stream with no reconnect and
-       must NOT rewind ``_lastEventId`` off the live position.
-    2. ``connectSSE`` gates the ``?last_event_id=`` param on
-       ``!= null`` (not truthiness) so a valid cursor of 0 — a brand-new
-       ws's first-turn boundary — isn't silently dropped to the fresh
-       snapshot path."""
-    body = _INTERACTIVE_JS.read_text(encoding="utf-8")
-    # ``_refetchHistory`` is an ``async`` method, which the shared
-    # ``_pane_method_offset`` header regex doesn't match — anchor on the
-    # definition directly and bound at the next method.
-    start = body.index("async _refetchHistory(")
-    end = body.index("handleEvent(", start)
-    fn = body[start:end]
-    # (1a) seed is gated on BOTH seedCursor AND a non-null cursor.
-    seed_re = re.compile(
-        r"if\s*\(\s*seedCursor\s*&&\s*data\.cursor\s*!=\s*null\s*\)\s*"
-        r"this\._lastEventId\s*=\s*data\.cursor"
-    )
-    assert seed_re.search(fn), (
-        "_refetchHistory must seed this._lastEventId only when "
-        "seedCursor AND data.cursor != null — so re-render callers don't "
-        "rewind the live stream and a 0 cursor still fast-forwards."
-    )
-    assert "seedCursor = false" in fn, (
-        "seedCursor must default false so the clear_ui re-render caller "
-        "(which passes only 2 args and stays on the live stream) never "
-        "seeds the cursor."
-    )
-    # (1b) the initial-connect path opts in with seedCursor=true.
-    assert "_refetchHistory(wsId, token, true)" in body, (
-        "_loadHistoryThenConnect must call _refetchHistory(..., true) so "
-        "the reconnecting initial-connect path is the only seeder."
-    )
-    # (2) connectSSE gates the last_event_id param on != null, not
-    # truthiness, and a recorded truncation gap overrides the live cursor
-    # (the connect-chokepoint half of the gap-repair guarantee).
-    assert re.search(
-        r"const connectCursor =\s*this\._truncatedFromCursor != null\s*"
-        r"\?\s*this\._truncatedFromCursor\s*:\s*this\._lastEventId;",
-        body,
-    ), (
-        "connectSSE must present the truncation-time cursor while a gap "
-        "is on record — the advanced live cursor would draw replay_ok "
-        "and silently forget the gap."
-    )
-    assert re.search(
-        r"if\s*\(\s*connectCursor\s*!=\s*null\s*\)\s*\{\s*"
-        r"evtUrl\s*\+=\s*\"\?last_event_id=\"",
-        body,
-    ), (
-        "connectSSE must gate the ?last_event_id= param on "
-        "connectCursor != null (not truthiness) — else a cursor of 0 "
-        "(brand-new ws first turn) is dropped to the fresh snapshot path."
-    )
-
-
-def test_initial_history_handoff_token_is_one_shot_and_resyncs_on_mismatch() -> None:
-    """The opaque /history handoff belongs only to the next SSE bootstrap.
-
-    It must survive a hidden-tab deferral, compose with a valid cursor of 0,
-    and be consumed only after an EventSource is constructed.  A server-side
-    revision mismatch takes the full REST-history path; it must never try to
-    heal a missing committed row with numeric ring replay.
-    """
-    body = _INTERACTIVE_JS.read_text(encoding="utf-8")
-    start = body.index("  connectSSE(wsId) {")
-    end = body.index("  _onVisibilityChange() {", start)
-    connect = body[start:end]
-
-    hidden = connect.index("if (document.hidden)")
-    capability = connect.index('"user_turn=1"')
-    handoff_query = connect.index('"history_token="')
-    construct = connect.index("new EventSource(evtUrl)")
-    consume = connect.index("this._historyHandoffToken = null;", construct)
-    assert capability < hidden < handoff_query < construct < consume, (
-        "the bootstrap token must survive hidden-tab deferral and be consumed "
-        "only by a successfully constructed EventSource"
-    )
-    assert 'evtUrl += "?last_event_id="' in connect
-    assert '(evtUrl.includes("?") ? "&" : "?")' in connect, (
-        "history_token must compose with ?last_event_id=0 instead of replacing it"
-    )
-    assert connect.count('"user_turn=1"') == 1
-
-    refetch_start = body.index("async _refetchHistory(")
-    refetch_end = body.index("_beginReplayQuiesce(", refetch_start)
-    refetch = body[refetch_start:refetch_end]
-    assert re.search(
-        r"if\s*\(seedCursor\)\s*\{\s*this\._historyHandoffToken\s*=\s*"
-        r"typeof data\.handoff_token === \"string\"",
-        refetch,
-    ), "only a seeded history fetch may arm the initial SSE handoff"
-
-    mismatch = body.index('case "history_resync"')
-    truncated = body.index('case "replay_truncated"', mismatch)
-    mismatch_case = body[mismatch:truncated]
-    assert "this._historyRepair.begin(this.wsId);" in mismatch_case
-    assert "last_event_id" not in mismatch_case
-
-    # Once the server says the rendered history revision is stale, every
-    # reconnect chokepoint must fail closed until a new response has rendered
-    # and supplied its proof.  A failed fetch schedules one capped retry; it
-    # must not fall through to a cursorless/tokenless EventSource.  The latch,
-    # budget, backoff, and parked prompt moved into the shared controller
-    # (history_handoff.createHistoryHandoffRepair) — those are pinned there,
-    # once; what stays pinned HERE is the pane's use of it.
-    repair_guard = connect.index("if (this._historyRepair.isRepairing(wsId))")
-    assert repair_guard < handoff_query < construct
-    guard_end = connect.index("if (this._historyHandoffToken != null)", repair_guard)
-    guard = connect[repair_guard:guard_end]
-    assert "this._historyRepair.schedule();" in guard
-    assert "return;" in guard
-
-    load_start = body.index("_loadHistoryThenConnect(wsId, manualAttempt = false)")
-    load_end = body.index("async _refetchHistory(", load_start)
-    load = body[load_start:load_end]
-    # Admission before any work, then the budget charge, then exactly one
-    # handover of the verdict; the non-repair tail keeps its own reconnect.
-    admit = load.index("this._historyRepair.admitAttempt(manualAttempt)")
-    start_attempt = load.index("this._historyRepair.startAttempt(manualAttempt,", admit)
-    settle = load.index("this._historyRepair.settle({", start_attempt)
-    ordinary = load.index("// Ordinary first paint", settle)
-    assert admit < start_attempt < settle < ordinary
-    assert "hasToken: this._historyHandoffToken != null" in load[settle:ordinary]
-    assert "this.connectSSE(wsId);" not in load[settle:ordinary]
-    assert "return;" in load[settle:ordinary]
-
-    # Both terminal paths invalidate the in-flight load and kill the timer;
-    # a late retry/fetch settlement cannot resurrect the pane.
-    assert body.count("pane._historyRepair.clear();") >= 2
-
-    # The strong repair attempt has a logical 15s deadline, not merely an
-    # AbortController timeout: authFetch's Retry-After sleep is not abort-aware
-    # and old runtimes can lack AbortController entirely. The pane still owns
-    # this per-attempt bound (the coordinator bounds every /history centrally
-    # instead), and hands the controller a teardown that expires and settles
-    # the race so no detached pane waits for the deadline.
-    assert "Promise.race([" in load
-    assert "createHistoryHandoffDeadline(" in load
-    assert "deadlineHandle.promise" in load
-    assert "HISTORY_HANDOFF_FETCH_TIMEOUT_MS" in load
-    assert "if (repairAttempt && repairAttempt.expired) return;" in refetch
-    teardown = load[start_attempt:settle]
-    assert "deadlineHandle.dispose({ expire: true, resolve: true })" in teardown, (
-        "the mid-flight teardown must expire AND settle the race through the "
-        "module's dispose() — direct state-slot pokes are the drift the "
-        "shared handle exists to prevent."
-    )
-    assert "repairCtrl.abort()" in teardown
 
 
 def test_shared_utils_no_longer_defines_replay_advisories_after_tool() -> None:
@@ -1736,7 +1577,7 @@ def test_redact_credentials_runtime_smoke() -> None:
 
     mod_path = _REDACT_CREDENTIALS_JS.resolve()
     harness = (
-        "import { redactCredentials } from "
+        "import { redactCredentials, redactNamedValue } from "
         + json.dumps(str(mod_path))
         + ";\n"
         + "const q = redactCredentials('https://x?api_key=abc&u=foo');\n"
@@ -1800,6 +1641,10 @@ def test_redact_credentials_runtime_smoke() -> None:
         + "const up = redactCredentials('POSTGRESQL+PSYCOPG2://user:s3cret@db/app');\n"
         + "if (up !== 'POSTGRESQL+PSYCOPG2://user:[REDACTED:password]@db/app') "
         + "throw new Error('uppercase scheme conn redact failed: ' + up);\n"
+        + "// PostgreSQL's short scheme carries a password as the long one does\n"
+        + "const pgs = redactCredentials('postgres://user:s3cret@db:5432/app');\n"
+        + "if (pgs !== 'postgres://user:[REDACTED:password]@db:5432/app') "
+        + "throw new Error('postgres:// conn redact failed: ' + pgs);\n"
         + "// A bare JWT (no =, quote or @) redacts whole: pins eyJ in the prefilter\n"
         + "const jw = redactCredentials('session eyJhbGciOiJIUzI1NiJ9."
         + "eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U ok');\n"
@@ -1869,11 +1714,53 @@ def test_redact_credentials_runtime_smoke() -> None:
         + "if (redactCredentials(nbig) !== nbig) throw new Error('nested schemes altered');\n"
         + "if (Date.now() - t2 > 2000) "
         + "throw new Error('connection-string scan is not linear: ' + (Date.now() - t2) + 'ms');\n"
+        + "const sbig = '@ postgres://u:' + 'postgres://'.repeat(30000);\n"
+        + "const t3 = Date.now();\n"
+        + "if (redactCredentials(sbig) !== sbig) throw new Error('nested short schemes altered');\n"
+        + "if (Date.now() - t3 > 2000) "
+        + "throw new Error('short-scheme scan is not linear: ' + (Date.now() - t3) + 'ms');\n"
         + "const pbig = '%3DeyJ'.repeat(50000);\n"
         + "const t1 = Date.now();\n"
         + "if (redactCredentials(pbig) !== pbig) throw new Error('escaped eyJ run altered');\n"
         + "if (Date.now() - t1 > 2000) "
         + "throw new Error('escaped JWT scan is not linear: ' + (Date.now() - t1) + 'ms');\n"
+        + "// A run of capitals with no = after it, and BEGIN lines with no END: each\n"
+        + "// cut-off block runs to the next BEGIN, and the last has none after it\n"
+        + "const begin = '-----BEGIN PRIVATE KEY-----\\n';\n"
+        + "for (const [label, slow, want] of [['env-line', 'x=' + 'A'.repeat(320000), null],\n"
+        + "    ['private-key', begin.repeat(48000), '[REDACTED:private_key]'.repeat(47999) + begin]]) {\n"
+        + "  const t = Date.now();\n"
+        + "  if (redactCredentials(slow) !== (want === null ? slow : want)) "
+        + "throw new Error(label + ' run altered');\n"
+        + "  if (Date.now() - t > 2000) "
+        + "throw new Error(label + ' scan is not linear: ' + (Date.now() - t) + 'ms');\n"
+        + "}\n"
+        + "// An env key run may start with _ or digits and still name a secret\n"
+        + "for (const [env, want] of [['my_TOKEN=abcdef', 'my_TOKEN=[REDACTED:secret]'],\n"
+        + "    ['_SECRET_KEY=x', '_SECRET_KEY=[REDACTED:secret]'], ['9KEY=x', '9KEY=[REDACTED:secret]'],\n"
+        + "    ['_DATABASE_URL=x', '_DATABASE_URL=[REDACTED:secret]'], ['MONKEY=banana', 'MONKEY=banana']]) {\n"
+        + "  if (redactCredentials(env) !== want) "
+        + "throw new Error('env key redact failed: ' + env + ' -> ' + redactCredentials(env));\n"
+        + "}\n"
+        + "// The name rules for a value decoded from JSON, shown on its own\n"
+        + "if (redactNamedValue('password', 'hunter2-not-a-key') !== '[REDACTED:secret]') "
+        + "throw new Error('named secret not redacted');\n"
+        + "if (redactNamedValue('token', 'abc') !== '***') throw new Error('named token not masked');\n"
+        + "if (redactNamedValue('note', 'hello') !== 'hello') throw new Error('plain value changed');\n"
+        + "// A quote in a named value can't end the name rule's match short\n"
+        + "if (redactNamedValue('password', 'p\"ssw0rd-hunter2-long') !== '[REDACTED:secret]') "
+        + "throw new Error('named secret with an early quote shown');\n"
+        + "if (redactNamedValue('token', \"ab'cd\") !== '***') "
+        + "throw new Error('named token with a quote not masked whole');\n"
+        + "// Every private-key header; a cut-off key runs to the next BEGIN\n"
+        + "for (const label of ['DSA PRIVATE KEY', 'ENCRYPTED PRIVATE KEY', 'PGP PRIVATE KEY BLOCK']) {\n"
+        + "  const k = redactCredentials('-----BEGIN ' + label + '-----\\nMIIB\\n-----END ' + label + '-----');\n"
+        + "  if (k !== '[REDACTED:private_key]') throw new Error(label + ' not redacted: ' + k);\n"
+        + "}\n"
+        + "const cut = redactCredentials('-----BEGIN RSA PRIVATE KEY-----\\nMIIEow\\n'\n"
+        + "  + '-----BEGIN PRIVATE KEY-----\\nMIIEvQ\\n-----END PRIVATE KEY-----');\n"
+        + "if (cut !== '[REDACTED:private_key][REDACTED:private_key]') "
+        + "throw new Error('cut-off key shown: ' + cut);\n"
         + "// A percent-encoded parameter with no =, quote or @ in sight: pins %3D in the prefilter\n"
         + "const pq = redactCredentials('next%3Faccess_token%3Dya29.a0AfH6SMBx3kQ9zTy');\n"
         + "if (pq !== 'next%3F[REDACTED:secret]') "
@@ -1973,8 +1860,8 @@ def _onerror_block(body: str, anchor_substring: str) -> str | None:
 def _onerror_preserves_native_reconnect(body: str, source_var: str) -> tuple[bool, str]:
     """Return (passed, reason).
 
-    ``source_var`` is the EventSource handle (e.g. ``this.evtSource``,
-    ``globalEvtSource``, ``evtSource``).  An onerror handler passes if:
+    ``source_var`` is the EventSource handle (``globalEvtSource`` for the dashboard's global
+    stream, its one caller now).  An onerror handler passes if:
       1. Either it never calls ``source_var.close()`` directly OR every
          such close is inside a 401-detection branch / login-overlay
          early-return / wsId-reassignment branch (allowed terminal
@@ -1991,10 +1878,10 @@ def _onerror_preserves_native_reconnect(body: str, source_var: str) -> tuple[boo
         # naked close() outside a terminal branch; rely on the regex
         # search below as well.
         pass
-    # Walk lines, track depth of common terminal branches.  Simple
-    # heuristic: any ``source_var.close()`` line that isn't preceded by
-    # ``status === 401`` or ``loginOverlay`` or ``disconnectSSE()`` in
-    # the surrounding line window is a defect.
+    # Walk lines, track depth of common terminal branches.  Simple heuristic: any
+    # ``source_var.close()`` line that isn't preceded by ``status === 401``, ``loginOverlay`` or a
+    # ``disconnectSSE()`` reassignment (no current caller has one) in the surrounding line window
+    # is a defect.
     pattern = re.compile(
         re.escape(source_var) + r"\.close\(\s*\)",
     )
@@ -2004,10 +1891,9 @@ def _onerror_preserves_native_reconnect(body: str, source_var: str) -> tuple[boo
     for m in matches:
         start = m.start()
         # Look back ~400 chars for a terminal-branch marker on the
-        # same conditional path.  ``r.status === 401`` is the canonical
-        # 401-detection guard; ``loginOverlay`` is the login-modal
-        # early-return; ``disconnectSSE()`` immediately followed by
-        # setting a new wsId is the reassignment path.
+        # same conditional path.  ``r.status === 401`` is the canonical 401-detection guard;
+        # ``loginOverlay`` is the login-modal early-return; ``disconnectSSE()`` followed by a new
+        # wsId would be a reassignment path.
         window = body[max(0, start - 400) : start]
         is_401_branch = "status === 401" in window or "r.status === 401" in window
         is_login_branch = "loginOverlay" in window
@@ -2022,27 +1908,9 @@ def _onerror_preserves_native_reconnect(body: str, source_var: str) -> tuple[boo
     return True, "all close() calls are in terminal branches (401 / login / reassign)"
 
 
-def test_pane_connectsse_onerror_preserves_native_reconnect() -> None:
-    """``Pane.connectSSE``'s onerror must not close evtSource on
-    transient errors — PR-D's reconnect-with-replay depends on native
-    EventSource auto-reconnect firing with the ``Last-Event-ID`` header."""
-    body = _strip_js_comments(_INTERACTIVE_JS.read_text(encoding="utf-8"))
-    # Slice the Pane.connectSSE method body, then the onerror handler
-    # inside it.  Reuse the indent-agnostic class-method finder.
-    method_start = _pane_method_offset(body, "connectSSE")
-    method = _slice_balanced_body(body, method_start)
-    assert method is not None, "Pane.connectSSE method body not found"
-    # ``_onerror_block`` re-strips internally; passing the already-
-    # stripped method body is idempotent (no comments left to strip).
-    onerror = _onerror_block(method, "this.evtSource.onerror")
-    assert onerror is not None, "Pane.connectSSE.onerror not found"
-    passed, reason = _onerror_preserves_native_reconnect(onerror, "this.evtSource")
-    assert passed, f"Pane.connectSSE.onerror regressed: {reason}"
-
-
 def test_connectglobalsse_onerror_preserves_native_reconnect() -> None:
-    """``connectGlobalSSE`` is the global-SSE counterpart of
-    Pane.connectSSE — same close-defeats-reconnect contract."""
+    """``connectGlobalSSE`` is the global-SSE counterpart of the per-pane stream (the sync
+    core's ``#onError`` in workstream_sync.js) — same close-defeats-reconnect contract."""
     body = _strip_js_comments(_APP_JS.read_text(encoding="utf-8"))
     fn = _slice_function_body(body, "connectGlobalSSE")
     assert fn is not None, "connectGlobalSSE not found"
@@ -2072,522 +1940,40 @@ def test_ws_activity_never_reinserts_a_closed_workstream() -> None:
     assert "if (roster)" in arm
 
 
-def test_coord_connectsse_onerror_preserves_native_reconnect() -> None:
-    """Coordinator's connectSSE has the same contract — without the
-    guard the coord's per-ws SSE silently drops events on any blip."""
-    coord_js = _REPO_ROOT / "turnstone/console/static/coordinator/coordinator.js"
-    body = _strip_js_comments(coord_js.read_text(encoding="utf-8"))
-    onerror = _onerror_block(body, "evtSource.onerror")
-    assert onerror is not None, "coordinator.js evtSource.onerror not found"
-    passed, reason = _onerror_preserves_native_reconnect(onerror, "evtSource")
-    assert passed, f"coordinator.js connectSSE.onerror regressed: {reason}"
-
-
 # ---------------------------------------------------------------------------
-# Coordinator-pane parity for the SSE overflow-recovery companions (issue #806).
-# The server-side fixes (emit-time batching, _ListenerQueue poison, out-of-band
-# closing) live in SessionUIBase and already cover EVERY SSE stream; these pin
-# the CLIENT-side companions ported into coordinator.js so it stops relying on
-# native reconnect alone — storm guard + degraded catch-up, close-on-hide /
-# replay-on-show, and drop-vs-render-wedge counters.
+# The coordinator pane's own counters and close-session (issue #806).  The overflow recovery,
+# close-on-hide and the frame counters are the shared sync core's
+# (tests/test_workstream_sync_js.py); what the coordinator keeps is pinned here.
 # ---------------------------------------------------------------------------
 
 
-def test_coord_imports_shared_overflow_helpers() -> None:
-    """coordinator.js consumes the SAME sse_overflow.js helpers as the
-    interactive pane (over the /shared mount) so the trip threshold and cooldown
-    ladder cannot drift between the two surfaces."""
-    body = _COORD_JS.read_text(encoding="utf-8")
-    m = re.search(
-        r"import \{([^}]*)\} from \"/shared/sse_overflow\.js\";",
-        body,
-        re.S,
-    )
-    assert m is not None, "coordinator must import the shared overflow helpers"
-    imported = m.group(1)
-    for name in (
-        "OVERFLOW_TRIP_COUNT",
-        "OVERFLOW_TRIP_WINDOW_MS",
-        "DEGRADED_COOLDOWN_BASE_MS",
-        "DEGRADED_COOLDOWN_MAX_MS",
-        "DEGRADED_COOLDOWN_RESET_MS",
-        "overflowWindowTripped",
-        "degradedCooldownStep",
-    ):
-        assert name in imported, f"{name} must be imported from /shared/sse_overflow.js"
-    # No local fork of the extracted pure functions on the coordinator side.
-    assert not re.search(r"^\s*function overflowWindowTripped\(", body, re.M)
-    assert not re.search(r"^\s*function degradedCooldownStep\(", body, re.M)
-
-
-def test_coord_stream_overflow_case_counts_and_rate_limits() -> None:
-    """The coordinator handles the id-less ``stream_overflow`` frame: count it
-    (drop-vs-wedge field instrumentation) and feed the rolling-window storm
-    guard, exactly like the interactive pane."""
-    body = _COORD_JS.read_text(encoding="utf-8")
-    assert 'case "stream_overflow":' in body
-    assert "noteStreamOverflow();" in body
-    # The health object carries all four field-forensics counters; the
-    # truncated-resync counter distinguishes the replay-window class from
-    # the dropped-events class (overflows).
-    health = re.search(r"const streamHealth = \{(.*?)\};", body, re.S)
-    assert health is not None, "streamHealth initializer not found"
-    for field in ("overflows: 0", "renderThrows: 0", "malformedFrames: 0", "truncatedGaps: 0"):
-        assert field in health.group(1), f"streamHealth must init {field!r}"
-    assert "streamHealth.overflows += 1;" in body
-    assert "streamHealth.malformedFrames += 1;" in body
-    # Exactly two render-throw increment sites: the noteRenderThrow helper
-    # (all three contained render/finalize catches route through it — they
-    # recover with a plain-text fallback, so console.warn) and the onmessage
-    # dispatch catch (console.error class — the event is dropped outright).
-    # The three recovered call sites are pinned by label so a new render path
-    # that forgets to count surfaces loudly.
-    assert body.count("streamHealth.renderThrows += 1;") == 2
-    helper = re.search(r"function noteRenderThrow\(where, err\)\s*\{(.*?)\n  \}", body, re.S)
+def test_coord_counts_the_render_throws_it_catches_itself() -> None:
+    """The coordinator counts only the render throws it catches and recovers from (streaming,
+    snapshot and final markdown renders), with the running total in each console line.  The
+    frame pipeline's guards (a throwing dispatch, a malformed frame, an overflow close) are the
+    sync core's, executed in tests/test_workstream_sync_js.py, so the pane keeps no stream
+    counters and handles no overflow frame."""
+    code = _strip_js_comments(_COORD_JS.read_text(encoding="utf-8"))
+    helper = re.search(r"function noteRenderThrow\(where, err\)\s*\{(.*?)\n  \}", code, re.S)
     assert helper is not None, "noteRenderThrow helper not found"
-    assert "streamHealth.renderThrows += 1;" in helper.group(1)
-    assert 'noteRenderThrow("streamingRender", e);' in body
-    assert 'noteRenderThrow("in_progress_snapshot render", e);' in body
-    assert 'noteRenderThrow("streamingRenderFinalize", e);' in body
-    # Overflow closes route through the ONE shared churn step (also fed by
-    # truncated resyncs — see the truncated fresh-connect test), keeping the
-    # class-specific instrumentation in noteStreamOverflow itself.
-    note = re.search(r"function noteStreamOverflow\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert note is not None, "noteStreamOverflow not found"
-    assert "recordChurnAndMaybeTrip();" in note.group(1)
-    # The counting step only counts + trips; the cooldown reset lives in
-    # enterDegradedCatchup (keyed off lastDegradedAt) — the finding [0] shape.
-    assert "degradedCooldownMs" not in note.group(1), (
-        "noteStreamOverflow must not touch the cooldown — that reset defeated the ladder escalation"
-    )
+    assert "caughtRenderThrows += 1;" in helper.group(1)
+    assert '" failed (caught render-throw total " +' in helper.group(1)
+    for site in ("streamingRender", "in_progress_snapshot render", "streamingRenderFinalize"):
+        assert f'noteRenderThrow("{site}", e);' in code, site
+    assert "streamHealth" not in code
+    assert 'case "stream_overflow":' not in code
 
 
-def test_coord_handleevent_dispatch_is_wedge_guarded() -> None:
-    """A throw escaping onmessage does NOT close the EventSource, so an
-    unguarded handler throw left the streaming refs stale and wedged every later
-    turn.  The coordinator wraps the dispatch and counts the throw (render-wedge
-    class) so a field report tells it apart from a dropped-events gap."""
-    body = _COORD_JS.read_text(encoding="utf-8")
-    m = re.search(r"try \{\s*handleEvent\(data\);\s*\} catch \(err\) \{(.*?)\}", body, re.S)
-    assert m is not None, "handleEvent(data) must be wrapped in try/catch in onmessage"
-    assert "streamHealth.renderThrows += 1;" in m.group(1)
-
-
-def test_coord_degraded_catchup_stops_live_stream_and_retries() -> None:
-    """Three overflow closes inside the window drop the coordinator to a
-    degraded catch-up: suspend the live stream, say so plainly, and reconnect
-    after a doubling cooldown — the reconnect replays the gap (or falls to the
-    /history floor once it outgrows the ring)."""
-    body = _COORD_JS.read_text(encoding="utf-8")
-    m = re.search(r"function enterDegradedCatchup\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert m is not None, "enterDegradedCatchup not found"
-    method = m.group(1)
-    assert "degradedCooldownStep(" in method
-    assert "lastDegradedAt = now" in method
-    # Suspend the stream BEFORE arming the retry timer (mirrors interactive's
-    # disconnect-then-rearm ordering) or the fresh timer is cancelled at once.
-    assert method.index("suspendStream()") < method.index("degradedTimer = setTimeout")
-    # Plain-language status, not a silent stall.
-    assert "catching up" in method
-    # A fresh connect must cancel a pending degraded timer so it can't
-    # double-open behind the retry — connectSSE's prologue routes through the
-    # shared closeStreamTransport teardown, which owns that clear (alongside
-    # the reconnect timer + the EventSource close/null).
-    conn = re.search(r"function connectSSE\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert conn is not None
-    assert "closeStreamTransport();" in conn.group(1)
-    teardown = re.search(r"function closeStreamTransport\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert teardown is not None, "closeStreamTransport not found"
-    assert "clearTimeout(degradedTimer)" in teardown.group(1)
-    assert "clearTimeout(reconnectTimer)" in teardown.group(1)
-    assert "evtSource = null;" in teardown.group(1)
-
-
-def test_coord_visibilitychange_closes_on_hide_reconnects_on_show() -> None:
-    """A hidden tab's throttled drain is the worst-case slow SSE consumer.  The
-    coordinator installs a visibilitychange handler that closes the stream on
-    hide (marking its OWN close via hiddenDisconnect) and reconnects on show from
-    the saved lastEventId, and removes the listener on teardown."""
-    body = _COORD_JS.read_text(encoding="utf-8")
-    assert 'document.addEventListener("visibilitychange", visHandler);' in body
-    assert 'document.removeEventListener("visibilitychange", visHandler);' in body
-    vis = re.search(r"function onVisibilityChange\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert vis is not None, "onVisibilityChange not found"
-    method = vis.group(1)
-    assert "document.hidden" in method
-    assert "suspendStream()" in method
-    assert "hiddenDisconnect = true;" in method
-    assert "else if (hiddenDisconnect)" in method
-    assert "connectSSE();" in method
-
-
-def test_coord_connectsse_defers_open_when_tab_hidden() -> None:
-    """connectSSE must never open an EventSource into a hidden tab — the single
-    chokepoint that also backstops a FIRST connect in a background tab (where the
-    close-on-hide handler never fires because there was no open stream).  It
-    marks hiddenDisconnect so the show edge owns the reconnect, marks the
-    deferral as a GAP (markStreamGap) so the eventual open runs the post-gap
-    recovery — without the mark a pane first opened in a background tab
-    silently missed every child/task created while hidden — and reports an
-    honest paused status instead of pinning "connecting" with no attempt in
-    flight."""
-    body = _COORD_JS.read_text(encoding="utf-8")
-    conn = re.search(r"function connectSSE\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert conn is not None
-    method = conn.group(1)
-    guard = method.index("if (document.hidden)")
-    open_idx = method.index("new EventSource(")
-    assert guard < open_idx, "the hidden guard must precede new EventSource"
-    head = method[guard:open_idx]
-    assert "markStreamGap();" in head, "the hidden deferral must count as a stream gap"
-    assert "hiddenDisconnect = true;" in head
-    assert "return;" in head
-    assert 'setSseStatus("paused' in head, "the deferral must report paused, not connecting"
-    # "connecting" is claimed only once an attempt actually starts — after
-    # the hidden guard, immediately before the EventSource construction.
-    connecting = method.index('setSseStatus("connecting')
-    assert guard < connecting < open_idx
-
-
-def test_coord_destroy_removes_visibility_handler_and_stream_transport() -> None:
-    """Teardown must detach the document-level visibilitychange listener (it
-    holds a strong ref to the closure) and tear down the stream transport —
-    closeStreamTransport closes the EventSource and cancels the reconnect +
-    degraded retry timers (pinned in the degraded-catchup test) — or a
-    destroyed pane leaks and a show edge / pending retry reopens its stream."""
-    body = _COORD_JS.read_text(encoding="utf-8")
-    d = re.search(r"function destroy\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert d is not None, "destroy not found"
-    method = d.group(1)
-    assert "removeVisibilityHandler();" in method
-    assert "closeStreamTransport();" in method
-
-
-def test_coord_close_session_detaches_visibility_reopen() -> None:
-    """coordCloseSession suspends the stream AND removes the visibilitychange
-    handler BEFORE awaiting the /close POST: a tab hide→show while the POST is
-    in flight must not reopen a stream against the workstream the server is
-    tearing down (404 / reconnect churn against a dead session).  The failure
-    paths resume via connectSSE, which reinstalls the handler at its
-    install-once chokepoint — so close-on-hide survives a failed close."""
-    body = _COORD_JS.read_text(encoding="utf-8")
-    m = re.search(r"async function coordCloseSession\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert m is not None, "coordCloseSession not found"
-    method = m.group(1)
-    suspend = method.index("suspendStream();")
-    unhook = method.index("removeVisibilityHandler();")
-    # The quoted URL fragment, not the bare word (comments mention /close too).
-    post = method.index('"/close"')
-    assert suspend < post, "stream suspension must precede the /close POST"
-    assert unhook < post, "visibility detach must precede the /close POST"
-    assert "resumeSse()" in method
-
-
-def test_coord_post_gap_sidebar_refresh_is_replay_aware() -> None:
-    """The replace-mode children/tasks refresh (a sidebar rebuild) must NOT
-    fire on every reconnect: child_ws_* / task-mutating events are ordinary
-    ring-buffer entries, so a cursor reconnect (replay_ok) redelivers them and
-    the sidebar heals through the normal handlers — a momentary blur→focus
-    under close-on-hide must not rebuild the sidebar.  The refresh fires
-    exactly when the replay cannot vouch for the gap: no resume cursor or an
-    over-threshold gap at onopen, or the server's replay_truncated envelope
-    (ring evicted), deduped per open via gapRefreshedAtOpen.  While a
-    truncation gap is on record the onopen arm stands down entirely
-    (truncatedFromCursor == null gate): the gap machinery owns sidebar
-    recovery — gap-start envelope refresh + heal-time refresh — and the
-    failed-resync retry loop (which nulls lastEventId and never re-seeds it
-    on failure) must not re-fire this refresh once per reconnect."""
-    body = _COORD_JS.read_text(encoding="utf-8")
-    conn = re.search(r"function connectSSE\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert conn is not None
-    method = conn.group(1)
-    gate = re.search(
-        r"wasReconnecting &&\s*truncatedFromCursor == null &&\s*"
-        r"\(lastEventId == null \|\| gapMs > GAP_REFRESH_THRESHOLD_MS\)",
-        method,
-    )
-    assert gate is not None, (
-        "onopen must gate the sidebar refresh on replay coverage AND on no "
-        "truncation gap being on record (the gap machinery owns recovery)"
-    )
-    assert "refreshSidebarAfterGap();" in method
-    assert "gapRefreshedAtOpen = true;" in method
-    # The ring-evicted signal triggers the same refresh (deduped per open).
-    trunc = re.search(r'case "replay_truncated":(.*?)break;', body, re.S)
-    assert trunc is not None, "replay_truncated case not found"
-    assert "refreshSidebarAfterGap()" in trunc.group(1)
-    assert "gapRefreshedAtOpen" in trunc.group(1)
-    # Deliberate suspends (hide / overflow / close-session) mark the gap so
-    # the next open participates in the recovery decision at all.
-    sus = re.search(r"function suspendStream\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert sus is not None, "suspendStream not found"
-    assert "markStreamGap();" in sus.group(1)
-    # The refresh helper carries the whole replace-mode bundle: children,
-    # tasks, and the live-badge purge (permanent 403/404 entries preserved).
-    ref = re.search(r"function refreshSidebarAfterGap\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert ref is not None, "refreshSidebarAfterGap not found"
-    assert "loadChildren({ replace: true });" in ref.group(1)
-    assert "loadTasks();" in ref.group(1)
-    assert "_liveBadgeCacheDelete(id)" in ref.group(1)
-
-
-def test_coord_defers_truncated_resync_and_consumes_at_idle() -> None:
-    """replay_truncated seen mid-stream must be DEFERRED, not dropped (matches
-    interactive's _pendingTruncatedResync): tearing down + refetching
-    immediately would detach the live bubble (content OR a reasoning-only
-    one), but skipping outright leaves the ring-evicted turns lost for the
-    session.  The guard covers both streaming targets and latches otherwise;
-    the next state_change=idle consumes the flag through the SAME dead-stream
-    flow as the immediate branch (loadHistoryThenReconnect, which owns the
-    streaming-ref reset) — recording the gap but NOT feeding the degraded
-    churn window (turn-settle timing already rate-limits this branch), and
-    NOT jittered (once per latch, staggered per pane by turn timing)."""
-    body = _COORD_JS.read_text(encoding="utf-8")
-    trunc = re.search(r'case "replay_truncated":(.*?)break;', body, re.S)
-    assert trunc is not None, "replay_truncated case not found"
-    t = trunc.group(1)
-    assert "if (!currentAssistantEl && !currentReasoningEl)" in t
-    assert "pendingTruncatedResync = true;" in t
-    st = re.search(r'case "state_change":(.*?)\n      case ', body, re.S)
-    assert st is not None, "state_change case not found"
-    s = st.group(1)
-    idle = re.search(r"if \(pendingTruncatedResync\) \{(.*?)\n          \}", s, re.S)
-    assert idle is not None, "idle-edge truncated consumption not found"
-    i = idle.group(1)
-    assert "pendingTruncatedResync = false;" in i
-    assert "recordTruncatedGap();" in i
-    assert "loadHistoryThenReconnect();" in i
-    # Consume the latch, THEN record the gap and run the fresh-connect flow.
-    consume = i.index("pendingTruncatedResync = false;")
-    load = i.index("loadHistoryThenReconnect();")
-    assert consume < load
-    # No churn feed and no jitter at the idle edge — noteTruncatedResync /
-    # scheduleTruncatedResync belong to the immediate branch only.
-    assert "noteTruncatedResync" not in i
-    assert "scheduleTruncatedResync" not in i
-    # And no in-place seedless refetch on either consumption path.
-    assert "refetchHistory();" not in i
-    assert "refetchHistory();" not in t
-
-
-def test_coord_truncated_resync_is_full_fresh_connect_with_churn_limit() -> None:
-    """replay_truncated = the stream admitted losing events past recovery.
-    The coordinator pane must treat the connection as DEAD and mirror
-    interactive.js's converged recovery design (the #882 parity port).
-
-    Pinned: (1) the truncation-time cursor is recorded KEEP-OLDEST at the
-    envelope, BEFORE the mid-stream branch, and the connect chokepoint
-    presents it over the advanced live cursor while set — the
-    interleaving-proof half of the gap-repair guarantee (a cancellable
-    timer alone silently loses the repair when a hide/show cycle lands
-    inside the jitter window); (2) the record is cleared ONLY by a
-    successful full render (refetchHistory, below the ``!hist`` guard) —
-    never by the teardown chokepoint or suspendStream; (3) the immediate
-    branch routes through ``noteTruncatedResync()`` and SKIPS the resync
-    when the limiter just tripped (the cooldown disconnected the stream;
-    a ``.finally`` reconnect would defeat it), else SCHEDULES the fresh
-    connect behind the herd-spreading jitter; (4) churn accounting is ONE
-    shared step (``recordChurnAndMaybeTrip``) fed by BOTH overflow closes
-    and truncated resyncs, so the trip parameters cannot silently diverge;
-    (5) the jitter scheduler dedups to one pending resync and its fire
-    path nulls the handle BEFORE loading (the teardown inside the load
-    would cancel the work it is part of), while ``closeStreamTransport``
-    owns cancellation of a merely-pending timer; (6) the dead-stream flow
-    tears down FIRST, resets the streaming refs (refetchHistory does not
-    null them, and the envelope's own in_progress_snapshot may have
-    re-created a bubble inside the jitter window), seeds via
-    ``refetchHistory(true)``, and reconnects in ``.finally`` gated on the
-    pane still owning its stream lifecycle (``visHandler`` — the destroy /
-    close-session sentinel); (7) every ``truncatedGaps`` bump routes
-    through the one increment+log step; (8) the old in-place seedless
-    refetch must not come back; (9) repair-intent supersession is ONE
-    site — refetchHistory's success path clears the gap record, the
-    deferred latch, AND any pending resync timer together (a failed fetch
-    returns above the block and clears none, keeping the resync armed as
-    repair owner; a latch or timer surviving a heal fired a phantom
-    resync whose failed-fetch leg reconnected cursorless with nothing
-    armed) — and clear_ui carries no path-local cancel of its own;
-    (10) the envelope's sidebar refresh is deduped per GAP
-    (isNewTruncationGap) on top of the per-open flag — a failed-resync
-    retry loop must not re-stampede /children + /tasks once per reconnect
-    — with the retry-window staleness covered instead by ONE heal-time
-    refresh on the successful render inside loadHistoryThenReconnect."""
-    body = _COORD_JS.read_text(encoding="utf-8")
-    trunc = re.search(r'case "replay_truncated":(.*?)break;', body, re.S)
-    assert trunc is not None, "replay_truncated case not found"
-    t = trunc.group(1)
-    # (1) keep-oldest record at the envelope, before the refs branch (the
-    # null-check rides the isNewTruncationGap capture, which also feeds the
-    # per-gap sidebar dedup below).
-    assert "if (isNewTruncationGap) {" in t
-    assert "truncatedFromCursor = lastEventId;" in t
-    record = t.index("truncatedFromCursor = lastEventId;")
-    branch = t.index("if (!currentAssistantEl && !currentReasoningEl)")
-    assert record < branch, "the gap must be recorded before the mid-stream branch"
-    # (10) sidebar refresh deduped per GAP as well as per open: a retry
-    # reconnect re-draws the envelope for the SAME unrepaired gap and must
-    # NOT re-stampede /children + /tasks (only /history rides the jitter).
-    assert "const isNewTruncationGap = truncatedFromCursor == null;" in t
-    assert t.index("const isNewTruncationGap") < record, (
-        "the new-gap capture must precede the keep-oldest record"
-    )
-    assert "if (isNewTruncationGap && !gapRefreshedAtOpen) refreshSidebarAfterGap();" in t
-    # (1) connect chokepoint: the recorded cursor overrides the live one,
-    # gated ``!= null`` (0/"0" are valid ids).
-    assert re.search(
-        r"const connectCursor =\s*truncatedFromCursor != null\s*"
-        r"\?\s*truncatedFromCursor\s*:\s*lastEventId;",
-        body,
-    ), (
-        "connectSSE must present the truncation-time cursor while a gap is "
-        "on record — the advanced live cursor would draw replay_ok and "
-        "silently forget the gap."
-    )
-    assert re.search(
-        r"if\s*\(\s*connectCursor\s*!=\s*null\s*\)\s*\{\s*"
-        r"url\s*\+=\s*\"\?last_event_id=\"",
-        body,
-    ), "connectSSE must gate ?last_event_id= on connectCursor != null"
-    # (2) cleared only by a successful full render — below the !hist guard,
-    # riding the wipe — and never by the teardown paths.  (Sliced to the
-    # next function boundary; the invariant is the ORDER, not the
-    # density, and a char-count window rots as at-site comments grow.)
-    start = body.index("async function refetchHistory(seedCursor = false)")
-    fn = body[start : body.index("\n  function ", start + 1)]
-    guard = fn.index("if (!hist) return;")
-    clear = fn.index("truncatedFromCursor = null;")
-    assert guard < clear, "the record must only clear once a payload rendered"
-    teardown = re.search(r"function closeStreamTransport\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert teardown is not None, "closeStreamTransport not found"
-    assert "truncatedFromCursor" not in teardown.group(1), (
-        "teardown must not clear the gap record — it is the durable repair state"
-    )
-    sus = re.search(r"function suspendStream\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert sus is not None
-    assert "truncatedFromCursor" not in sus.group(1)
-    # (3) limiter check gates the JITTERED fresh connect in the immediate
-    # branch.
-    assert "if (!noteTruncatedResync())" in t
-    assert "scheduleTruncatedResync();" in t
-    # (8) the old in-place seedless refetch must not come back in the case.
-    assert "refetchHistory();" not in t
-    # (4) ONE shared churn step, fed by both classes; ladder reset stays in
-    # enterDegradedCatchup.
-    churn = re.search(r"function recordChurnAndMaybeTrip\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert churn is not None, "recordChurnAndMaybeTrip not found"
-    c = churn.group(1)
-    assert "overflowTimes.push(now);" in c
-    assert "overflowWindowTripped(" in c
-    assert "enterDegradedCatchup();" in c
-    assert "return true;" in c
-    assert "return false;" in c
-    assert "degradedCooldownMs" not in c
-    over = re.search(r"function noteStreamOverflow\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert over is not None
-    assert "recordChurnAndMaybeTrip();" in over.group(1), (
-        "overflow closes must feed the same shared churn step"
-    )
-    note = re.search(r"function noteTruncatedResync\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert note is not None, "noteTruncatedResync not found"
-    n = note.group(1)
-    assert "recordTruncatedGap();" in n
-    assert "return recordChurnAndMaybeTrip();" in n
-    # (5) jittered scheduler: dedup guard, jitter const, null-before-load,
-    # cancellation owned by the teardown chokepoint.
-    sched = re.search(r"function scheduleTruncatedResync\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert sched is not None, "scheduleTruncatedResync not found"
-    s = sched.group(1)
-    assert "if (truncatedResyncTimer != null) return;" in s
-    assert "Math.random() * TRUNCATED_RESYNC_JITTER_MS" in s
-    null_then_load = s.index("truncatedResyncTimer = null;")
-    load = s.index("loadHistoryThenReconnect();")
-    assert null_then_load < load, (
-        "the firing path must null the handle BEFORE loading, or the "
-        "teardown inside loadHistoryThenReconnect would cancel the work it "
-        "is part of"
-    )
-    assert "clearTimeout(truncatedResyncTimer)" in teardown.group(1)
-    # (6) the dead-stream flow: teardown first, refs reset, seeded refetch,
-    # guarded .finally reconnect, deferred latch superseded.
-    flow = re.search(
-        r"function loadHistoryThenReconnect\(manualAttempt = false\)\s*\{(.*?)\n  \}",
-        body,
-        re.S,
-    )
-    assert flow is not None, "loadHistoryThenReconnect not found"
-    f = flow.group(1)
-    assert f.index("suspendStream();") < f.index("refetchHistory(true)")
-    assert "currentAssistantEl = null;" in f
-    assert "currentReasoningEl = null;" in f
-    assert "pendingTruncatedResync = false;" in f
-    # Reborn-ring convergence: the load must DROP the live cursor before the
-    # fetch — without this, a post-restart heal on an idle ws (no /history
-    # cursor) re-presents the frozen pre-restart cursor against the reseeded
-    # empty ring, draws replay_truncated forever, and parks the pane in
-    # degraded cooldown cycles.  Found by recovery_e2e --scenario
-    # coord-restart (browser-level); invisible to source-pattern tests —
-    # this pin only keeps the fix from being "simplified" away.
-    assert "lastEventId = null;" in f
-    assert f.index("lastEventId = null;") < f.index("refetchHistory(true)")
-    # The settle rides the outcome-threaded terminal .then (a rendered
-    # tokenless 200 downgrades to the tokenless bootstrap; failures retry),
-    # with rejections normalized ahead of it — LOUDLY (round-4 review: a
-    # bare `.catch(() => undefined)` silently swallowed render throws).
-    assert 'console.error("history load/render failed"' in f
-    assert ".then((outcome) => {" in f
-    assert f.index("refetchHistory(true)") < f.index('console.error("history load/render failed"')
-    assert "if (visHandler) connectSSE();" in f
-    # (10) heal-time sidebar refresh: once, on the successful render only
-    # (record cleared), only on the cursor-SEEDED heal (the cursorless
-    # heal's fresh-connect onopen runs the same refresh via its no-cursor
-    # arm), and standing down when a SLOW heal (past the cursor-trust
-    # window, measured off the same disconnectedAt) guarantees onopen's
-    # over-threshold refresh — the two arms are exclusive by construction.
-    # Never on the failed-fetch leg of the retry loop.
-    assert "const onopenWillRefresh =" in f
-    assert "GAP_REFRESH_THRESHOLD_MS" in f
-    assert "truncatedFromCursor == null &&" in f
-    assert "lastEventId != null &&" in f
-    assert "!onopenWillRefresh" in f
-    assert "refreshSidebarAfterGap();" in f
-    # (7) single truncatedGaps bump site (running-count console invariant).
-    assert body.count("streamHealth.truncatedGaps += 1;") == 1
-    rec = re.search(r"function recordTruncatedGap\(\)\s*\{(.*?)\n  \}", body, re.S)
-    assert rec is not None, "recordTruncatedGap not found"
-    assert "console.warn(" in rec.group(1)
-    # (9) repair-intent supersession lives in refetchHistory's success path
-    # — record + deferred latch + pending timer, all below the !hist guard
-    # — and clear_ui carries no path-local cancel of the TRUNCATED repair
-    # intent.  Pin the specific timer, not all clearTimeout: #894's
-    # staleRetryTimer re-arm cancel in clear_ui is the staleness latch's
-    # own machinery, deliberately armed there (see the coord latch-contract
-    # test), not a truncated-repair cancel.
-    assert "pendingTruncatedResync = false;" in fn
-    assert "clearTimeout(truncatedResyncTimer)" in fn
-    assert guard < fn.index("pendingTruncatedResync = false;")
-    assert guard < fn.index("clearTimeout(truncatedResyncTimer)")
-    cu = re.search(r'case "clear_ui": \{(.*?)\n      \}', body, re.S)
-    assert cu is not None, "clear_ui case not found"
-    assert "clearTimeout(truncatedResyncTimer)" not in cu.group(1)
-
-
-def test_coord_detects_server_restart_by_backwards_event_id() -> None:
-    """A coordinator process restart resets the per-ws event counter, and the
-    replay path reports replay_ok for a stale-high cursor (past the new max), so
-    the gap is unsignalled and the sidebar goes stale.  onmessage catches it: a
-    live event id below the saved cursor == the counter reset → pull
-    authoritative sidebar state (deduped per open against onopen's refresh),
-    checked BEFORE the cursor is overwritten."""
-    body = _COORD_JS.read_text(encoding="utf-8")
-    m = re.search(r"evtSource\.onmessage = function \(event\) \{(.*?)\n    \};", body, re.S)
-    assert m is not None, "onmessage handler not found"
-    handler = m.group(1)
-    assert "Number(event.lastEventId) < Number(lastEventId)" in handler
-    assert "!gapRefreshedAtOpen" in handler
-    assert "refreshSidebarAfterGap();" in handler
-    check = handler.index("Number(event.lastEventId) < Number(lastEventId)")
-    overwrite = handler.index("lastEventId = event.lastEventId;")
-    assert check < overwrite
+def test_coord_close_session_leaves_the_stream_up() -> None:
+    """Close-session leaves the stream up across its POST, as the interactive pane does: a failed
+    close keeps a live pane and a successful one tears the pane down or leaves the page, so the
+    method touches no stream state (no suspend, and no resume to forget on a failure path)."""
+    code = _strip_js_comments(_COORD_JS.read_text(encoding="utf-8"))
+    body = _slice_function_body(code, "coordCloseSession")
+    assert body is not None, "coordCloseSession not found"
+    assert "/close" in body
+    for touch in ("sync.", "EventSource", "visibilitychange"):
+        assert touch not in body, f"close-session reaches for {touch!r}"
 
 
 def test_sse_cursor_captured_from_message_event_never_the_source_object() -> None:
@@ -2607,7 +1993,7 @@ def test_sse_cursor_captured_from_message_event_never_the_source_object() -> Non
     On a DOMString this is behaviorally identical to truthiness (the
     valid id "0" is a truthy STRING; only "" and null/undefined are
     falsy here), so the pin is for cross-site symmetry with the NUMERIC
-    cursor gates (``_lastEventId != null`` / ``data.cursor != null``),
+    cursor gates (``lastEventId != null`` / ``data.cursor != null``),
     where truthiness genuinely drops a valid 0 — one visual idiom for
     every cursor guard keeps a future editor from "simplifying" the
     numeric ones to match a terser string form.
@@ -2637,13 +2023,10 @@ def test_sse_cursor_captured_from_message_event_never_the_source_object() -> Non
     dead_form = re.compile(r"(?:this\.)?\w*[Ee]vtSource\.lastEventId")
     for path, capture in (
         (
-            _INTERACTIVE_JS,
-            r'if \(e\.lastEventId != null && e\.lastEventId !== ""\) \{\s*'
-            r"this\._lastEventId = e\.lastEventId;",
-        ),
-        (
-            _COORD_JS,
-            r'if \(event\.lastEventId != null && event\.lastEventId !== ""\) \{',
+            _WORKSTREAM_SYNC_JS,
+            r"const id = event\.lastEventId;\s*"
+            r'if \(id != null && id !== ""\) \{\s*'
+            r"this\.#cursor = id;",
         ),
         (
             _APP_JS,
@@ -2662,6 +2045,16 @@ def test_sse_cursor_captured_from_message_event_never_the_source_object() -> Non
             f"{path.name}: MessageEvent cursor capture (with the "
             '``!= null && !== ""`` guard) not found'
         )
+    # The per-workstream stream's capture lives in the sync core, where the id
+    # is read off the message event and off nothing else; neither pane keeps a
+    # cursor of its own.
+    core_code = _strip_js_comments(_WORKSTREAM_SYNC_JS.read_text(encoding="utf-8"))
+    readers = re.findall(r"(\w+)\.lastEventId", core_code)
+    assert readers == ["event"], (
+        f"workstream_sync.js: lastEventId read off {readers} — only the message event carries it"
+    )
+    for pane in (_INTERACTIVE_JS, _COORD_JS):
+        assert "lastEventId" not in _strip_js_comments(pane.read_text(encoding="utf-8")), pane.name
     app_code = _strip_js_comments(_APP_JS.read_text(encoding="utf-8"))
     # Presentation: manual reconnects carry the stored cursor as a query
     # param, behind the same string-guard idiom (see docstring above for
@@ -2701,29 +2094,17 @@ def test_sse_cursor_captured_from_message_event_never_the_source_object() -> Non
 
 
 def test_interactive_history_is_rest_first_not_sse() -> None:
-    """PR A converged interactive onto coord's REST-first history
-    model: first paint and post-rewind re-render fetch ``GET /history``
-    over REST (``_loadHistoryThenConnect`` / ``_refetchHistory``), and
-    the server no longer replays the conversation inline over SSE — so
-    the client must no longer consume a ``history`` SSE event. Guards
-    against a regression that re-couples first paint to the removed
-    inline-history replay."""
+    """PR A converged interactive onto coord's REST-first history model: first
+    paint and the post-rewind re-render fetch ``GET /history`` over REST (the
+    sync core's seeded reload and seedless refetch, executed in
+    tests/test_stream_recovery_panes_js.py and tests/test_workstream_sync_js.py),
+    and the server no longer replays the conversation inline over SSE.  So the
+    pane must not consume a ``history`` SSE event, and it renders the
+    server-projected /history payload straight through replayHistory."""
     body = _INTERACTIVE_JS.read_text(encoding="utf-8")
-    assert "_loadHistoryThenConnect" in body, (
-        "REST-first first-paint helper missing — interactive must fetch "
-        "history via GET /history before connecting SSE (coord's model)."
+    assert "renderHistory: (messages) => this.replayHistory(messages)," in body, (
+        "the pane must render the projected REST /history payload through replayHistory"
     )
-    assert "_refetchHistory" in body
-    # Race/identity guard (PR #595 review follow-up): a load-generation token
-    # must discard a superseded refetch so a slow ws-A load cannot render over
-    # ws-B after a tab switch / child open.
-    assert "_historyLoadToken" in body, (
-        "missing the load-generation guard — a stale history refetch can "
-        "render the wrong workstream's history"
-    )
-    # Pre-PR-A interactive had no REST /history fetch; the quoted URL
-    # segment only appears in the new fetch concatenation.
-    assert '"/history"' in body
     # The inline SSE ``history`` event is no longer emitted server-side,
     # so the client must not handle it (history is REST-only now).
     assert 'case "history":' not in body
@@ -2734,9 +2115,6 @@ def test_interactive_history_is_rest_first_not_sse() -> None:
     assert "normalizeHistoryMessages" not in body, (
         "the client-side history normaliser was retired — interactive must "
         "consume the server-projected /history shape directly"
-    )
-    assert "this.replayHistory(data.messages" in body, (
-        "interactive must feed the projected REST /history payload straight to replayHistory"
     )
     idx = (Path(__file__).resolve().parent.parent / "turnstone/ui/static/index.html").read_text(
         encoding="utf-8"
@@ -4282,7 +3660,9 @@ def test_default_labels_name_a_model_the_list_lacks() -> None:
     assert "not available" not in label_fn
     node_src = _APP_JS.read_text(encoding="utf-8")
     picker_fn = node_src.split("function _populateModelSelect(", 1)[1].split("\n}\n", 1)[0]
-    assert 'defaultAlias + " (not available)"' in picker_fn
+    assert 'alias + " (not available)"' in picker_fn
+    # A judge alias this node hasn't loaded doesn't judge (#1529), so it reads the same way.
+    assert 'defaultLabel(defaults.judge_default_alias || "")' in picker_fn
     admin_src = _CONSOLE_ADMIN_JS.read_text(encoding="utf-8")
     schedule_fn = admin_src.split("function _decorateScheduleModelPlaceholder(", 1)[1].split(
         "\n}\n", 1
@@ -4292,3 +3672,423 @@ def test_default_labels_name_a_model_the_list_lacks() -> None:
     models_fn = admin_src.split("function _renderModels(", 1)[1].split("\n}\n", 1)[0]
     assert "' is disabled. Enable it, or set another default." in models_fn
     assert "' is not stored here or reported by any node. " in models_fn
+
+
+# The browser's checks before a create uploads its files: the interactive UI's
+# copy (new-workstream modal and dashboard composer) and the console launcher's.
+_ATTACH_CONST_NAMES = (
+    "IMAGE_MIMES",
+    "AUDIO_MIMES",
+    "AUDIO_EXTENSIONS",
+    "TEXT_APP_MIMES",
+    "TEXT_EXTENSIONS",
+    "KIND_CAPS",
+    "TOTAL_CAP",
+    "MAX_FILES",
+)
+_ATTACH_POLICIES = [
+    pytest.param(_APP_JS, "_ATTACH", "_attachmentKind", id="interactive"),
+    pytest.param(_CONSOLE_APP_JS, "_HOME", "_homeAttachmentKind", id="console"),
+]
+
+
+def _attach_policy_source(src: str, prefix: str) -> str:
+    """The ``<prefix>_*`` attachment constants declared in ``src``, as runnable JS."""
+    decls = []
+    for name in _ATTACH_CONST_NAMES:
+        m = re.search(
+            rf"^const {prefix}_{name} = (?:\[.*?\]|\{{.*?\}}|[^\n]*?);$", src, re.S | re.M
+        )
+        assert m, f"{prefix}_{name} not found"
+        decls.append(m.group(0))
+    return "\n".join(decls)
+
+
+def _attach_policy(path: Path, prefix: str) -> dict[str, Any]:
+    src = path.read_text(encoding="utf-8")
+    fields = ", ".join(f"{name}: {prefix}_{name}" for name in _ATTACH_CONST_NAMES)
+    proc = run_node_source(
+        _attach_policy_source(src, prefix) + f"\nconsole.log(JSON.stringify({{ {fields} }}));"
+    )
+    assert proc.returncode == 0, proc.stderr
+    policy: dict[str, Any] = json.loads(proc.stdout)
+    return policy
+
+
+def _default_accept_entries() -> set[str]:
+    """The entries of the shared composer's ATTACH_DEFAULT_ACCEPT (a workstream's own picker)."""
+    composer = (_APP_JS.parents[2] / "shared_static" / "composer.js").read_text(encoding="utf-8")
+    decl = re.search(r"var ATTACH_DEFAULT_ACCEPT =(.*?);", composer, re.S)
+    assert decl, "ATTACH_DEFAULT_ACCEPT not found in composer.js"
+    return set("".join(re.findall(r'"([^"]*)"', decl.group(1))).split(","))
+
+
+def test_pre_create_attachment_limits_match_the_server() -> None:
+    """Both copies hold the server's caps and types, so they refuse what a create would."""
+    from turnstone.core.attachments import (
+        _TEXT_ATTACHMENT_EXTENSIONS,
+        ALLOWED_AUDIO_MIMES,
+        AUDIO_SIZE_CAP,
+        CREATE_ATTACHMENTS_TOTAL_CAP,
+        IMAGE_SIZE_CAP,
+        MODEL_IMAGE_MIMES,
+        PDF_SIZE_CAP,
+        TEXT_DOC_SIZE_CAP,
+    )
+
+    interactive = _attach_policy(_APP_JS, "_ATTACH")
+    assert interactive["KIND_CAPS"] == {
+        "image": IMAGE_SIZE_CAP,
+        "pdf": PDF_SIZE_CAP,
+        "audio": AUDIO_SIZE_CAP,
+        "text": TEXT_DOC_SIZE_CAP,
+    }
+    assert interactive["TOTAL_CAP"] == CREATE_ATTACHMENTS_TOTAL_CAP
+    assert interactive["MAX_FILES"] == 10
+    assert sorted(interactive["IMAGE_MIMES"]) == sorted(MODEL_IMAGE_MIMES)
+    assert sorted(interactive["AUDIO_MIMES"]) == sorted(ALLOWED_AUDIO_MIMES)
+    assert sorted(interactive["TEXT_EXTENSIONS"]) == sorted(_TEXT_ATTACHMENT_EXTENSIONS)
+    # The audio extensions are the rest of a workstream picker's extensions.
+    picker_extensions = {e for e in _default_accept_entries() if e.startswith(".")}
+    assert sorted(interactive["AUDIO_EXTENSIONS"]) == sorted(
+        picker_extensions - _TEXT_ATTACHMENT_EXTENSIONS - {".pdf"}
+    )
+    assert _attach_policy(_CONSOLE_APP_JS, "_HOME") == interactive
+
+
+@pytest.mark.parametrize(("path", "prefix", "kind_fn"), _ATTACH_POLICIES)
+def test_pre_create_attachment_kinds(path: Path, prefix: str, kind_fn: str) -> None:
+    """PDFs and audio are taken by type or by extension; types the server refuses are not."""
+    src = path.read_text(encoding="utf-8")
+    cases = {
+        ("a.pdf", "application/pdf"): "pdf",
+        ("b.PDF", ""): "pdf",
+        ("c.mp3", "audio/mpeg"): "audio",
+        ("d.m4a", "audio/x-m4a"): "audio",
+        ("e.wav", ""): "audio",
+        ("f.png", "image/png"): "image",
+        ("g.gif", "image/gif"): "",
+        ("h.md", ""): "text",
+        ("i.exe", "application/x-msdownload"): "",
+    }
+    files = [{"name": name, "type": mime} for name, mime in cases]
+    harness = "\n".join(
+        [
+            _attach_policy_source(src, prefix),
+            extract_braced(src, f"function {kind_fn}(file) {{"),
+            f"const files = {json.dumps(files)};",
+            f"console.log(JSON.stringify(files.map((f) => {kind_fn}(f))));",
+        ]
+    )
+    proc = run_node_source(harness)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == list(cases.values())
+
+
+_ATTACH_SIZE_HELPERS = """
+const MiB = 1024 * 1024;
+const pdf = (size) => ({ name: "doc.pdf", type: "application/pdf", size });
+const mp3 = (size) => ({ name: "talk.mp3", type: "audio/mpeg", size });
+"""
+
+
+def test_pre_create_attachment_refusals() -> None:
+    """Each kind keeps its own cap, and one create's files share the total."""
+    src = _APP_JS.read_text(encoding="utf-8")
+    harness = "\n".join(
+        [
+            _attach_policy_source(src, "_ATTACH"),
+            extract_braced(src, "function _formatAttachSize(n) {"),
+            extract_braced(src, "function _attachmentKind(file) {"),
+            extract_braced(src, "function _attachmentRefusal(file, staged) {"),
+            _ATTACH_SIZE_HELPERS,
+            "const staged = [pdf(30 * MiB), mp3(24 * MiB)];",
+            "console.log(JSON.stringify([",
+            "  _attachmentRefusal(pdf(32 * MiB), []),",
+            "  _attachmentRefusal(pdf(32 * MiB + 1), []),",
+            "  _attachmentRefusal(mp3(25 * MiB + 1), []),",
+            "  _attachmentRefusal(pdf(10 * MiB), staged),",
+            "  _attachmentRefusal(pdf(10 * MiB + 1), staged),",
+            "  _attachmentRefusal(pdf(1), Array(10).fill(pdf(1))),",
+            '  _attachmentRefusal({ name: "x.exe", type: "", size: 1 }, []),',
+            "]));",
+        ]
+    )
+    proc = run_node_source(harness)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == [
+        "",
+        "doc.pdf exceeds the 32.0 MB cap",
+        "talk.mp3 exceeds the 25.0 MB cap",
+        "",
+        "doc.pdf would take the attachments over the 64.0 MB total",
+        "At most 10 attachments per workstream",
+        "Unsupported file type: x.exe (allowed: png/jpeg/webp images, PDF, audio, text)",
+    ]
+
+
+def test_both_pre_create_composers_stage_through_the_shared_check() -> None:
+    src = _APP_JS.read_text(encoding="utf-8")
+    for fn, staged in (
+        ("_newWsAddFiles", "_newWsStagedFiles"),
+        ("_addDashboardFiles", "_dashboardStagedFiles"),
+    ):
+        body = slice_braced_block(src, src.index(f"function {fn}(files) {{"))
+        assert body and f"_attachmentRefusal(f, {staged})" in body, fn
+
+
+def _console_stage_harness() -> list[str]:
+    """``_homeStageFile`` and the launcher code it calls, with the page around it stubbed."""
+    src = _CONSOLE_APP_JS.read_text(encoding="utf-8")
+    return [
+        _attach_policy_source(src, "_HOME"),
+        extract_braced(src, "function _homeFormatSize(n) {"),
+        extract_braced(src, "function _homeAttachmentKind(file) {"),
+        extract_braced(src, "function _homeStageFile(file) {"),
+        "globalThis.window = {};",
+        'let _launcherKind = "coordinator";',
+        "let _homeStagedFiles = [];",
+        'let lastError = "";',
+        "function _homeShowError(msg) { lastError = msg; }",
+        "function _homeRenderChips() {}",
+        _ATTACH_SIZE_HELPERS,
+        "const named = (f, name) => ({ ...f, name });",
+    ]
+
+
+def test_console_launcher_stages_pdf_and_audio_within_the_total() -> None:
+    harness = "\n".join(
+        [
+            *_console_stage_harness(),
+            "const steps = [",
+            "  pdf(33 * MiB), pdf(30 * MiB), mp3(24 * MiB), pdf(10 * MiB + 1), pdf(10 * MiB),",
+            "];",
+            "console.log(JSON.stringify(steps.map((f) => _homeStageFile(f) || lastError)));",
+        ]
+    )
+    proc = run_node_source(harness)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == [
+        "doc.pdf exceeds the 32.0 MB cap",
+        True,
+        True,
+        "doc.pdf would take the attachments over the 64.0 MB total",
+        True,
+    ]
+
+
+def test_console_launcher_refuses_an_eleventh_file_and_an_unsupported_type() -> None:
+    harness = "\n".join(
+        [
+            *_console_stage_harness(),
+            "for (let i = 0; i < 10; i++) {",
+            '  _homeStageFile({ name: "n" + i + ".md", type: "text/markdown", size: 1 });',
+            "}",
+            "const results = [",
+            '  _homeStageFile({ name: "n10.md", type: "text/markdown", size: 1 }) || lastError,',
+            "];",
+            "_homeStagedFiles = [];",
+            "results.push(",
+            '  _homeStageFile({ name: "x.exe", type: "application/x-msdownload", size: 1 }) ||',
+            "    lastError,",
+            ");",
+            "console.log(JSON.stringify(results));",
+        ]
+    )
+    proc = run_node_source(harness)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == [
+        "At most 10 attachments per workstream",
+        "Unsupported file type: x.exe (allowed: png/jpeg/webp images, PDF, audio, text)",
+    ]
+
+
+def test_console_launcher_keeps_a_refusal_shown_when_later_files_are_accepted() -> None:
+    # The composer stages a drop one file at a time, so a file accepted after a refused one
+    # must not clear the refusal, or the user never learns why a file is missing.
+    harness = "\n".join(
+        [
+            *_console_stage_harness(),
+            "const drop = [",
+            '  named(pdf(30 * MiB), "a.pdf"),',
+            '  named(pdf(30 * MiB), "b.pdf"),',
+            '  named(pdf(10 * MiB), "c.pdf"),',
+            '  { name: "notes.md", type: "text/markdown", size: 10 },',
+            "];",
+            "drop.forEach((f) => _homeStageFile(f));",
+            "const staged = _homeStagedFiles.map((f) => f.name);",
+            "console.log(JSON.stringify({ staged, shown: lastError }));",
+        ]
+    )
+    proc = run_node_source(harness)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {
+        "staged": ["a.pdf", "b.pdf", "notes.md"],
+        "shown": "c.pdf would take the attachments over the 64.0 MB total",
+    }
+
+
+@pytest.mark.parametrize(
+    ("fn", "staged", "error_fn", "render_fns"),
+    [
+        ("_newWsAddFiles", "_newWsStagedFiles", "_newWsError", ["_newWsRenderChips"]),
+        (
+            "_addDashboardFiles",
+            "_dashboardStagedFiles",
+            "_dashboardError",
+            ["_renderDashboardChips", "_refreshDashboardSubmitLabel"],
+        ),
+    ],
+    ids=["new-workstream", "dashboard"],
+)
+def test_a_refused_file_mid_batch_is_skipped_and_the_rest_staged(
+    fn: str, staged: str, error_fn: str, render_fns: list[str]
+) -> None:
+    # A refused file is named and skipped, and the files around it are staged and shown as
+    # chips, as the console launcher does, so nothing goes out with the create unseen.
+    src = _APP_JS.read_text(encoding="utf-8")
+    harness = "\n".join(
+        [
+            _attach_policy_source(src, "_ATTACH"),
+            extract_braced(src, "function _formatAttachSize(n) {"),
+            extract_braced(src, "function _attachmentKind(file) {"),
+            extract_braced(src, "function _attachmentRefusal(file, staged) {"),
+            extract_braced(src, f"function {fn}(files) {{"),
+            "globalThis.window = {};",
+            f"let {staged} = [];",
+            'let shownError = "";',
+            "let renderedNames = null;",
+            f"function {error_fn}(msg) {{ shownError = msg; }}",
+            *[
+                f"function {name}() {{ renderedNames = {staged}.map((f) => f.name); }}"
+                for name in render_fns
+            ],
+            _ATTACH_SIZE_HELPERS,
+            'const drop = ["a.pdf", "b.pdf", "c.pdf"].map((name) => ({ ...pdf(30 * MiB), name }));',
+            'drop.push({ name: "notes.md", type: "text/markdown", size: 10 });',
+            f"const handled = {fn}(drop);",
+            "console.log(JSON.stringify({ handled, renderedNames, shownError }));",
+        ]
+    )
+    proc = run_node_source(harness)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {
+        "handled": True,
+        "renderedNames": ["a.pdf", "b.pdf", "notes.md"],
+        "shownError": "c.pdf would take the attachments over the 64.0 MB total",
+    }
+
+
+def _dashboard_submit_harness() -> list[str]:
+    """``dashboardSubmit`` and the staging it uses, with the page and the network stubbed.
+
+    The stubbed create answers ``globalThis.createReply`` when a test sets it, and succeeds
+    otherwise.
+    """
+    src = _APP_JS.read_text(encoding="utf-8")
+    return [
+        _attach_policy_source(src, "_ATTACH"),
+        extract_braced(src, "function _formatAttachSize(n) {"),
+        extract_braced(src, "function _attachmentKind(file) {"),
+        extract_braced(src, "function _attachmentRefusal(file, staged) {"),
+        extract_braced(src, "function _addDashboardFiles(files) {"),
+        extract_braced(src, "function hideDashboard() {"),
+        extract_braced(src, "function dashboardSubmit() {"),
+        """
+globalThis.window = {};
+const els = {
+  "dashboard-input": { value: "summarize these", disabled: false },
+  "dashboard-submit-btn": { disabled: false },
+  "dashboard-model": { value: "" },
+  "dashboard-judge-model": { value: "" },
+  "dashboard-skill": { value: "" },
+  "dashboard-project": { value: "" },
+  "dashboard-persona": { value: "" },
+};
+globalThis.document = { getElementById: (id) => els[id] || null };
+class FormData {
+  constructor() { this.parts = []; }
+  append(key, value) { this.parts.push([key, value && value.name ? value.name : value]); }
+}
+globalThis.FormData = FormData;
+const sent = [];
+globalThis.authFetch = (url, opts) => {
+  sent.push(opts.body instanceof FormData ? opts.body.parts : opts.body);
+  const reply = globalThis.createReply || { ws_id: "w1", name: "n" };
+  return Promise.resolve({ json: () => Promise.resolve(reply) });
+};
+const workstreams = {};
+function switchTab() {}
+let _dashboardStagedFiles = [];
+let shown = "";
+let rendered = null;
+function _dashboardError(msg) { shown = msg; }
+function _renderDashboardChips() { rendered = _dashboardStagedFiles.map((f) => f.name); }
+function _refreshDashboardSubmitLabel() {}
+""",
+        _ATTACH_SIZE_HELPERS,
+        "const named = (f, name) => ({ ...f, name });",
+    ]
+
+
+def test_a_dashboard_create_clears_its_message_and_files() -> None:
+    # The sent files would otherwise stay staged, count toward the next create's total and
+    # go out with it again. A file dropped while the create runs isn't part of it, so it stays.
+    harness = "\n".join(
+        [
+            *_dashboard_submit_harness(),
+            '_addDashboardFiles([named(pdf(30 * MiB), "a.pdf"), named(pdf(30 * MiB), "b.pdf")]);',
+            "dashboardSubmit();",
+            '_addDashboardFiles([named(pdf(1 * MiB), "late.pdf")]);',
+            "await new Promise((r) => setTimeout(r, 10));",
+            'const sentFiles = sent[0].filter(([k]) => k === "file").map(([, v]) => v);',
+            'const input = els["dashboard-input"].value;',
+            "const staged = _dashboardStagedFiles.map((f) => f.name);",
+            "const afterCreate = { staged, rendered, input };",
+            '_addDashboardFiles([named(pdf(10 * MiB), "next.pdf")]);',
+            "const next = _dashboardStagedFiles.map((f) => f.name);",
+            "console.log(JSON.stringify({ sentFiles, afterCreate, next, shown }));",
+        ]
+    )
+    proc = run_node_source(harness)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {
+        "sentFiles": ["a.pdf", "b.pdf"],
+        "afterCreate": {"staged": ["late.pdf"], "rendered": ["late.pdf"], "input": ""},
+        "next": ["late.pdf", "next.pdf"],
+        "shown": "",
+    }
+
+
+def test_a_failed_dashboard_create_keeps_its_message_and_files() -> None:
+    harness = "\n".join(
+        [
+            *_dashboard_submit_harness(),
+            'globalThis.createReply = { error: "No capacity" };',
+            '_addDashboardFiles([named(pdf(1 * MiB), "a.pdf")]);',
+            "dashboardSubmit();",
+            "await new Promise((r) => setTimeout(r, 10));",
+            "const staged = _dashboardStagedFiles.map((f) => f.name);",
+            'const input = els["dashboard-input"].value;',
+            "console.log(JSON.stringify({ staged, input, shown }));",
+        ]
+    )
+    proc = run_node_source(harness)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {
+        "staged": ["a.pdf"],
+        "input": "summarize these",
+        "shown": "No capacity",
+    }
+
+
+def test_pre_create_pickers_offer_what_the_workstream_composer_takes() -> None:
+    """The dashboard and new-workstream pickers list every type a workstream's composer does."""
+    shared = _default_accept_entries()
+    index = (_APP_JS.parent / "index.html").read_text(encoding="utf-8")
+    for input_id in ("dashboard-attach-input", "new-ws-attach-input"):
+        tag = re.search(r'<input[^>]*id="' + input_id + r'"[^>]*>', index, re.S)
+        accept = tag and re.search(r'accept="([^"]*)"', tag.group(0))
+        assert accept, input_id
+        missing = shared - set(accept.group(1).split(","))
+        assert not missing, (input_id, sorted(missing))
