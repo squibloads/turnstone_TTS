@@ -74,7 +74,7 @@ turnstone/
     ratelimit.py      Per-user token-bucket rate limiter (RateLimiter, TokenBucket)
     edit.py           File edit utilities (find_occurrences, pick_nearest)
     safety.py         Command safety validation (blocked patterns, sanitization)
-    web.py            Web utilities (HTML stripping, SSRF prevention)
+    web.py            Web utilities (HTML to text, SSRF prevention)
   api/
     schemas.py        Shared Pydantic v2 models (auth, errors, WorkstreamState)
     server_schemas.py Server endpoint request/response models
@@ -113,14 +113,14 @@ turnstone/
     spinner.py        Braille character spinner (daemon thread)
     static/
       index.html      Single-page app shell (links to CSS and JS)
-      style.css       Page-specific UI styles (dashboard, markdown elements, approval blocks)
+      style.css       Page-specific UI styles (dashboard, approval blocks)
       renderer.js     Markdown + LaTeX renderer (tables, nested lists, blockquotes, KaTeX math)
       app.js          Split-pane UI (Pane class, binary layout tree, SSE, tool approval)
   tools/
     *.json            Role-specific tool schemas and synthetic tool surfaces
 ```
 
-Both UIs share a common design system extracted into `turnstone/shared_static/`: design tokens, login overlay, toast notifications, theme toggle, keyboard shortcuts, and utility functions. Each UI imports `base.css` and the shared JS modules at `/shared/`, then adds only page-specific code at `/static/`.
+Both UIs share a common design system extracted into `turnstone/shared_static/`: design tokens, login overlay, toast notifications, theme toggle, keyboard shortcuts, and utility functions. Each UI imports `base.css` and the shared JS modules at `/shared/`, then adds only page-specific code at `/static/`. Each server serves its own file at `/static/style.css`, so a rule there reaches that server's page only: styles for anything the shared JS draws on more than one page (messages, rendered markdown, tool cards) belong in `shared_static/`. `tests/test_rendered_markdown_css.py` and `tests/test_shared_pane_css.py` enforce this for rendered markdown and for the workstream pane's message bubbles, drop overlay and attachment chips.
 
 ---
 
@@ -684,7 +684,9 @@ database clock, against which expiry is always judged).
   shutdown every hosted session first stops admitting durable writes, then each
   drains those already admitted (one bounded wait); a session that does not
   drain keeps its lease, which expires, and the first storage failure stops the
-  release.
+  release. A release clears the holder and node and sets the expiry to the
+  release time, so the row still says when it was last held (see Idle
+  Workstream Lifecycle below).
 - **Loss.** A lost lease retires the local copy. The session latches
   publication shutdown and cancels its generation, discards rows it can no
   longer write, and tells live viewers why, before the manager unloads it
@@ -767,12 +769,15 @@ not. A second storage pass closes unloaded rows left by dead process
 incarnations whose conversation has not changed for the timeout. A workstream
 any live process has loaded renews its owner lease, so the pass skips rows
 with a live lease and fences out expired ones in the same statement; the row's
-`node_id` grants no protection of its own. It also leaves a row whose lease
-expired less than the timeout ago, since a holder whose renewals are failing
-may still have it open. On close, a `ws_closed` event is broadcast so browser
-clients remove the tab. `--workstream-idle-timeout` controls this path
-(default: 120 minutes, 0 = disable); the separate stale-create recovery above
-keeps running when it is 0.
+`node_id` grants no protection of its own. It also leaves a row that was last
+held less than the timeout ago. A lease that expired then may belong to a
+holder whose renewals are failing and who still has the row open. A lease
+released then belongs to a process that stopped cleanly: a release keeps the
+release time as the expiry, so a restarted process finds its workstreams as
+it left them, however old their conversations. On close, a `ws_closed` event
+is broadcast so browser clients remove the tab. `--workstream-idle-timeout`
+controls this path (default: 120 minutes, 0 = disable); the separate
+stale-create recovery above keeps running when it is 0.
 
 **Workstream eviction at capacity:** When `SessionManager.create()` would
 exceed `max_workstreams` (configurable via `[server].max_workstreams`, default
@@ -811,8 +816,10 @@ non-idle background workstreams above the input prompt.
   Split via right-click context menu, pane header buttons, or keyboard
   (`Ctrl+\`, `Ctrl+Shift+\`). Max 6 panes; no duplicate workstreams across panes.
   Layout persisted to `localStorage`.
-- **Per-pane SSE**: `Pane.connectSSE(wsId)` opens
-  `/v1/api/workstreams/{ws_id}/events` for each pane's event stream independently.
+- **Per-pane SSE**: each interactive pane's sync core (`WorkstreamSync` in
+  `shared_static/workstream_sync.js`) owns that pane's `/v1/api/workstreams/{ws_id}/events`
+  stream and its `/history` loads: first paint, reconnects at the last event id, overflow and
+  truncation recovery, and closing on a hidden tab. The pane renders the events it dispatches.
 - **Global SSE**: `connectGlobalSSE()` opens `/v1/api/events/global` which
   receives `ws_state` broadcasts from all workstreams, used to update tab
   indicators and pane headers without switching.
@@ -1723,9 +1730,12 @@ maximum (16 Mi characters).
 
 The fold is the only place a main-session result is cut. Executors hand it
 their complete result, so the marker's omitted count is the producer's real
-size rather than the size of an earlier projection. The provisional copy an
-executor passes to `on_tool_result` is capped separately for display and never
-becomes model context.
+size rather than the size of an earlier projection. The one exception is a
+`wait_for_workstream` result: admission fits its children's messages inside the
+JSON to the cap the fold applies, each cut message marked with its whole length,
+and the fold cuts only a result still too wide for the room with every message
+cut to nothing. The provisional copy an executor passes to `on_tool_result` is
+capped separately for display and never becomes model context.
 
 Executor streaming and `on_tool_result` are provisional display channels, not
 model context. The result fold applies context sizing and output guarding once,
@@ -1761,8 +1771,11 @@ cut result past its cap, so such a result is cut again at the drain's limit
 before folding: the guarded rendering is split at the drain's marker and its
 two edges re-render as edges, so the second cut never runs into the first
 marker, and the omitted count still includes the middle the drain removed. A
-result the guard left alone, one the drain admitted whole, or one whose text no
-longer locates the marker exactly once passes as the guard left it: what the
+`wait_for_workstream` result the drain fitted and admitted whole is fitted again
+at the drain's limit, so its messages absorb what redaction added; one whose
+guarded JSON no longer parses is cut at that limit like any result. A result
+the guard left alone, any other one the drain admitted whole, or one whose text
+no longer locates the marker exactly once passes as the guard left it: what the
 guard produced is what the model sees, and the pre-send hard-compaction guard
 remains the backstop for a batch that grew past its allowance. The drain keeps
 only its renderings across the guard, so an executor's complete result is
@@ -1792,6 +1805,7 @@ is not forced into one shape where doing so would discard semantics:
 | judge argument fields | head of the budget plus a counted note that is extra to the budget | one budget is divided across many fields, so budgets smaller than the note are routine, and a field shown empty would read to the judge as an edit that replaces nothing |
 | compaction blocks | shared exact-cap 2/3 head + 1/3 tail | preserves more opening context while retaining the conclusion |
 | `search`, `inspect_workstream` | bespoke degradation ladder sized to the fold's cap, then the fold's cut as a backstop | generic head/tail would silently drop middle files or middle messages the formatter deliberately kept |
+| `wait_for_workstream` | the executor returns the result whole and admission fits it to the cap the fold applies, after any mid-turn compaction, the batch's earlier results and the structural floor: as many children's messages as fit stay whole, status texts first and then the smallest, and the rest share what is left, each cut from the end and marked `truncated` with `message_chars`; fitted again after redaction lengthens it, with the fold's cut the backstop for a result too wide even with every message cut to nothing | a head/tail cut of the JSON would drop children's entries (their ids and states) along with their text, an estimate made when the wait returns can't see the compaction or the siblings that move the cap, and keeping the smallest whole cuts the fewest messages, so the fewest need a follow-up read |
 | `web_search` snippets and `web_fetch` text | shared exact-cap head within surface-specific result/document budgets | search snippets and top-heavy pages are ordered prefixes; the web document share still scales with the pinned lane |
 | PDF extraction | context/capability document budget plus byte/page/worker limits; the isolated worker reports the true size and hands over its bounded prefix, and the parent renders the marker with the shared primitive (a zero allowance still returns the marker as a receipt of what was dropped) | the worker runs under `-E -P` with a deliberately minimal import path, so rendering in the parent keeps one copy of the primitive instead of a worker-side twin |
 | provider/transport streams | protocol token/byte/timeout limits | byte and token boundaries cannot be represented honestly as a character-slice policy |
@@ -2129,10 +2143,11 @@ reservations, which belong to the crash-recovery path above. It removes:
   `retention_days` days ago (default 90)
 
 Named (aliased) workstreams are never pruned by either category, nor is a row
-with a live owner lease or one whose lease expired within the category's
-window (the grace, or `retention_days`): a holder whose renewals are failing
-may still have it open. Configure with `--retention-days N` (0 = disable age
-pruning; the orphan sweep still runs, grace-gated).
+with a live owner lease or one last held within the category's window (the
+grace, or `retention_days`), whether its lease expired then (a holder whose
+renewals are failing may still have it open) or was released then. Configure
+with `--retention-days N` (0 = disable age pruning; the orphan sweep still
+runs, grace-gated).
 
 ---
 

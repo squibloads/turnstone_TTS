@@ -41,6 +41,8 @@ from turnstone.core.oauth.runtime import shutdown_oauth_runtime
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
+    from turnstone.core.oauth.oidc import OIDCConfig
+
 from sse_starlette import EventSourceResponse
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -736,7 +738,7 @@ def _interactive_tenant_check(
 def _audit_close_workstream(
     request: Request,
     ws_id: str,
-    ws_before: Workstream,
+    ws_before: Workstream | None,
     reason: str,
 ) -> None:
     """Record the ``workstream.closed`` audit event for interactive close.
@@ -752,10 +754,12 @@ def _audit_close_workstream(
     if storage is None:
         return
     _, ip = _audit_context(request)
-    detail: dict[str, Any] = {
-        "kind": str(ws_before.kind),
-        "parent_ws_id": ws_before.parent_ws_id,
-    }
+    # The node mount closes only loaded workstreams, so ``ws_before`` is set here.
+    detail: dict[str, Any] = (
+        {"kind": str(ws_before.kind), "parent_ws_id": ws_before.parent_ws_id}
+        if ws_before is not None
+        else {}
+    )
     if reason:
         detail["reason"] = reason
     record_audit(
@@ -1415,14 +1419,10 @@ async def global_events_sse(request: Request) -> Response:
         def _format_event(event: dict[str, Any]) -> dict[str, str]:
             """Strip ``_event_id`` from the wire dict, attach SSE ``id:``.
 
-            The id is ``"{boot_epoch}-{counter}"`` — GLOBAL-LANE ONLY
-            (#881).  Do not propagate the epoch tag to the per-ws
-            formatter in ``make_events_handler``: per-ws ids must stay
-            bare ints — their counter is storage-seeded across restarts
-            (epoch unnecessary), clients seed cursors from ``/history``'s
-            integer ``cursor``, and coordinator.js's counter-reset
-            detector does ``Number(event.lastEventId)`` comparisons that
-            an epoch prefix would turn into ``NaN`` and silently kill.
+            The id is ``"{boot_epoch}-{counter}"`` — GLOBAL-LANE ONLY (#881).  Do not
+            propagate the epoch tag to the per-ws formatter in ``make_events_handler``: per-ws
+            ids must stay bare ints — their counter is storage-seeded across restarts (epoch
+            unnecessary), and clients seed cursors from ``/history``'s integer ``cursor``.
             """
             ev_copy = dict(event)
             eid = ev_copy.pop("_event_id", None)
@@ -1651,10 +1651,13 @@ async def list_available_models(request: Request) -> JSONResponse:
             }
         )
     # Include effective defaults for clients (web UI, channel gateway). The
-    # default and channel aliases are reported as configured even when their
-    # model isn't loaded here: a create that relies on one fails with
-    # ``model_not_loaded`` rather than moving to another model (#1359), and the
-    # pickers label it as not available instead of hiding it.
+    # default, channel and judge aliases are reported as configured even when
+    # their model isn't loaded here: a create that relies on a default or channel
+    # alias fails with ``model_not_loaded``, and a judge naming an alias it can't
+    # use doesn't judge, rather than moving to another model (#1359, #1529). The
+    # pickers label it as not available instead of hiding it. An empty
+    # ``judge.model`` stays blank: the workstream's own model judges, which the
+    # UI renders as "Default (agent model)".
     cs = getattr(request.app.state, "config_store", None)
     default_alias = registry.effective_default(cs)
     channel_default_alias = ""
@@ -1662,15 +1665,6 @@ async def list_available_models(request: Request) -> JSONResponse:
     if cs is not None:
         channel_default_alias = (cs.get("channels.default_model_alias") or "").strip()
         judge_default_alias = (cs.get("judge.model") or "").strip()
-    enabled_aliases = set(registry.list_aliases())
-    # ``judge.model`` is alias-only.  When unset — or pointing at a
-    # disabled/removed alias — the judge inherits the per-workstream agent
-    # model at runtime (see session_factory: ``judge_config.model or
-    # model``).  Leave the field blank in that case so the UI renders
-    # "Default (agent model)" rather than a misleading fixed alias; only
-    # an explicitly-configured, enabled alias surfaces a concrete default.
-    if judge_default_alias and judge_default_alias not in enabled_aliases:
-        judge_default_alias = ""
     # STT/TTS are media roles: report a default only when the configured alias
     # exists AND is capability-eligible (the same gate the endpoints apply), so
     # the UI shows the mic / playback affordances only when they actually work.
@@ -2740,6 +2734,9 @@ def _interactive_create_build_kwargs(
     # later session-side lookups. The factory strips the lookup key
     # but the raw value used to flow through unchanged.
     canonical_skill = str(skill_data["name"]) if skill_data and skill_data.get("name") else None
+    # A blank pick is no pick: the session would strip it to "" and judge with its own model.
+    judge_raw = body.get("judge_model")
+    judge_model = (judge_raw.strip() if isinstance(judge_raw, str) else "") or None
     return {
         "user_id": uid,
         "name": body.get("name", ""),
@@ -2749,7 +2746,7 @@ def _interactive_create_build_kwargs(
         "skill_version": applied_skill_version,
         "ws_id": requested_ws_id,
         "client_type": body.get("client_type", "") or "",
-        "judge_model": body.get("judge_model", "") or None,
+        "judge_model": judge_model,
         "parent_ws_id": body.get("parent_ws_id") or None,
         "project_id": body.get("project_id") or None,
         "required_node_id": body.get("required_node_id"),
@@ -4886,11 +4883,15 @@ def _collect_node_models_metadata(app_state: Any) -> tuple[str, str, str] | None
     """Build the ``("models", json_value, "auto")`` node_metadata entry.
 
     Each model alias on the live registry is projected to
-    ``{alias, provider, healthy}`` — the alias is what the coordinator
+    ``{alias, provider, healthy, offered}`` — the alias is what the coordinator
     passes back as ``spawn_workstream(model=...)``, ``provider`` lets
-    coordinators classify or filter (e.g. "any anthropic node"), and
+    coordinators classify or filter (e.g. "any anthropic node"),
     ``healthy`` reflects the backend's :class:`BackendHealthTracker`
-    state at call time.  The underlying model identifier (``cfg.model``)
+    state at call time, and ``offered`` says whether a coordinator should see
+    it (:meth:`~turnstone.core.model_registry.ModelRegistry.offered_aliases`,
+    so per-node role settings count).  ``list_nodes`` shows a coordinator only
+    the offered rows, while the admin views read every alias the node loaded.
+    The underlying model identifier (``cfg.model``)
     is intentionally omitted — coordinators kept reaching for the
     provider-side string when they should have been passing the local
     alias, and dropping it removes the footgun.  Operators who need
@@ -4913,6 +4914,7 @@ def _collect_node_models_metadata(app_state: Any) -> tuple[str, str, str] | None
         return None
     health_reg = getattr(app_state, "health_registry", None)
     aliases_info: list[dict[str, Any]] = []
+    offered = set(registry.offered_aliases(getattr(app_state, "config_store", None)))
     # Iterate aliases in a stable order — ``list_aliases`` returns dict
     # insertion order, so two structurally identical registries built
     # from different sources (config.toml vs. DB rows in different
@@ -4936,6 +4938,7 @@ def _collect_node_models_metadata(app_state: Any) -> tuple[str, str, str] | None
                 "alias": alias,
                 "provider": cfg.provider,
                 "healthy": healthy,
+                "offered": alias in offered,
             }
         )
     return ("models", json.dumps(aliases_info), "auto")
@@ -5578,6 +5581,7 @@ def create_app(
     mcp_ref: list[Any] | None = None,
     oauth: OAuthContext | None = None,
     model_token_client: OAuthModelTokenClient | None = None,
+    oidc_config: OIDCConfig | None = None,
     registry: Any = None,
     idle_timeout: int = 0,
     node_id: str = "",
@@ -5995,10 +5999,14 @@ def create_app(
 
     app.state.login_limiter = LoginRateLimiter()
 
-    # OIDC configuration (opt-in via env vars)
-    from turnstone.core.oauth.oidc import load_oidc_config
+    # OIDC configuration (opt-in via env vars). The server's main() loads it
+    # before the registry build and the MCP connects and hands it in, so that
+    # its client secret registers as a bootstrap value before anything resolves
+    # a reference; test apps built without one load it here.
+    if oidc_config is None:
+        from turnstone.core.oauth.oidc import load_oidc_config
 
-    oidc_config = load_oidc_config()
+        oidc_config = load_oidc_config()
     oauth_context(app.state).oidc_config = oidc_config
     app.state.jwks_data = None  # populated after async discovery
 
@@ -6141,6 +6149,18 @@ def main() -> None:
     except SecretConfigError as exc:
         log.error("secret_refs.config_invalid", error=str(exc))
         raise SystemExit(1) from exc
+
+    # The JWT secret, resolved now if it is a reference: nothing below (model
+    # detection, MCP connects) should run only to exit for want of it.
+    from turnstone.core.auth import load_jwt_secret
+
+    jwt_secret = load_jwt_secret()
+
+    # The OIDC client secret too: the registry build and the MCP connects below
+    # send resolved references, and the guard refuses only registered values.
+    from turnstone.core.oauth.oidc import load_oidc_config
+
+    oidc_config = load_oidc_config()
 
     # Prune stale / empty workstreams on startup
     from turnstone.core.memory import prune_workstreams
@@ -6342,27 +6362,6 @@ def main() -> None:
 
         # Re-resolve from ConfigStore so new workstreams pick up hot-reloaded settings.
         live_judge_config = _build_judge_config()
-        if live_judge_config and judge_model:
-            import dataclasses
-
-            # Override the config-default judge model with the per-call
-            # alias, but DON'T replace the alias with the resolved
-            # underlying model id.  IntentJudge.__init__ does the full
-            # resolution (alias → client + provider + model) and
-            # pre-rewriting ``model`` to the underlying id strands the
-            # alias context — IntentJudge then has no way to recover the
-            # alias's provider/client and falls back to the session's
-            # provider with a model name that provider may not support
-            # (silent ``llm_fallback`` verdicts).  ``registry.resolve``
-            # is called purely as a typo / unknown-alias guard.
-            try:
-                registry.resolve(judge_model)
-                live_judge_config = dataclasses.replace(
-                    live_judge_config,
-                    model=judge_model,
-                )
-            except Exception as e:
-                log.warning("Failed to resolve judge_model %r: %s", judge_model, e)
 
         # Sampling knobs ride the shared assignment scheme (alias > stored
         # config > unset); unset means the wire omits the field and the
@@ -6404,6 +6403,7 @@ def main() -> None:
             web_search_backend=config_store.get("tools.web_search_backend"),
             skill=skill or None,
             judge_config=live_judge_config,
+            workstream_judge_model=judge_model or "",
             user_id=uid,
             config_store=config_store,
             client_type=ClientType(client_type)
@@ -6514,10 +6514,8 @@ def main() -> None:
     _metrics.set_judge_enabled(judge_config.enabled if judge_config else False)
 
     # Auth config
-    from turnstone.core.auth import load_jwt_secret
     from turnstone.core.storage import get_storage
 
-    jwt_secret = load_jwt_secret()
     log.info("Auth: enabled (JWT)")
 
     # Build the ASGI app
@@ -6544,6 +6542,7 @@ def main() -> None:
         global_listeners_lock=global_listeners_lock,
         skip_permissions=_skip_perms,
         jwt_secret=jwt_secret,
+        oidc_config=oidc_config,
         auth_storage=get_storage(),
         health_registry=health_registry,
         rate_limiter=rate_limiter,

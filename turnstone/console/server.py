@@ -29,7 +29,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -1658,7 +1658,7 @@ async def list_available_models(request: Request) -> JSONResponse:
     if err:
         return err
 
-    rows = storage.list_model_definitions(enabled_only=True)
+    rows = await asyncio.to_thread(storage.list_model_definitions, enabled_only=True)
     # Only expose alias/model/provider — rows also contain api_key, base_url, etc.
     models = [{"alias": r["alias"], "model": r["model"], "provider": r["provider"]} for r in rows]
 
@@ -1678,7 +1678,6 @@ async def list_available_models(request: Request) -> JSONResponse:
         default_alias = (cs.get("model.default_alias") or "").strip()
         channel_default_alias = (cs.get("channels.default_model_alias") or "").strip()
         judge_default_alias = (cs.get("judge.model") or "").strip()
-    enabled_aliases = {r["alias"] for r in rows}
     # Coordinator default walks the standard three-tier chain (see
     # :func:`turnstone.console.coordinator_alias.resolve_coordinator_alias`),
     # the same one the session factory walks.
@@ -1693,12 +1692,10 @@ async def list_available_models(request: Request) -> JSONResponse:
         # ConfigStore failed lifespan but coord_registry is still bound —
         # report the helper's tier 3 so the home composer isn't blank.
         coordinator_default_alias = getattr(coord_registry, "default", "") or ""
-    # Judge falls back to the resolved coordinator alias when
-    # ``judge.model`` is empty *or* not a registered alias — judge.model
-    # is alias-only (matches IntentJudge.__init__), so an unknown value is
-    # operator misconfiguration that the judge itself silently inherits
-    # the session model on.
-    if not judge_default_alias or judge_default_alias not in enabled_aliases:
+    # An empty ``judge.model`` means the session's own model judges, which on this launcher is
+    # the coordinator's. A set alias is reported as configured, like the ones above: a judge
+    # naming one it can't use doesn't judge rather than moving to another model (#1529).
+    if not judge_default_alias:
         judge_default_alias = coordinator_default_alias
     # STT/TTS are media roles: advertise a default only when the alias exists in
     # the coordinator registry AND is capability-eligible (the gate the TTS
@@ -1754,7 +1751,11 @@ async def create_workstream(request: Request) -> JSONResponse:
     - ``node_id`` omitted or ``"auto"`` → console picks the node with most headroom
     - ``node_id`` set to ``"pool"`` → console picks any available node
     """
-    from turnstone.core.attachments import IMAGE_SIZE_CAP, classify_uploaded_files
+    from turnstone.core.attachments import (
+        CREATE_ATTACHMENTS_TOTAL_CAP,
+        LARGEST_KIND_SIZE_CAP,
+        classify_uploaded_files,
+    )
     from turnstone.core.auth import require_any_permission
     from turnstone.core.web_helpers import read_json_or_400, read_multipart_create_or_400
 
@@ -1784,8 +1785,8 @@ async def create_workstream(request: Request) -> JSONResponse:
         parsed = await read_multipart_create_or_400(
             request,
             max_files=10,
-            max_per_file_bytes=IMAGE_SIZE_CAP,
-            max_total_bytes=10 * IMAGE_SIZE_CAP,
+            max_per_file_bytes=LARGEST_KIND_SIZE_CAP,
+            max_total_bytes=CREATE_ATTACHMENTS_TOTAL_CAP,
         )
         if isinstance(parsed, JSONResponse):
             return parsed
@@ -3750,6 +3751,9 @@ _PROXY_PASS_HEADERS = (
     "x-content-type-options",
     "content-disposition",
     "cache-control",
+    "x-preview-truncated",
+    "x-preview-bytes",
+    "x-file-size",
 )
 
 
@@ -3780,8 +3784,26 @@ async def _proxy_post(
     request: Request, server_url: str, path: str, *, api_prefix: str = "api"
 ) -> Response:
     """Forward a non-GET request (POST/PUT/DELETE) to the target server."""
+    from turnstone.core.web_helpers import BoundedUploadStream, UploadBodyError
+
     client: httpx2.AsyncClient = request.app.state.proxy_client
-    body = await request.body()
+    upload_stream: BoundedUploadStream | None = None
+    body: bytes | BoundedUploadStream
+    if re.fullmatch(r"workstreams/[^/]+/files/upload", path):
+        from turnstone.core.auth import require_permission
+        from turnstone.core.filesystem import UPLOAD_SIZE_CAP
+
+        for permission in ("files.read", "files.write"):
+            err = require_permission(request, permission)
+            if err is not None:
+                return err
+        try:
+            upload_stream = BoundedUploadStream(request, max_bytes=UPLOAD_SIZE_CAP)
+        except UploadBodyError as exc:
+            return exc.response()
+        body = upload_stream
+    else:
+        body = await request.body()
     content_type = request.headers.get("content-type", "application/json")
     target = f"{server_url}/{api_prefix}/{path}"
     if request.url.query:
@@ -3804,9 +3826,17 @@ async def _proxy_post(
             headers=headers,
             timeout=timeout,
         )
+    except UploadBodyError as exc:
+        return exc.response()
     except REQUEST_FAILURES as exc:
+        if upload_stream is not None and upload_stream.error is not None:
+            return upload_stream.error.response()
         log.debug("Proxy %s error for %r: %s", request.method, f"{api_prefix}/{path}", exc)
         return _upstream_failure(exc, "the node", unreachable="Node unreachable")
+    except Exception:
+        if upload_stream is not None and upload_stream.error is not None:
+            return upload_stream.error.response()
+        raise
     # A busy node's 429 names its wait in Retry-After, and the browser's
     # authFetch waits that long before retrying.  Only delta-seconds pass.
     retry_after = resp.headers.get("retry-after", "")
@@ -4109,7 +4139,7 @@ def _auth_scopes(request: Request) -> set[str]:
 def _audit_close_coordinator(
     request: Request,
     ws_id: str,
-    ws_before: Workstream,  # noqa: ARG001 — coord audit detail doesn't use it yet
+    ws_before: Workstream | None,  # noqa: ARG001 — coord audit detail doesn't use it yet
     reason: str,  # noqa: ARG001 — coord doesn't expose close_reason yet
 ) -> None:
     """Record the ``coordinator.close`` audit event.
@@ -4952,35 +4982,123 @@ async def coordinator_trust(request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok", "trust_send": raw_send})
 
 
-async def coordinator_restrict(request: Request) -> JSONResponse:
-    """POST /v1/api/workstreams/{ws_id}/restrict — revoke tool access mid-session."""
-    resolved = await _resolve_coord_session(request, allow_service_bypass=False)
-    if isinstance(resolved, JSONResponse):
-        return resolved
-    session, storage, user_id, ws_id = resolved
+def _restrict_tool_names(
+    body: dict[str, Any], key: str, known: frozenset[str], revoked: frozenset[str]
+) -> frozenset[str] | JSONResponse:
+    """The tool names under ``key`` in a ``/restrict`` body, trimmed, or the 400.
 
-    body = await read_json_or_400(request)
-    if isinstance(body, JSONResponse):
-        return body
-    raw_revoke = body.get("revoke")
-    if not isinstance(raw_revoke, list) or not all(isinstance(t, str) and t for t in raw_revoke):
+    A name with whitespace inside, or one that differs only in case from a tool the session knows,
+    withholds nothing, so it is refused; a name no tool matches (a typo, or a tool of an MCP server
+    not connected yet) is accepted, and the caller reports it back. A name in ``revoked`` passes
+    as it is: an entry placed before its tool was known under another spelling must stay
+    liftable.
+    """
+    raw = body.get(key)
+    if not isinstance(raw, list) or not all(isinstance(t, str) and t for t in raw):
         return JSONResponse(
-            {"error": "body must carry {'revoke': [<tool_name>, ...]}"},
+            {"error": f"{key!r} must be a list of tool names: {{'{key}': [<tool_name>, ...]}}"},
             status_code=400,
         )
-    if len(raw_revoke) > _RESTRICT_MAX_TOOLS:
+    if len(raw) > _RESTRICT_MAX_TOOLS:
         return JSONResponse(
-            {"error": f"revoke list exceeds {_RESTRICT_MAX_TOOLS} entries"},
+            {"error": f"{key} list exceeds {_RESTRICT_MAX_TOOLS} entries"},
             status_code=400,
         )
-    if any(len(t) > _RESTRICT_MAX_TOOL_NAME_LEN for t in raw_revoke):
+    if any(len(t) > _RESTRICT_MAX_TOOL_NAME_LEN for t in raw):
         return JSONResponse(
             {"error": f"tool names must be <= {_RESTRICT_MAX_TOOL_NAME_LEN} chars"},
             status_code=400,
         )
+    by_folded = {name.casefold(): name for name in known}
+    names: set[str] = set()
+    for raw_name in raw:
+        name = raw_name.strip()
+        if name in revoked:
+            names.add(name)
+            continue
+        if not name or any(ch.isspace() for ch in name):
+            return JSONResponse(
+                {"error": f"tool names may not be blank or contain whitespace: {raw_name!r}"},
+                status_code=400,
+            )
+        if name not in known and name.casefold() in by_folded:
+            suggestion = by_folded[name.casefold()]
+            return JSONResponse(
+                {"error": f"no tool is named {name!r}; did you mean {suggestion!r}?"},
+                status_code=400,
+            )
+        names.add(name)
+    return frozenset(names)
 
-    additions = frozenset(raw_revoke)
-    after = session.revoke_tools(additions)
+
+async def coordinator_restrict(request: Request) -> JSONResponse:
+    """POST /v1/api/workstreams/{ws_id}/restrict — revoke or restore tool access mid-session.
+
+    The body carries exactly one of ``revoke`` and ``restore``. The revoked set is saved with the
+    workstream, so a rebuild keeps it. Each change takes effect in the safe direction first: a
+    revoke applies to the running session, then is saved (a failed save answers 503: active here,
+    lost on a rebuild); a restore is saved, then lifted (a failed save answers 503 and lifts
+    nothing). Names no tool matches are applied and listed back in ``unknown_tools``.
+    """
+    resolved = await _resolve_coord_session(request, allow_service_bypass=False)
+    if isinstance(resolved, JSONResponse):
+        return resolved
+    _session, storage, user_id, ws_id = resolved
+    coord_mgr, err503 = _require_coord_mgr(request)
+    if err503 is not None:
+        return err503  # pragma: no cover — _resolve_coord_session already gated this
+
+    body = await read_json_or_400(request)
+    if isinstance(body, JSONResponse):
+        return body
+    has_revoke = body.get("revoke") is not None
+    if has_revoke == (body.get("restore") is not None):
+        return JSONResponse(
+            {"error": "body must carry exactly one of {'revoke': [...]} or {'restore': [...]}"},
+            status_code=400,
+        )
+    key = "revoke" if has_revoke else "restore"
+
+    def change() -> JSONResponse | tuple[frozenset[str], frozenset[str], frozenset[str], str]:
+        # On the workstream's lifecycle lane, which an open holds until its rebuild has applied
+        # the saved set. A session is reachable before that; a save taken from it would write
+        # its still-empty set over the saved one.
+        with coord_mgr.settled(ws_id) as slot:
+            if slot is None:
+                return JSONResponse({"error": "coordinator not found"}, status_code=404)
+            session = slot.session
+            known = session.known_tool_names()
+            names = _restrict_tool_names(
+                body, key, known, frozenset() if has_revoke else session.get_revoked_tools()
+            )
+            if isinstance(names, JSONResponse):
+                return names
+            refusal = ""
+            if has_revoke:
+                session.revoke_tools(names)
+                try:
+                    session.save_revoked_tools()
+                except Exception:
+                    log.warning("coordinator.restrict.save_failed ws=%s", ws_id[:8], exc_info=True)
+                    refusal = (
+                        "The restriction is active for the running session but was not saved: "
+                        "it will not survive a rebuild (a console restart, or a close and "
+                        "reopen). Retry to save it."
+                    )
+            else:
+                try:
+                    session.restore_tools(names)
+                except Exception:
+                    log.warning(
+                        "coordinator.restrict.restore_save_failed ws=%s", ws_id[:8], exc_info=True
+                    )
+                    refusal = "Nothing was lifted: the change could not be saved. Retry shortly."
+            return names, names - known, session.get_revoked_tools(), refusal
+
+    changed = await asyncio.to_thread(change)
+    if isinstance(changed, JSONResponse):
+        return changed
+    names, unknown, after, refusal = changed
     await _emit_coord_audit(
         storage,
         user_id,
@@ -4988,12 +5106,17 @@ async def coordinator_restrict(request: Request) -> JSONResponse:
         ws_id,
         {
             "src": "coordinator",
-            "revoked": sorted(additions),
+            "revoked": sorted(names) if has_revoke else [],
+            "restored": [] if has_revoke else sorted(names),
             "revoked_total": sorted(after),
+            "saved": not refusal,
         },
         request.client.host if request.client else "",
     )
-    return JSONResponse({"status": "ok", "revoked_tools": sorted(after)})
+    answer = {"revoked_tools": sorted(after), "unknown_tools": sorted(unknown)}
+    if refusal:
+        return JSONResponse({"error": refusal, **answer}, status_code=503)
+    return JSONResponse({"status": "ok", **answer})
 
 
 async def _cascade_cancel_to_children(
@@ -5768,15 +5891,9 @@ def _bootstrap_coord_subsystem(
             child_event_bus=coord_adapter.child_event_bus,
         )
 
-    # Pre-compute config-derived integers BEFORE any thread starts so a
-    # missing / non-numeric setting raises here rather than after
-    # ``StateWriter.start()`` has spawned a daemon we can't easily roll
-    # back.
-    max_active = int(config_store.get("coordinator.max_active"))
-    try:
-        idle_minutes = int(config_store.get("server.workstream_idle_timeout"))
-    except Exception:
-        idle_minutes = 0
+    # Resolve the idle timeout before starting the subsystem's threads. A failed read must raise:
+    # as 0 it would turn off idle cleanup, the only thing that unloads idle coordinators.
+    idle_minutes = int(config_store.get("server.workstream_idle_timeout"))
 
     # Build phase: construct everything as locals.  No ``app.state``
     # writes here so a concurrent dashboard request running through
@@ -5803,7 +5920,9 @@ def _bootstrap_coord_subsystem(
     coord_mgr = SessionManager(
         coord_adapter,
         storage=storage,
-        max_active=max_active,
+        # Uncapped: the coordinator events route resumes an unloaded coordinator only on an
+        # uncapped manager (``events_resume_live``), since an eviction writes nothing durable.
+        max_active=None,
         node_id=ClusterCollector.CONSOLE_PSEUDO_NODE_ID,
         state_writer=coord_state_writer,
         # CoordinatorAdapter implements SessionEventEmitter in full —
@@ -5939,10 +6058,7 @@ def _bootstrap_coord_subsystem(
     # Final commit — every reader gates on ``coord_mgr is not None``,
     # so this assignment is the "subsystem ready" signal.
     app.state.coord_mgr = coord_mgr
-    log.info(
-        "console.coordinator_mgr_ready max_active=%s",
-        max_active,
-    )
+    log.info("console.coordinator_mgr_ready")
 
 
 def _record_coord_key_refusal(app_state: Any, key_err: str) -> None:
@@ -8055,6 +8171,7 @@ _VALID_PERMISSIONS = frozenset(
         "conversation.modify",
         # Direct node filesystem browsing, distinct from tool execution.
         "files.read",
+        "files.write",
         # Projects — shared resource containers.  Granted to builtin-admin via
         # migration 062; grantable to non-admin users via a custom role.
         # ``project.read``/``project.write`` compose with the per-project ACL
@@ -13493,6 +13610,7 @@ async def admin_test_mcp_server(request: Request) -> JSONResponse:
         {
             "ok": failure is None,
             "tools": probe.tools,
+            "skipped_tools": [asdict(tool) for tool in probe.skipped_tools],
             "resources": probe.resources,
             "prompts": probe.prompts,
             "error": failure.message if failure else None,
@@ -14733,20 +14851,51 @@ async def _notify_nodes_model_reload(request: Request) -> dict[str, Any]:
 
 
 # The routing settings that name one model and fail closed when it isn't
-# loaded (#1359). The Models tab refuses to delete, disable or rename a
+# loaded (#1359, #1529). The Models tab refuses to delete, disable or rename a
 # definition one of them names: a routine swap (add a model, delete the old
 # default) would otherwise block every create that relies on the setting,
-# every new Slack conversation included, until someone repoints it.
-_FAIL_CLOSED_ROUTING_KEYS: tuple[str, ...] = (
+# every new Slack conversation included, stop web_fetch reading pages, or
+# leave tool calls without the judge the operator chose, until someone
+# repoints it.
+#
+# Removing the last enabled model clears every one but the judge's. Nothing is
+# left to route to, so they would only name a missing model, but an empty judge
+# setting hands the role to the session's own model, which only an operator may
+# choose (#1529). A set judge keeps refusing until someone repoints it.
+_CLEARED_WITH_LAST_MODEL_KEYS: tuple[str, ...] = (
     "model.default_alias",
     "model.task_alias",
     "coordinator.model_alias",
     "channels.default_model_alias",
+    "tools.web_fetch_alias",
+)
+_FAIL_CLOSED_ROUTING_KEYS: tuple[str, ...] = (
+    *_CLEARED_WITH_LAST_MODEL_KEYS,
+    "judge.model",
+    "judge.output_guard_model",
 )
 
+# What a missing model stops, for each fail-closed routing setting. The 409 names only the
+# clauses of the settings that name the model; a test holds every setting above to an entry.
+_STOPS_CREATES = "creates that rely on a setting naming a missing model fail"
+_STOPS_JUDGE = "a judge setting naming a missing model stops that judge"
+_ROUTING_KEY_STOPS: dict[str, str] = {
+    "model.default_alias": _STOPS_CREATES,
+    "model.task_alias": "task_agent refuses its calls while model.task_alias names a missing model",
+    "coordinator.model_alias": _STOPS_CREATES,
+    "channels.default_model_alias": _STOPS_CREATES,
+    "judge.model": _STOPS_JUDGE,
+    "judge.output_guard_model": _STOPS_JUDGE,
+    "tools.web_fetch_alias": (
+        "web_fetch can't read pages while tools.web_fetch_alias names a missing model"
+    ),
+}
 
-def _routing_settings_naming(storage: Any, alias: str) -> list[tuple[str, str]]:
-    """``(key, node_id)`` of each fail-closed routing setting that names *alias*.
+
+def _routing_settings_naming(
+    storage: Any, alias: str, keys: tuple[str, ...] = _FAIL_CLOSED_ROUTING_KEYS
+) -> list[tuple[str, str]]:
+    """``(key, node_id)`` of each of the routing settings *keys* that names *alias*.
 
     Global and per-node rows alike, read from storage rather than a cache. A
     row whose value won't decode names nothing.
@@ -14756,7 +14905,7 @@ def _routing_settings_naming(storage: Any, alias: str) -> list[tuple[str, str]]:
     named: list[tuple[str, str]] = []
     for row in storage.list_system_settings():
         key = row.get("key")
-        if key not in _FAIL_CLOSED_ROUTING_KEYS:
+        if key not in keys:
             continue
         try:
             value = deserialize_value(key, str(row.get("value") or ""))
@@ -14818,12 +14967,24 @@ def _model_in_use_refusal(storage: Any, alias: str, action: str) -> JSONResponse
         steps.append("Point that setting at another model, or clear it.")
     elif sources:
         steps.append("Point those settings at another model, or clear them.")
+    # Clearing a judge setting doesn't stop that judge: it hands the role on, which the person
+    # choosing between the two steps needs to know.  The chain rather than the values at each
+    # scope, so it holds for a node's own row as for the global one.
+    if {key for key, _ in named} & {"judge.model", "judge.output_guard_model"}:
+        steps.append(
+            "Clearing a judge setting hands its role on: a node's own row to the global one, "
+            "judge.output_guard_model to judge.model, and judge.model to each session's own "
+            "model, which then judges its own tool calls, and its tool output too when "
+            "judge.output_guard_model is empty."
+        )
     # The console's config.toml default routes while no stored default
     # outranks it, and takes over when a stored default naming this same
     # model is cleared.
     stored = _stored_default_alias(storage)
+    stops = {_ROUTING_KEY_STOPS[key] for key, _ in named}
     if _console_config_default() == alias and stored in ("", alias):
         sources.append("[model] default in the console's config.toml")
+        stops.add(_STOPS_CREATES)
         if stored:
             steps.append(
                 "Clearing model.default_alias hands the default to that config.toml line, "
@@ -14833,12 +14994,16 @@ def _model_in_use_refusal(storage: Any, alias: str, action: str) -> JSONResponse
             steps.append("Change that config.toml line and restart the console.")
     if not sources:
         return None
+    # Only what the settings naming this model stop, in the table's order.
+    clauses = [clause for clause in dict.fromkeys(_ROUTING_KEY_STOPS.values()) if clause in stops]
+    if len(clauses) > 1:
+        clauses[-1] = f"and {clauses[-1]}"
     return JSONResponse(
         {
             "error": (
                 f"'{alias}' is still named by {', '.join(sources)}. {' '.join(steps)} "
-                f"Do this before you {action} it: creates that rely on a setting naming "
-                "a missing model fail."
+                f"Do this before you {action} it: "
+                f"{(', ' if len(clauses) > 2 else ' ').join(clauses)}."
             ),
             "code": "model_in_use",
             "settings": sorted({key for key, _ in named}),
@@ -15647,14 +15812,17 @@ async def admin_update_model_definition(request: Request) -> JSONResponse:
 
     # A model a fail-closed routing setting names can't be renamed or disabled
     # out from under it (#1359). Disabling the last enabled model is allowed:
-    # nothing is left to route to, and the settings naming it are cleared.
+    # nothing is left to route to, and the routing settings naming it are
+    # cleared, though not the judge's.
     existing_alias = str(existing.get("alias") or "")
     clear_after_update: list[tuple[str, str]] = []
     if existing.get("enabled", True):
         renaming = "alias" in updates and updates["alias"] != existing_alias
         disabling = updates.get("enabled") is False
         if disabling and _is_only_enabled_definition(storage, definition_id):
-            clear_after_update = _routing_settings_naming(storage, existing_alias)
+            clear_after_update = _routing_settings_naming(
+                storage, existing_alias, _CLEARED_WITH_LAST_MODEL_KEYS
+            )
         elif renaming or disabling:
             refusal = _model_in_use_refusal(
                 storage, existing_alias, "rename" if renaming else "disable"
@@ -15762,12 +15930,15 @@ async def admin_delete_model_definition(request: Request) -> JSONResponse:
 
     # A model a fail-closed routing setting names can't be deleted out from
     # under it (#1359), unless it is the last enabled model: then nothing is
-    # left to route to, and the settings naming it are cleared with it.
+    # left to route to, and the routing settings naming it are cleared with
+    # it, though not the judge's.
     existing_alias = str(existing.get("alias") or "")
     clear_after_delete: list[tuple[str, str]] = []
     if existing.get("enabled", True):
         if _is_only_enabled_definition(storage, definition_id):
-            clear_after_delete = _routing_settings_naming(storage, existing_alias)
+            clear_after_delete = _routing_settings_naming(
+                storage, existing_alias, _CLEARED_WITH_LAST_MODEL_KEYS
+            )
         else:
             refusal = _model_in_use_refusal(storage, existing_alias, "delete")
             if refusal is not None:
@@ -18282,6 +18453,12 @@ def create_app(
         spawn_metrics=_coord_spawn_metrics,
         emit_message_queued=True,
         events_replay=_coord_events_replay,
+        # A coordinator's stream resumes it after a console restart. Every deliberate unload here
+        # writes ``closed`` (the close verb, idle close, the orphan reaper) or, when that write or
+        # a delete fails, marks the id in the manager; the manager is uncapped, which the route
+        # checks per request; and the pane's stream client gives up after a bounded run of
+        # refused attempts.
+        events_resume_live=True,
         create_supports_attachments=True,
         create_supports_user_id_override=False,
         # Coordinator creates honour ``server.require_project`` exactly like
@@ -18353,6 +18530,9 @@ def create_app(
                 coord_endpoint_config,
                 audit_emit=_audit_close_coordinator,
                 supports_close_reason=False,
+                # A coordinator a stopped console left live is closed without loading it, so an
+                # open pane's next events redial cannot bring it back.
+                close_unloaded_rows=True,
             ),
             refresh_title=make_refresh_title_handler(coord_endpoint_config),  # lifted: shared body
             set_title=make_set_title_handler(coord_endpoint_config),  # lifted: shared body
