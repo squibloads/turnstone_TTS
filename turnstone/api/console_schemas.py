@@ -191,7 +191,9 @@ class ConsoleCreateWsRequest(BaseModel):
         default="",
         description=(
             "Override judge model alias for this workstream; the output guard's LLM "
-            "stage runs on it too unless judge.output_guard_model is set"
+            "stage runs on it too unless judge.output_guard_model is set. An alias that "
+            "can't be used is never replaced by another model: no LLM judges the "
+            "workstream's tool calls until it can be"
         ),
     )
 
@@ -929,9 +931,21 @@ class McpServerInfo(BaseModel):
     updated: str
 
 
+class McpSkippedTool(BaseModel):
+    """A tool a server lists that its catalog leaves out: its input schema is not valid JSON Schema.
+
+    ``reason`` names the field of the input schema that is wrong and what is wrong with it.
+    """
+
+    name: str
+    reason: str
+
+
 class McpServerStatus(BaseModel):
     connected: bool = False
     tools: int = 0
+    # Left out of a read-scoped status read, as the error text is.
+    skipped_tools: list[McpSkippedTool] = Field(default_factory=list)
     resources: int = 0
     prompts: int = 0
     error: str = ""
@@ -1035,8 +1049,11 @@ class McpConnectionTestRequest(BaseModel):
 
 class McpConnectionTestResponse(BaseModel):
     ok: bool = False
-    # The server's tool names, and how many resources and prompts it lists.
+    # The names of the tools a save would publish, and how many resources and prompts the server
+    # lists.
     tools: list[str] = Field(default_factory=list)
+    # The tools a save would leave out.
+    skipped_tools: list[McpSkippedTool] = Field(default_factory=list)
     resources: int = 0
     prompts: int = 0
     error: str | None = None
@@ -1931,13 +1948,21 @@ class CoordinatorTrustResponse(BaseModel):
 
 
 class CoordinatorRestrictRequest(BaseModel):
-    """Body for POST /v1/api/workstreams/{ws_id}/restrict."""
+    """Body for POST /v1/api/workstreams/{ws_id}/restrict: ``revoke`` or ``restore``, not both."""
 
-    revoke: list[str] = Field(
+    revoke: list[str] | None = Field(
+        default=None,
         description=(
-            "Tool names to add to the session's revoked set.  Once "
-            "revoked the coordinator cannot invoke the named tools on "
-            "subsequent turns without closing and re-opening the session."
+            "Tool names to add to the coordinator's revoked set.  The "
+            "coordinator cannot invoke them on subsequent turns, and the set "
+            "is saved with the workstream, so a rebuild (a console restart, a "
+            "close and reopen) keeps withholding them."
+        ),
+    )
+    restore: list[str] | None = Field(
+        default=None,
+        description=(
+            "Tool names to lift from the revoked set.  The lift is saved before it takes effect."
         ),
     )
 
@@ -1946,7 +1971,13 @@ class CoordinatorRestrictResponse(BaseModel):
     """Response body for POST /v1/api/workstreams/{ws_id}/restrict."""
 
     status: str = Field(default="ok")
-    revoked_tools: list[str] = Field(description="Full post-revocation set of revoked tool names.")
+    revoked_tools: list[str] = Field(description="Full post-change set of revoked tool names.")
+    unknown_tools: list[str] = Field(
+        description=(
+            "Requested names no tool of the session matches (a typo, or a tool of "
+            "an MCP server not connected yet).  They are applied all the same."
+        ),
+    )
 
 
 class CoordinatorCloseAllChildrenRequest(BaseModel):

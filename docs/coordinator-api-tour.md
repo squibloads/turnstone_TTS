@@ -133,7 +133,7 @@ with a `type` field.  The recurring shapes a UI has to handle:
 | `stream_end`        | End of a single provider stream                                                            | — |
 | `tool_result`       | A tool call completed; capable panes also receive the accepted-history replacement          | `call_id`, `name`, `output`, `is_error?`, `accepted?`, `_event_id?`, `preview?`, `effect_status?` |
 | `tool_output_chunk` | Streaming tool output (e.g. long bash command)                                             | `call_id`, `chunk` |
-| `approve_request`   | One approval cycle needs operator action; several cycles may coexist                       | `cycle_id`, `items: [{call_id, header, preview, func_name, approval_label, needs_approval}]` |
+| `approve_request`   | One approval cycle needs operator action; several cycles may coexist                       | `cycle_id`, `items: [{call_id, header, preview, func_name, approval_label, needs_approval, arguments}]` |
 | `approval_resolved` | One identified approval cycle was answered                                                 | `cycle_id`, `call_ids`, `approved`, `feedback`, `always` |
 | `state_change`      | Worker-thread state transition (also re-emitted with the current state on every fresh subscribe so refresh-mid-stream restores composer mode) | `state` ∈ `running`, `thinking`, `attention`, `evaluation`, `idle`, `error` |
 | `in_progress_snapshot` | One-shot replay of the in-progress turn's content + reasoning when this client connects mid-stream                              | `content`, `reasoning` |
@@ -158,6 +158,14 @@ indicator, the worker's current `state_change`, and an
 model has produced for the in-progress turn. A tab refresh mid-approval,
 mid-tool-execution, or mid-stream therefore restores the composer mode and
 partial assistant text without waiting for the response to complete.
+
+A writer's `/events` on a coordinator that is not loaded but was live when
+its console stopped resumes it first (it takes the owner lease and
+announces the coordinator to dashboards), so a stream that dials back
+after a console restart gets its session back. A closed coordinator, or a
+caller with read scope only, gets 404; a refused resume answers 409 (lease
+held elsewhere), 503 (history, settings or model unavailable) or 500 with
+a correlation id.
 
 `history_resync` is stronger than a numeric replay gap. The server closes that
 stream; fetch and render `/history` again, then open a new stream with its new
@@ -250,8 +258,10 @@ for every id in a `{results, denied, truncated}` envelope.
 `wait_for_workstream` is a **model-side tool**, not an HTTP endpoint
 — the coordinator's LLM invokes it with a list of child ws_ids, the
 session's worker thread blocks inside the tool, and a sequence of
-`wait_started` / `wait_progress` / `wait_ended` SSE events is emitted
-for the UI to drive a "waiting on N children" indicator.
+`wait_started` / `wait_progress` / `wait_ended` SSE events, each
+carrying the call's `call_id`, lets an SSE listener follow the wait.
+No console page renders them; the coordinator page shows the tool
+row's summary line.
 
 ![wait_for_workstream sequence](diagrams/png/27-coordinator-wait-for-workstream.png)
 
@@ -317,6 +327,23 @@ Key properties:
   output twice.  A child that closed before the completing wait
   shows only the `closed` sentinel there; `inspect_workstream` still
   reads what it produced.
+- **Messages fit the room one tool result has** — a message comes
+  whole when the result has room for it: the coordinator session fits
+  the result when it adds it to the coordinator's context, against the
+  room it grants then (after any compaction, and after the results
+  before it in the same batch).  When the finished children's messages
+  don't all fit, as many as fit stay whole, status texts first and then
+  the smallest, so the fewest are cut, and the rest share what is left,
+  each cut from the end and marked `truncated: true` with
+  `message_chars`, the whole message's length.  Only messages are cut,
+  so every child's entry and state survive whenever the result has
+  room for them with every message cut to nothing (about 160 to 210
+  characters a child).  A wait wider than that goes out in its shortest
+  form, with the messages that take less room whole than cut kept whole
+  and the rest emptied, and the session's generic cut decides what of it
+  survives.  The `wait_ended` event carries each
+  child's `state`, `tokens`, `updated` and `name`, without the message:
+  the tool result carries the text.
 - **`since` adds a trigger, not a completion** — given an earlier
   result's `results` as `since`, the wait also returns as soon as a
   listed child differs from its snapshot, naming those children in
@@ -368,17 +395,37 @@ calls still go through the normal flow.  Requires both
 `admin.coordinator` AND `coordinator.trust.send` permissions (the
 second grants a service token the opt-in it otherwise wouldn't get).
 
-### `POST /restrict` — revoke tool access mid-session
+### `POST /restrict` — revoke or restore tool access
 
 ```http
 POST /v1/api/workstreams/{ws_id}/restrict
 {"revoke": ["spawn_workstream", "delete_workstream"]}
 ```
 
-Unions the names into the session's revoked-tools set.  Additive and
+Unions the names into the coordinator's revoked-tools set.  Additive and
 idempotent — calling twice with overlapping lists converges to the
-union.  Revocations don't survive a session close/reopen; operators
-opt in per session.  Cap 256 tool names per request, 128 chars each.
+union.  The set is saved with the workstream and re-applied whenever the
+coordinator is loaded again: after a console restart (including the
+unattended resume an open pane triggers), and after a close and reopen.
+`{"restore": [...]}` lifts names from the set; a body carries exactly one
+of the two.  Names are trimmed; a name with whitespace inside, or one
+that differs only in case from a tool the coordinator knows, is a 400; a
+name no tool matches (a typo, or a tool of an MCP server not connected
+yet) is applied and listed back in `unknown_tools`.  A restore takes any
+name that is in the set as it is, so every entry can be lifted.  Cap 256
+tool names per list, 128 chars each.
+
+Each change takes effect in the safe direction first.  A revoke applies
+to the running session at once and is then saved; if the save fails the
+answer is 503 with `revoked_tools` still listing it, and the restriction
+holds for the running session but will not survive a rebuild (retry to
+save it).  A restore is saved first and only then lifted; if the save
+fails the answer is 503 and nothing is lifted.  Every call writes one
+`coordinator.restricted` audit row with the requested names, the full
+post-state and whether the change was saved.  A restriction belongs to
+the coordinator it was placed on: a fork leaves it out.  `/trust` is the
+opposite kind of setting (it relaxes approvals), so it stays per
+session: a rebuild drops it.
 
 ### `POST /close_all_children` — soft-close the direct fan-out
 
@@ -469,6 +516,13 @@ If any accepted live conversation row still requires persistence
 reconciliation, close returns `409 {"error":"workstream has unresolved
 persistence"}`. The coordinator remains loaded, its journal is retained, and
 no history is discarded; retry after storage recovers.
+
+A coordinator that is not loaded here but whose row is still live (its
+console stopped) is closed without loading it: `closed` is written under
+the owner lease, so an open pane's next redial cannot bring it back. A
+closed or missing coordinator answers 404; another console holding it
+answers `409` with `code: workstream_lease_held`; a close that could not
+be recorded answers 503, and retrying is safe.
 
 ---
 
