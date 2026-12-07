@@ -933,7 +933,8 @@ function _streamAbbreviation(prefix) {
 // a sentence.  Cut after its period and the marker becomes a clip of its own
 // ("one.") ahead of every item; kept with its item, _streamPlainText strips
 // it.  Mid-line the same text is an answer ("How many? 3."), so the feeder
-// says whether the buffer starts a line.
+// says whether the buffer starts a line; so is a number with nothing after it
+// on its line, which _streamCut checks.
 const STREAM_ORDINAL = /^[ \t]*\d{1,3}\.$/;
 
 // The index just past the first completed sentence in *text*, or 0 when the
@@ -960,8 +961,17 @@ function _streamCut(text, minChars, lineStart) {
       continue;
     }
     if (ch === "." && lineStart && STREAM_ORDINAL.test(text.slice(0, i + 1))) {
-      i = j - 1;
-      continue;
+      // A marker has its item's text after it on the same line.  Alone on
+      // its line ("How many are left?\n3.\n") the number is the answer: it
+      // is cut here, because kept with the line break it would look like a
+      // bullet to _streamPlainText and never be spoken.
+      let k = j;
+      while (k < text.length && (text[k] === " " || text[k] === "\t")) k++;
+      if (k >= text.length) return 0; // only spaces so far: the next delta decides
+      if (text[k] !== "\n" && text[k] !== "\r") {
+        i = j - 1;
+        continue;
+      }
     }
     // A colon usually introduces a list; a one- or two-word lead-in ("Note:")
     // sounds clipped on its own, so it waits for enough text to be a clip.
