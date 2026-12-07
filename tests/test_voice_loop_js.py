@@ -461,6 +461,27 @@ console.log(JSON.stringify({ calls, muted: loop.muted }));
     assert out["muted"] is False
 
 
+def test_an_unmute_that_beats_the_recorders_stop_still_reopens_the_mic() -> None:
+    """Muting stops the recorder, and its stop event lands a moment later.  An
+    unmute inside that moment asks for the mic while the old recording is
+    still closing, and the mic controller ignores a start then.  The stop
+    event's idle report is what opens the mic, so the loop is not left in
+    listening with nothing recording."""
+    out = _run(
+        """
+const starts = () => calls.filter((c) => c === "start").length;
+loop.enable();                            // start 1
+loop.onMicState("recording");
+loop.setMuted(true);                      // the recorder is told to stop
+loop.setMuted(false);                     // start 2: ignored by a mic still recording
+const early = starts();
+loop.onMicState("idle");                  // the muted clip's stop event
+console.log(JSON.stringify({ early, late: [starts(), state(), loop.muted] }));
+"""
+    )
+    assert out == {"early": 2, "late": [3, "listening", False]}
+
+
 def test_muting_mid_turn_only_takes_effect_when_the_turn_ends() -> None:
     out = _run(
         """
