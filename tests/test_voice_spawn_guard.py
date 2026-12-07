@@ -681,6 +681,111 @@ def test_only_a_reply_that_says_the_count_with_agents_passes_the_retry(
     assert ("error" not in retry) is allowed
 
 
+def test_a_batch_over_the_ceiling_is_not_asked_for_again(monkeypatch):
+    """Naming a count buys at most coordinator.voice_max_requested_agents.  A
+    refusal that had the user say the same number again would be answered by
+    the same refusal every time, so it names the most a turn can start."""
+    sess, _coord, _ui = _make_session(monkeypatch, voice=True)
+    _append_user_turn(sess, "start six agents")
+
+    refused = sess._prepare_tool(_tc("spawn_batch", _batch_args(6, requested=True)))
+
+    assert "error" in refused
+    assert '"6 agents"' not in refused["error"]
+    assert "confirm the number" not in refused["error"]
+    assert "at most 4 agents" in refused["error"]
+    assert "the most is 4" in refused["error"]
+    assert "whole batch" in refused["error"]
+    # What the refusal allows does start, in the same turn.
+    retry = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), call_id="c2"))
+    assert "error" not in retry
+
+
+def test_an_unbacked_batch_over_the_ceiling_is_told_the_count_that_works(monkeypatch):
+    sess, _coord, _ui = _make_session(monkeypatch, voice=True)
+    _append_user_turn(sess, "go ahead and chunk it up")
+
+    refused = sess._prepare_tool(_tc("spawn_batch", _batch_args(6, requested=True)))
+
+    assert "error" in refused
+    assert "at most 1 agent per turn, or 4 when the user names that many" in refused["error"]
+    assert '"6 agents"' not in refused["error"]
+    assert '"4 agents"' in refused["error"]
+
+    _append_user_turn(sess, "four agents then")
+    retry = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), call_id="c2"))
+    assert "error" not in retry
+
+
+def test_a_single_spawn_at_the_ceiling_is_not_told_to_ask_for_one_more(monkeypatch):
+    sess, coord, _ui = _make_session(monkeypatch, voice=True)
+    coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
+    _append_user_turn(sess, "start six agents")
+    for idx in range(4):
+        call = sess._prepare_tool(
+            _tc(
+                "spawn_workstream",
+                {"initial_message": f"task {idx}", "user_requested_count": True},
+                call_id=f"c{idx}",
+            )
+        )
+        assert "error" not in call
+        sess._exec_spawn_workstream(call)
+
+    fifth = sess._prepare_tool(
+        _tc(
+            "spawn_workstream",
+            {"initial_message": "task 4", "user_requested_count": True},
+            call_id="c4",
+        )
+    )
+
+    assert "error" in fifth
+    assert "at most 4 agents" in fifth["error"]
+    assert '"5 agents"' not in fifth["error"]
+    assert "Ask the user before starting another" in fifth["error"]
+
+
+@pytest.mark.parametrize(
+    ("cap", "reach", "example"),
+    [(1, 4, '"2 agents"'), (3, 4, '"4 agents"'), (4, 4, None), (10, 10, None), (1, 1, None)],
+)
+def test_the_single_refusal_only_names_a_count_that_can_pass(
+    cap: int, reach: int, example: str | None
+) -> None:
+    text = ChatSession._voice_spawn_denial(cap, reach=reach)
+    if example is None:
+        assert "with the word agents" not in text
+        assert f'"{cap + 1} agents"' not in text
+    else:
+        assert example in text
+
+
+@pytest.mark.parametrize(
+    ("settings", "reach"),
+    [
+        ({}, 4),
+        ({"coordinator.voice_max_requested_agents": 0}, 1),
+        ({"coordinator.voice_max_requested_agents": 99}, 10),
+        (
+            {
+                "coordinator.voice_max_agents_per_turn": 6,
+                "coordinator.voice_max_requested_agents": 4,
+            },
+            6,
+        ),
+        ({"coordinator.voice_max_agents_per_turn": 0}, 0),
+    ],
+)
+def test_the_most_a_named_count_can_start(
+    monkeypatch, settings: dict[str, Any], reach: int
+) -> None:
+    """The ceiling, never above the largest count the parser reads, never
+    below the normal cap, and nothing when voice sessions start no agents."""
+    sess, _coord, _ui = _make_session(monkeypatch, voice=True, settings=settings)
+    assert sess._voice_spawn_reach() == reach
+
+
 def test_voice_flag_count_below_the_batch_size_is_refused(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     _append_user_turn(sess, "start two agents")
