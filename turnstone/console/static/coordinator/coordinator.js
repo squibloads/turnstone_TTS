@@ -5997,6 +5997,10 @@ function createCoordinatorPane(root, wsId, opts) {
     voiceBtn.setAttribute("aria-label", "Disable hands-free voice mode");
     if (!voiceLoop) _voiceCreateLoop();
     voiceLoop.enable();
+    // A turn already running when the mode comes on is the loop's to wait
+    // out.  Without this edge it would sit in `listening`, ignore that reply's
+    // speech and open the mic at the idle edge, under the audio.
+    if (busy) voiceLoop.onBusy(true);
     _voicePaintMute();
   }
 
@@ -6008,9 +6012,14 @@ function createCoordinatorPane(root, wsId, opts) {
     voiceBtn.title = "Hands-free voice mode";
     voiceBtn.setAttribute("aria-label", "Enable hands-free voice mode");
     if (voiceLoop) voiceLoop.disable();
-    // Drop any stream run the mode owned; with the mode off nothing should
-    // keep auto-playing into the pane.
+    // With the mode off nothing may keep playing into the pane.  The stream
+    // handle is dropped at stream_end while its run keeps speaking, and the
+    // finished-reply fallback is never held, so the player itself is stopped:
+    // that ends the run in flight and anything waiting behind it.  A reply
+    // still waiting for its speaker is forgotten for the same reason.
     _cancelTtsStream();
+    voiceAwaitingReply = null;
+    ttsPlayer.stop();
     _voiceSetStatus("off");
     _voicePaintMute();
   }

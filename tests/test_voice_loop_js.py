@@ -320,6 +320,46 @@ console.log(JSON.stringify({ state: state() }));
     assert out["state"] == "thinking"
 
 
+def test_a_recording_that_ends_with_nothing_to_upload_reopens_the_mic() -> None:
+    """An empty clip goes recording -> idle with no upload, so neither a
+    transcript nor `transcribing` ever arrives.  The loop used to stay in
+    listening with the mic closed; that edge now opens it again, once."""
+    out = _run(
+        """
+const starts = () => calls.filter((c) => c === "start").length;
+loop.enable();                            // start 1
+loop.onMicState("recording");
+loop.onMicState("idle");                  // the clip was empty: nothing uploaded
+const reopened = [starts(), state()];
+loop.onMicState("idle");                  // a repeated idle is not another clip
+console.log(JSON.stringify({ reopened, repeated: starts() }));
+"""
+    )
+    assert out == {"reopened": [2, "listening"], "repeated": 2}
+
+
+def test_only_a_recording_that_ended_is_restarted() -> None:
+    """The restart is for a mic that recorded and then closed.  A start that
+    never recorded (a microphone that cannot open reports idle again) is not
+    retried, or it would spin, and a clip that went up is the transcript's
+    business."""
+    out = _run(
+        """
+const starts = () => calls.filter((c) => c === "start").length;
+loop.enable();
+loop.onMicState("idle");                  // never recorded
+const neverRecorded = starts();
+loop.onMicState("recording");
+loop.onMicState("transcribing");
+loop.onTranscript("hello");               // thinking
+loop.onMicState("idle");
+const uploaded = [starts(), state()];
+console.log(JSON.stringify({ neverRecorded, uploaded }));
+"""
+    )
+    assert out == {"neverRecorded": 1, "uploaded": [1, "thinking"]}
+
+
 def test_every_transition_tells_the_status_line() -> None:
     out = _run(
         """
