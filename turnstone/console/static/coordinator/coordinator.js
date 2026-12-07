@@ -591,6 +591,10 @@ function createCoordinatorPane(root, wsId, opts) {
     },
     onState: (state) => {
       if (voiceLoop) voiceLoop.onMicState(state);
+      // The mic repaints its own button on every recording edge, with
+      // dictation's labels, and reports the state after.  While the button is
+      // voice mode's mic switch, put the switch's state back.
+      if (voiceModeOn && voiceAutoStop) _voicePaintMute();
     },
     onToggle: () => _voiceMicToggle(),
   });
@@ -2693,8 +2697,12 @@ function createCoordinatorPane(root, wsId, opts) {
     // The mic produces composer input the user can only send when idle.
     mic.syncBusy();
     // In voice mode the button is the mute switch, which matters most while
-    // a turn runs, so it stays pressable (the press never records then).
-    if (voiceModeOn && voiceAutoStop && mic.button) mic.button.disabled = false;
+    // a turn runs, so it stays pressable (the press never records then).  A
+    // microphone the browser blocked is not a switch: its button stays
+    // disabled, with the guidance the mic controller put on it.
+    if (voiceModeOn && voiceAutoStop && mic.button && !mic.isDenied()) {
+      mic.button.disabled = false;
+    }
     // Voice mode follows the turn: a busy edge closes the mic (half-duplex)
     // and a quiet edge is one of the two conditions for listening again.
     if (voiceLoop) voiceLoop.onBusy(next);
@@ -5695,7 +5703,7 @@ function createCoordinatorPane(root, wsId, opts) {
     if (!ttsStream) {
       ttsStream = ttsPlayer.stream({ voice: true });
       _watchVoiceRun(ttsStream, currentAssistantEl);
-      if (voiceLoop) voiceLoop.onReplyStarted();
+      if (voiceLoop) voiceLoop.onReplyStarted(ttsStream);
     }
     ttsStream.push(text);
   }
@@ -5736,14 +5744,16 @@ function createCoordinatorPane(root, wsId, opts) {
         // No bubble reference means the run started before the reply had
         // anywhere to render; there is nothing to play, so end the turn.
         if (!replyEl) {
-          voiceLoop.onPlaybackDone(r);
+          voiceLoop.onPlaybackDone(r, run);
           return;
         }
         voiceAwaitingReply = replyEl;
         _voiceSpeakAwaiting();
         return;
       }
-      voiceLoop.onPlaybackDone(r);
+      // Named, so the loop can tell this run's end from the end of a run a
+      // later segment has already replaced.
+      voiceLoop.onPlaybackDone(r, run);
     };
     run.done.then(finish, () => finish({ reason: "cancelled", heard: [] }));
   }
@@ -5791,13 +5801,13 @@ function createCoordinatorPane(root, wsId, opts) {
       _voiceNoDone();
       return true;
     }
-    if (voiceLoop) voiceLoop.onReplyStarted();
+    if (voiceLoop) voiceLoop.onReplyStarted(run);
     let settled = false;
     const finish = (result) => {
       if (settled) return;
       settled = true;
       if (voiceModeOn && voiceLoop) {
-        voiceLoop.onPlaybackDone(result || { reason: "finished", heard: [] });
+        voiceLoop.onPlaybackDone(result || { reason: "finished", heard: [] }, run);
       }
     };
     run.done.then(finish, () => finish({ reason: "cancelled", heard: [] }));
@@ -6018,6 +6028,9 @@ function createCoordinatorPane(root, wsId, opts) {
   function _voicePaintMute() {
     const b = mic && mic.button;
     if (!b) return;
+    // A blocked microphone keeps the browser guidance on its button; a mute
+    // label there would describe a switch that cannot work.
+    if (mic.isDenied()) return;
     const on = !!(voiceModeOn && voiceLoop && voiceLoop.muted);
     if (on) b.classList.add("is-muted");
     else b.classList.remove("is-muted");

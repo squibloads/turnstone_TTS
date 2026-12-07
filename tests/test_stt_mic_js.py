@@ -26,7 +26,10 @@ _PRELUDE = "\n".join((TREE_DOM, MIC_DOM, MIC_STUBS, _MODULE))
 
 
 def _run(body: str) -> Any:
-    src = _PRELUDE + f"\n(async () => {{\n{body}\n}})().catch((e) => {{ console.error(e); process.exit(1); }});"
+    src = (
+        _PRELUDE
+        + f"\n(async () => {{\n{body}\n}})().catch((e) => {{ console.error(e); process.exit(1); }});"
+    )
     r = run_node_source(src)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout.strip().splitlines()[-1])
@@ -202,6 +205,67 @@ console.log(JSON.stringify({ on: m.isRecording(), recorders: log.recorders.lengt
     assert out == {"on": False, "recorders": 0, "tracksStopped": [True]}
 
 
+def test_a_second_press_while_the_permission_prompt_is_open_asks_only_once() -> None:
+    out = _run(
+        """
+fake.gum = "pending";
+const composer = makeComposer();
+const m = createMicController({ composer, base: "", wsId: "w" });
+m.button.click(); await tick();
+m.button.click(); await tick();                  // pressed again before the browser answered
+const asked = fake.pendingGums.length;
+fake.pendingGums.forEach((p) => p.grant()); await tick();
+console.log(JSON.stringify({ asked, on: m.isRecording(), recorders: log.recorders.length,
+  tracksStopped: log.tracks.map((t) => t.stopped) }));
+"""
+    )
+    assert out == {"asked": 1, "on": True, "recorders": 1, "tracksStopped": [False]}
+
+
+def test_a_restart_during_the_permission_prompt_adopts_one_stream_and_releases_the_other() -> None:
+    # Stop then start while the first request is still waiting (a reset, or voice
+    # mode's mute and unmute).  Both requests are then granted.  Only the newer
+    # one may be adopted: a stream nothing refers to keeps the microphone on with
+    # no control left to turn it off.
+    out = _run(
+        """
+fake.gum = "pending";
+const composer = makeComposer();
+const m = createMicController({ composer, base: "", wsId: "w" });
+m.button.click(); await tick();
+m.stop(true);
+m.button.click(); await tick();
+const asked = fake.pendingGums.length;
+fake.pendingGums[0].grant(); await tick();
+fake.pendingGums[1].grant(); await tick();
+const live = { on: m.isRecording(), recorders: log.recorders.length, tracksStopped: log.tracks.map((t) => t.stopped) };
+m.destroy(); await tick();
+console.log(JSON.stringify({ asked, live, afterDestroy: log.tracks.map((t) => t.stopped) }));
+"""
+    )
+    assert out["asked"] == 2
+    assert out["live"] == {"on": True, "recorders": 1, "tracksStopped": [True, False]}
+    assert out["afterDestroy"] == [True, True]
+
+
+def test_a_replaced_request_that_fails_does_not_block_the_microphone() -> None:
+    out = _run(
+        """
+fake.gum = "pending";
+const composer = makeComposer();
+const m = createMicController({ composer, base: "", wsId: "w" });
+m.button.click(); await tick();
+m.stop(true);
+m.button.click(); await tick();
+fake.pendingGums[0].deny(); await tick();        // the request that was cancelled and replaced
+const mid = [m.isDenied(), m.button.disabled, log.toasts.length];
+fake.pendingGums[1].grant(); await tick();
+console.log(JSON.stringify({ mid, on: m.isRecording(), recorders: log.recorders.length }));
+"""
+    )
+    assert out == {"mid": [False, False, 0], "on": True, "recorders": 1}
+
+
 def test_the_recording_timer_labels_the_button_and_stops_with_the_clip() -> None:
     out = _run(
         """
@@ -293,3 +357,26 @@ console.log(JSON.stringify({ seen, claimed, recording: m.isRecording() }));
     assert out["seen"] == 2
     assert out["claimed"] == [False, 0]
     assert out["recording"] is True
+
+
+def test_the_state_report_follows_the_buttons_own_repaint() -> None:
+    """A pane that relabels the button (voice mode's mic switch) repaints it in
+    onState.  That holds only while the mic paints first on every recording
+    edge, including the recorder's late stop after a discard."""
+    out = _run(
+        """
+const composer = makeComposer();
+const seen = [];
+const m = createMicController({
+  composer, base: "", wsId: "w",
+  onState: (s) => seen.push([s, m.button.attrs["aria-pressed"], m.button.attrs["aria-label"]]),
+});
+m.button.click(); await tick();                  // recording
+m.stop(true); await tick();                      // discard: the recorder stops later
+console.log(JSON.stringify({ seen }));
+"""
+    )
+    assert out["seen"] == [
+        ["recording", "true", "Stop recording and transcribe"],
+        ["idle", "false", "Record speech to text"],
+    ]
