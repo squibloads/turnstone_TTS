@@ -513,3 +513,71 @@ console.log(JSON.stringify({ voice: await voice.done, queued: await queued.done,
         "Plain sentence two is here.",
     ]
     assert all("Queued sentence" not in post for post in out["posts"])
+
+
+# --------------------------------------------------------------------------
+# A head run that never started
+# --------------------------------------------------------------------------
+#
+# A run takes the voice slot when it is created, before it has a clip.  Until
+# its first clip it owns no audio, so cancelling it leaves the player alone;
+# the replies queued behind it still have to go somewhere.
+
+_WAITING_HEAD = """
+stubStream = true;
+const player = createTtsPlayer({ base: "" });
+const head = player.stream({ voice: true });
+head.push("Half a sentence that has not ended");   // no clip yet: not started
+await tick();
+const queued = player.stream({ voice: true });
+queued.push("Queued sentence one is here. Queued sentence two is here.");
+queued.end();
+await tick();
+"""
+
+
+def test_cancelling_a_head_run_that_never_started_empties_the_queue() -> None:
+    # Cancelling the run that holds the slot is the slot being taken back,
+    # exactly as it is once the run has started: the queue goes with it.  A
+    # queued run left behind an empty slot would never be started, and the
+    # player would never report idle, so the mic would never reopen.
+    out = _run(
+        _WAITING_HEAD
+        + """
+head.cancel();
+await tick();
+console.log(JSON.stringify({ head: await settled(head.done),
+  queued: await settled(queued.done), audios: log.audios.length,
+  posts: log.fetches.filter((f) => f.method === "POST").length,
+  idle: await settled(player.idle().then(() => "idle")) }));
+"""
+    )
+    assert out["head"] == {"reason": "cancelled", "heard": []}
+    assert out["queued"] == {"reason": "cancelled", "heard": []}
+    assert out["audios"] == 0
+    assert out["posts"] == 0
+    assert out["idle"] == "idle"
+
+
+def test_a_non_voice_stream_supersedes_a_head_run_that_never_started() -> None:
+    # The same one-run-per-player supersede as when the head is already
+    # speaking: the queued voice reply is dropped, not played after the reply
+    # that replaced it.
+    out = _run(
+        _WAITING_HEAD
+        + """
+const plain = player.stream();
+plain.push("Plain sentence one is here. Plain sentence two is here.");
+plain.end();
+await tick();
+console.log(JSON.stringify({ head: await settled(head.done),
+  queued: await settled(queued.done),
+  posts: log.fetches.filter((f) => f.method === "POST").map((f) => f.text) }));
+"""
+    )
+    assert out["head"] == {"reason": "cancelled", "heard": []}
+    assert out["queued"] == {"reason": "cancelled", "heard": []}
+    assert out["posts"] == [
+        "Plain sentence one is here.",
+        "Plain sentence two is here.",
+    ]

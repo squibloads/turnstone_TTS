@@ -1772,8 +1772,17 @@ export function createTtsPlayer(opts) {
         stop(); // clears the player and drops the queue
         return;
       }
-      if (streamRun === run) streamRun = null;
+      if (streamRun !== run) {
+        drop(); // a waiting run leaves the queue; finish() removes it
+        return;
+      }
+      streamRun = null;
       drop();
+      // The slot is being taken back, started or not, so the replies queued
+      // behind this run go with it, as stop() does for a run that is
+      // speaking.  Left behind an empty slot they would never be started and
+      // idle() would never resolve.
+      _clearVoiceQueue();
     };
     run._drop = drop;
     run._start = start;
