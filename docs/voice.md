@@ -59,8 +59,10 @@ fields. Everything else is stored in `audio.*` settings and documented below.
 
 ### Order of operations
 
-Read-aloud cleanup is server-side and model-agnostic. For each clip, in this
-order:
+Read-aloud cleanup is server-side and model-agnostic. By the time it runs,
+the browser has already cut the reply into clips and planned the pauses from
+the active model's profile ([Pacing profiles](#pacing-profiles)). Pacing
+never changes the text sent to the model. For each clip, in this order:
 
 1. **Built-in rule groups** ([Rule groups](#rule-groups)) rewrite symbols,
    units, dates, versions, file names and abbreviations. A group the operator
@@ -71,11 +73,8 @@ order:
    Later sources win: built-in terms, then the legacy
    `audio.tts_pronunciations` lines, then dictionary entries. The longest term
    is tried first, and a replacement is never rescanned.
-4. **The browser** then plans clips and pauses from the active model's
-   profile ([Pacing profiles](#pacing-profiles)). Pacing never changes the
-   text sent to the model.
 
-Steps 1–3 happen only while `audio.tts_normalize` is on
+These steps happen only while `audio.tts_normalize` is on
 ([the master switch](#text-cleanup-master-switch)). Pacing happens on every
 reply.
 
