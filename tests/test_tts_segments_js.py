@@ -488,17 +488,31 @@ def test_consecutive_diagram_markers_merge_but_not_into_a_code_marker() -> None:
     ]
 
 
-def test_a_diagram_inside_a_list_item_keeps_the_list_one_clip() -> None:
+def test_a_diagram_inside_a_list_item_is_its_own_clip_and_the_list_resumes() -> None:
+    # A marker always stands alone, with the pause that follows code, so the
+    # list is three clips here; what the list keeps is its own pacing on both
+    # sides of the marker (no pause between items).
     segs = _segs(
         "<ul><li>Before the diagram comes here"
         f'<div class="mermaid-container mermaid-rendered">{_MERMAID_SVG}</div></li>'
         "<li>After the diagram comes here</li></ul>"
     )
     assert not any(label in t for t, _ in segs for label in _LABELS)
-    assert [t for t, _ in segs] == [
-        "Before the diagram comes here.",
-        "Diagram omitted.",
-        "After the diagram comes here.",
+    assert segs == [
+        ("Before the diagram comes here.", 0),
+        ("Diagram omitted.", 400),
+        ("After the diagram comes here.", 0),
+    ]
+
+
+def test_a_code_block_inside_a_list_item_is_its_own_clip_and_the_list_resumes() -> None:
+    assert _segs(
+        "<ul><li>Run this command first<pre><code>make install</code></pre></li>"
+        "<li>Then restart the service</li></ul>"
+    ) == [
+        ("Run this command first.", 0),
+        ("Code omitted.", 400),
+        ("Then restart the service.", 0),
     ]
 
 
