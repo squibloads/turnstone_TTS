@@ -38,7 +38,8 @@ const fake = {
   gum: "ok",              // "ok" | "deny" | "pending"
   supported: ["audio/webm;codecs=opus", "audio/webm"],
   stt: "stream", chunks: ["hello ", "world"], error: "STT is not configured",
-  pendingGum: null,
+  pendingGum: null,       // grants the newest pending request
+  pendingGums: [],        // every pending request, oldest first: { grant(), deny() }
 };
 const tick = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)); };
 const makeAnnouncer = () => (msg) => { log.announce.push(msg); };
@@ -58,7 +59,12 @@ Object.defineProperty(globalThis, "navigator", {
     mediaDevices: {
       getUserMedia: () => {
         if (fake.gum === "deny") return Promise.reject(new Error("denied"));
-        if (fake.gum === "pending") return new Promise((res) => { fake.pendingGum = () => res(fakeStream()); });
+        if (fake.gum === "pending") {
+          return new Promise((res, rej) => {
+            fake.pendingGum = () => res(fakeStream());
+            fake.pendingGums.push({ grant: fake.pendingGum, deny: () => rej(new Error("denied")) });
+          });
+        }
         return Promise.resolve(fakeStream());
       },
     },
