@@ -65,11 +65,15 @@ the browser has already cut the reply into clips and planned the pauses from
 the active model's profile ([Pacing profiles](#pacing-profiles)). A pause
 never changes the words. The profile does decide where one clip ends and the
 next begins, and the steps below see one clip at a time: with
-`pause_list_item_ms` above 0 each list item is its own clip, and with
-`table_cell_joiner` set to `pause` so is each table cell. The profile's
-structure fields also decide what text reaches the speech model: code and
-diagrams become their markers, and the cells of a table row are joined. For
-each clip, in this order:
+`pause_list_item_ms` above 0 each list item starts a clip of its own, and with
+`table_cell_joiner` set to `pause` so does each table cell. That clip is not
+always the item or the cell alone: a line shorter than `clip_min_chars` just
+before it (a heading, a lead-in) is folded into it, and text longer than
+`clip_max_chars` is split, so a rule can meet a heading together with the
+first item, or only part of a long one. The profile's structure fields also
+decide what text reaches the speech model: code and diagrams become their
+markers, and the cells of a table row are joined with a comma or a semicolon
+unless the joiner is `pause`. For each clip, in this order:
 
 1. **Built-in rule groups** ([Rule groups](#rule-groups)) rewrite symbols,
    units, dates, versions, file names and abbreviations. A group the operator
@@ -1281,8 +1285,11 @@ that still falls when the audio stops.
 `audio.voice_mode_enabled` · default on · boolean
 
 Whether coordinator sessions offer the Voice button. It is the single switch
-for the mode: off hides the button everywhere and an already-visible button
-that loses the setting drops the mode. The other requirements — both roles
+for the mode: off hides the button in every pane opened after the change. A
+pane reads the setting once, when it opens. One that is already open keeps
+its button, and a mode that is on, until it is reopened or the page is
+reloaded. A pane whose read of the setting fails offers the button, as the
+default would. The other requirements — both roles
 configured, and a browser that supports microphone capture — are checked
 separately, so turning this on cannot make the button appear where it could
 not work.
