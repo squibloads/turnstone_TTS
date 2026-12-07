@@ -412,6 +412,41 @@ def test_voice_batch_from_an_abandoned_turn_cannot_free_the_next_turns_slot(monk
     assert sess._voice_spawns_this_turn == 1
 
 
+def test_voice_spawn_from_an_abandoned_turn_cannot_take_the_next_turns_slot(monkeypatch):
+    """The other half of the same race: the abandoned tool thread has not
+    reserved yet when the next user turn reopens the budget.  Its spawn belongs
+    to a turn that is over, so it starts nothing and costs the new turn nothing;
+    it used to take the new turn's slot and never give it back."""
+    sess, coord, ui = _make_session(monkeypatch, voice=True)
+    coord.spawn.return_value = _spawn_result()
+    old = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "old turn"}))
+    assert "error" not in old
+
+    _append_user_turn(sess)
+
+    _call_id, output = sess._exec_spawn_workstream(old)
+    assert "turn that asked for it is over" in output
+    assert ui.tool_results[-1][3] is True  # is_error
+    coord.spawn.assert_not_called()
+    assert sess._voice_spawns_this_turn == 0
+    _start_one_agent_in_a_new_turn(sess, coord)
+
+
+def test_voice_batch_from_an_abandoned_turn_cannot_take_the_next_turns_slot(monkeypatch):
+    sess, coord, _ui = _make_session(monkeypatch, voice=True)
+    coord.spawn.return_value = _spawn_result()
+    old = sess._prepare_tool(_tc("spawn_batch", {"children": [{"initial_message": "old turn"}]}))
+    assert "error" not in old
+
+    _append_user_turn(sess)
+
+    _call_id, output = sess._exec_spawn_batch(old)
+    assert "turn that asked for it is over" in output
+    coord.spawn.assert_not_called()
+    assert sess._voice_spawns_this_turn == 0
+    _start_one_agent_in_a_new_turn(sess, coord)
+
+
 def test_voice_batch_releases_slots_for_children_that_never_start(monkeypatch):
     """Per-row denials inside an approved batch hand their slots back, so the
     count matches the children that actually exist."""
@@ -1383,7 +1418,8 @@ _SIZES = range(1, 12)
 def _guard_allows(sess: ChatSession, count: int, *, batch: bool, flagged: bool) -> bool:
     """Ask the guard the way both spawn tools do at prepare time."""
     requested = sess._voice_requested_count_honoured(flagged, count)
-    return not sess._voice_spawn_peek(count, batch=batch, requested=requested, flagged=flagged)
+    denial, _ = sess._voice_spawn_peek(count, batch=batch, requested=requested, flagged=flagged)
+    return not denial
 
 
 def _most_that_starts(sess: ChatSession) -> tuple[int, bool]:
@@ -1428,7 +1464,7 @@ def test_every_refusal_is_true_of_the_guard(monkeypatch):
         state(base, ceiling, named, started)
         where = f"{base=} {ceiling=} {named=} {started=} {count=} {flagged=} {batch=}"
         requested = sess._voice_requested_count_honoured(flagged, count)
-        text = sess._voice_spawn_peek(count, batch=batch, requested=requested, flagged=flagged)
+        text, _ = sess._voice_spawn_peek(count, batch=batch, requested=requested, flagged=flagged)
         if not text:
             continue
         refusals += 1
