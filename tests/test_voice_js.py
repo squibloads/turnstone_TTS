@@ -9,6 +9,7 @@ bodies the settings API sees.
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -19,6 +20,8 @@ pytestmark = node_skip
 _VOICE = Path(__file__).resolve().parents[1] / "turnstone" / "console" / "static" / "voice.js"
 _ADMIN = Path(__file__).resolve().parents[1] / "turnstone" / "console" / "static" / "admin.js"
 
+# A fixed fixture for the grouping logic, not the list the page ships: that one
+# is pinned against the settings registry further down.
 _GROUPS = """
 const VOICE_SETTING_GROUPS = [
   {
@@ -265,6 +268,34 @@ assert.deepEqual(groups[2].items.map((item) => item.key), ["audio.zz_future"]);
     )
 
 
+def _shipped_group_keys() -> list[str]:
+    """The setting keys the shipped VOICE_SETTING_GROUPS names, in order."""
+    body = _VOICE.read_text(encoding="utf-8")
+    start = body.index("const VOICE_SETTING_GROUPS = [")
+    return re.findall(r'"(audio\.[a-z0-9_]+)"', body[start : body.index("\n];", start)])
+
+
+def test_the_shipped_groups_name_real_settings_once_each() -> None:
+    """The grouping tests above run on a fixture, so they cannot say whether the
+    list the page ships is sound.  Every key it names has to be a registered
+    setting (a misspelt one drops its row into "Other" without an error), no key
+    may sit in two groups, and the settings with an editor or picker of their own
+    stay out."""
+    from turnstone.core.settings_registry import SETTINGS
+
+    keys = _shipped_group_keys()
+    assert keys, "VOICE_SETTING_GROUPS was not found in voice.js"
+    assert [key for key in keys if key not in SETTINGS] == []
+    assert len(keys) == len(set(keys))
+    elsewhere = {
+        "audio.voice_dictionary",
+        "audio.tts_styles",
+        "audio.stt_model_alias",
+        "audio.tts_model_alias",
+    }
+    assert not elsewhere & set(keys)
+
+
 def test_saving_a_setting_puts_the_typed_value() -> None:
     _run(
         _source("function saveVoiceSetting(key, value) {"),
@@ -313,6 +344,28 @@ await drain();
 assert.equal(calls.length, 1);
 assert.deepEqual(toasts, ["Error: too long"]);
 assert.equal(reloads, 0, "a refused save keeps the editor as it is");
+""",
+    )
+
+
+def test_a_refused_toggle_goes_back_to_the_stored_value() -> None:
+    """A toggle commits on the flip.  A refused save leaves the stored value as
+    it was, so the box goes back with it; it used to stay flipped, showing a
+    state the server did not have, until the next reload."""
+    _run(
+        _source("function _saveVoiceToggle(box) {", "function saveVoiceSetting(key, value) {"),
+        """
+let ok = false;
+const authFetch = () => Promise.resolve({ok, json: () => Promise.resolve(ok ? {} : {error: "no"})});
+const showToast = () => {};
+const loadVoiceSettings = () => {};
+const box = {checked: true, getAttribute: () => "audio.tts_normalize"};
+await _saveVoiceToggle(box);
+assert.equal(box.checked, false, "refused: back to what is stored");
+ok = true;
+box.checked = true;
+await _saveVoiceToggle(box);
+assert.equal(box.checked, true, "saved: stays flipped");
 """,
     )
 

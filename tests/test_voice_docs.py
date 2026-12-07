@@ -141,3 +141,12 @@ def test_voice_doc_headings_are_unique() -> None:
     slugs = heading_slugs(_doc_text())
     duplicates = sorted({slug for slug in slugs if slugs.count(slug) > 1})
     assert not duplicates, f"duplicate heading slugs make anchors ambiguous: {duplicates}"
+
+
+def test_the_voice_mode_setting_is_not_described_as_per_session() -> None:
+    """``audio.voice_mode_enabled`` is one switch for the whole deployment; the
+    Voice button is what turns the loop off in a single session."""
+    text = _VOICE_DOC.read_text(encoding="utf-8")
+    headings = [m.group(2) for line in text.splitlines() if (m := _ATX.match(line))]
+    assert not [h for h in headings if "for one session" in h.lower()]
+    assert "When to turn the setting off" in headings
