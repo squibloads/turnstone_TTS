@@ -58,6 +58,15 @@ def test_max_requested_agents_setting() -> None:
         validate_value("coordinator.voice_max_requested_agents", "11")
 
 
+def test_max_requested_agents_help_says_what_zero_does() -> None:
+    """Zero stops a named count from widening the turn.  It does not refuse a
+    flagged spawn that fits the normal cap; only a normal cap of 0 does."""
+    text = validate_key("coordinator.voice_max_requested_agents").help
+    assert "refuse explicit-request spawns" not in text
+    assert "never widens" in text
+    assert "still run" in text
+
+
 def test_child_model_setting() -> None:
     d = validate_key("coordinator.voice_child_model")
     assert (d.type, d.section, d.default) == ("str", "coordinator", "deepseek-flash-high")

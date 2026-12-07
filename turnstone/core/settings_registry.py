@@ -1350,7 +1350,8 @@ def _build_registry() -> dict[str, SettingDef]:
             "be at least the batch size, so the model cannot widen the cap on its own; a "
             "claim the message does not support falls back to the normal cap. A "
             "coordinator.voice_max_agents_per_turn of 0 stays a hard stop. Set this to 0 "
-            "to refuse explicit-request spawns.",
+            "so a named count never widens the turn; spawns within "
+            "coordinator.voice_max_agents_per_turn still run.",
             reference_url=VOICE_DOCS_URL + "#voice-persona",
         ),
         SettingDef(

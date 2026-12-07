@@ -764,6 +764,26 @@ def test_voice_requested_ceiling_zero_refuses_a_wider_batch(monkeypatch):
     assert coord.spawn.call_count == 0
 
 
+def test_voice_requested_ceiling_zero_still_runs_a_flagged_spawn_within_the_cap(monkeypatch):
+    """Zero only stops the widening: a flagged spawn that fits the normal cap
+    is an ordinary spawn."""
+    sess, coord, _ui = _make_session(
+        monkeypatch,
+        voice=True,
+        settings={"coordinator.voice_max_requested_agents": 0},
+    )
+    coord.spawn.return_value = _spawn_result()
+    _append_user_turn(sess, "start one agent")
+
+    single = sess._prepare_tool(
+        _tc("spawn_workstream", {"initial_message": "look", "user_requested_count": True})
+    )
+
+    assert "error" not in single
+    sess._exec_spawn_workstream(single)
+    assert coord.spawn.call_count == 1
+
+
 def test_voice_explicit_budget_resets_on_the_next_user_turn(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
