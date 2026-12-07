@@ -2418,6 +2418,9 @@ class Pane {
         if (child.nodeType !== 1) continue;
         const cls = child.classList;
         if (cls.contains("katex") || cls.contains("katex-display")) continue;
+        // A Markdown image is a click-to-load placeholder (renderer.js) until
+        // the user loads it: silent, like the <img> that replaces it.
+        if (cls.contains("img-placeholder")) continue;
         if (child.tagName === "CODE" && child.textContent.length >= INLINE_CODE_MAX) {
           // Adjacent markers collapse, except across a cell boundary: each
           // long-code cell of a row keeps its own.
