@@ -4547,6 +4547,10 @@ function createInteractivePane(root, wsId, opts) {
       connected = false;
       pane.sync.destroy();
       pane._stopTurnActivity();
+      // The turn teardown above only stops a recording.  The mic's own
+      // destroy also aborts a transcription still streaming, which would
+      // otherwise write into the detached composer and toast its failure.
+      if (pane._mic) pane._mic.destroy();
       // Cancel orphan grace timers so a post-destroy escape can't paint into
       // the detached pane / shared announcer, release the card maps, and stop
       // observing the detached scroller.

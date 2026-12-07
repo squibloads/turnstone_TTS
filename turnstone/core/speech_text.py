@@ -249,9 +249,12 @@ def parse_pronunciations(raw: str) -> dict[str, str]:
     degrade to "that line is ignored" rather than an exception that would
     break read-aloud.  Blank lines, ``#`` comments and lines missing a key or
     a respelling are skipped, as are keys and respellings over 100 characters and every
-    word after the first 200.  A later line for the same word wins.
+    word after the first 200.  A later line for the same word wins, and
+    because matching ignores case, a word repeated in another case is the same
+    word.
     """
     out: dict[str, str] = {}
+    stored: dict[str, str] = {}  # lower-cased word -> its spelling in ``out``
     for line in raw.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -262,8 +265,13 @@ def parse_pronunciations(raw: str) -> dict[str, str]:
             continue
         if max(len(key), len(value)) > _MAX_RESPELLING_CHARS:
             continue
-        if key not in out and len(out) >= _MAX_PRONUNCIATIONS:
+        folded = key.lower()
+        if folded not in stored and len(out) >= _MAX_PRONUNCIATIONS:
             continue
+        # Drop the earlier spelling of this word: left in place, it would keep
+        # its position and lose to a middle line when the keys are folded later.
+        out.pop(stored.get(folded, key), None)
+        stored[folded] = key
         out[key] = value
     return out
 

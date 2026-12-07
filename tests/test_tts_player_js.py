@@ -78,6 +78,32 @@ console.log(JSON.stringify(await getVoiceRoles("/node/down")));
     assert out == {"stt": False, "tts": False}
 
 
+def test_a_failed_models_probe_is_asked_again() -> None:
+    """A failed probe (signed out, the server down, an error answer) was kept
+    for the life of the page, so the speaker and the mic stayed hidden after
+    the user signed back in, until a reload.  Only a good answer is kept."""
+    out = _run(
+        """
+fetchMode = "down";
+const [a, b] = await Promise.all([getVoiceRoles("/node/x"), getVoiceRoles("/node/x")]);
+const afterDown = log.fetches.length;             // both callers shared the one request
+fetchMode = "refused";
+const refused = await getVoiceRoles("/node/x");
+fetchMode = "tts";
+const back = await getVoiceRoles("/node/x");
+const again = await getVoiceRoles("/node/x");     // a good answer is kept
+console.log(JSON.stringify({ a, b, afterDown, refused, back, kept: again === back,
+  fetches: log.fetches.length }));
+"""
+    )
+    none = {"stt": False, "tts": False}
+    assert out["a"] == out["b"] == out["refused"] == none
+    assert out["afterDown"] == 1
+    assert out["back"] == {"stt": True, "tts": True}
+    assert out["kept"] is True
+    assert out["fetches"] == 3
+
+
 def test_the_transport_base_prefixes_the_tts_request() -> None:
     out = _run(
         """
