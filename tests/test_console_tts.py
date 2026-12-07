@@ -293,3 +293,6 @@ def test_teardown_shuts_the_speech_threads_down_off_the_event_loop() -> None:
     teardown = inspect.getsource(console_server._lifespan)
     assert "await asyncio.to_thread(app.state.tts.shutdown)" in teardown
     assert "app.state.tts.shutdown()" not in teardown
+    # The transcription pool waits the same way.
+    assert "await asyncio.to_thread(app.state.stt.shutdown, " in teardown
+    assert "    app.state.stt.shutdown(" not in teardown
