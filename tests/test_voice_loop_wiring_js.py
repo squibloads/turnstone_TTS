@@ -176,6 +176,7 @@ function createMicController(opts) {
     started: 0, stopped: 0,
     start() { this.started++; },
     stop(discard) { this.stopped++; this.lastDiscard = discard; },
+    isDenied() { return !!this.denied; },
     setAvailable() {}, syncBusy() {}, destroy() { this.destroyed = true; },
   };
 }
@@ -853,6 +854,52 @@ console.log(JSON.stringify({ cls: mic.button.classList.contains("is-muted"),
     )
     assert out["on"] is False
     assert out["cls"] is False and out["pressed"] == "false"
+
+
+# What the mic controller leaves on its button after the browser refuses the
+# microphone (stt_mic.js setDenied).
+_BLOCKED = """
+const blocked = "Microphone blocked";
+mic.denied = true;
+mic.button.disabled = true;
+mic.button.title = blocked;
+mic.button.setAttribute("aria-label", blocked);
+"""
+
+
+def test_a_blocked_microphone_stays_disabled_through_a_turn() -> None:
+    """Voice mode re-enables the mic button on every busy edge so the mute
+    switch stays pressable.  A blocked microphone is not a switch: its button
+    stays disabled."""
+    out = _run(
+        _voice_on()
+        + _BLOCKED
+        + """
+setBusy(true);
+const during = mic.button.disabled;
+setBusy(false);
+console.log(JSON.stringify({ during, after: mic.button.disabled }));
+"""
+    )
+    assert out == {"during": True, "after": True}
+
+
+def test_a_blocked_microphone_keeps_its_guidance_when_the_mode_repaints() -> None:
+    out = _run(
+        _voice_on()
+        + _BLOCKED
+        + """
+voiceBtn.click();                       // voice mode off repaints the mic button
+console.log(JSON.stringify({ on: voiceModeOn, title: mic.button.title,
+  label: mic.button.attrs["aria-label"], disabled: mic.button.disabled }));
+"""
+    )
+    assert out == {
+        "on": False,
+        "title": "Microphone blocked",
+        "label": "Microphone blocked",
+        "disabled": True,
+    }
 
 
 _VOICE_ON = """
