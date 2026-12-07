@@ -400,7 +400,7 @@ function _wireVoiceSettings(container) {
       // half-typed state to protect.
       _settingsOriginal[key] = inp.checked;
       inp.addEventListener("change", function () {
-        saveVoiceSetting(this.getAttribute("data-setting-key"), this.checked);
+        _saveVoiceToggle(this);
       });
     } else {
       _settingsOriginal[key] = inp.value;
@@ -441,8 +441,22 @@ function _saveVoiceSettingFromInput(key) {
   saveVoiceSetting(key, value);
 }
 
+// A toggle commits on the flip.  A refused save leaves the stored value as it
+// was, so the box goes back with it instead of showing a state the server does
+// not have.
+function _saveVoiceToggle(box) {
+  return saveVoiceSetting(
+    box.getAttribute("data-setting-key"),
+    box.checked,
+  ).then(function (saved) {
+    if (!saved) box.checked = !box.checked;
+  });
+}
+
+// Resolves true when the setting was stored, false when the save was refused
+// or failed (the toast has already said why).
 function saveVoiceSetting(key, value) {
-  authFetch("/v1/api/admin/settings/" + encodeURIComponent(key), {
+  return authFetch("/v1/api/admin/settings/" + encodeURIComponent(key), {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ value: value }),
@@ -457,9 +471,11 @@ function saveVoiceSetting(key, value) {
     .then(function () {
       showToast("Setting saved");
       loadVoiceSettings();
+      return true;
     })
     .catch(function (e) {
       showToast("Error: " + e.message);
+      return false;
     });
 }
 

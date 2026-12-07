@@ -315,6 +315,28 @@ assert.equal(reloads, 0, "a refused save keeps the editor as it is");
     )
 
 
+def test_a_refused_toggle_goes_back_to_the_stored_value() -> None:
+    """A toggle commits on the flip.  A refused save leaves the stored value as
+    it was, so the box goes back with it; it used to stay flipped, showing a
+    state the server did not have, until the next reload."""
+    _run(
+        _source("function _saveVoiceToggle(box) {", "function saveVoiceSetting(key, value) {"),
+        """
+let ok = false;
+const authFetch = () => Promise.resolve({ok, json: () => Promise.resolve(ok ? {} : {error: "no"})});
+const showToast = () => {};
+const loadVoiceSettings = () => {};
+const box = {checked: true, getAttribute: () => "audio.tts_normalize"};
+await _saveVoiceToggle(box);
+assert.equal(box.checked, false, "refused: back to what is stored");
+ok = true;
+box.checked = true;
+await _saveVoiceToggle(box);
+assert.equal(box.checked, true, "saved: stays flipped");
+""",
+    )
+
+
 def test_resetting_a_setting_asks_first_then_deletes_it() -> None:
     _run(
         _source("function resetVoiceSetting(key) {"),
