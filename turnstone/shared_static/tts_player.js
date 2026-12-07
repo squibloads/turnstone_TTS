@@ -1757,6 +1757,10 @@ export function createTtsPlayer(opts) {
       // settled by playLoop once its queue drains, and a run still waiting in
       // the voice queue keeps its clips for its turn.
       if (ready && !started && !queue.length) finishIfSilent();
+      // The voice queue can start a run whose streaming is off: its loop is
+      // waiting for clips and no feeder exists to wake it.  Wake it here so it
+      // sees the end and settles, instead of holding the voice slot for good.
+      else if (ready && started && !feeder) wakeLoop();
     };
     run.cancel = () => {
       // Only a run that has started owns the player's audio.  One that is
