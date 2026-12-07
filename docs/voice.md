@@ -471,6 +471,13 @@ pattern that can match empty text is rejected, because it would insert the
 replacement between every character. A malformed pattern, or a replacement
 that references a group the pattern does not have, is rejected on save.
 
+A regex rule runs on the server for every clip, and Python's `re` has no time
+limit. Nothing checks how long a pattern takes. A pattern that nests one
+repeat inside another, such as `(\w+\s?)+:`, doubles its work with each extra
+character: one ordinary sentence can keep it busy for minutes, and the server
+answers nothing else while it runs. Keep each repeat outside any other repeat,
+and try a new regex rule on a line of a few words before saving it.
+
 #### What the rules see
 
 Rules see the **displayed text of one clip**, not the Markdown source and not
