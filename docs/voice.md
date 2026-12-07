@@ -1056,10 +1056,10 @@ Closing the pane does the same.
 Whether coordinator sessions offer the Voice button. It is the single switch
 for the mode: off hides the button in every pane opened after the change. A
 pane reads the setting once, when it opens. One that is already open keeps
-its button, and a mode that is on, until it is reopened or the page is
-reloaded. A pane whose read of the setting fails offers the button, as the
-default would. The other requirements — both roles
-configured, and a browser that supports microphone capture — are checked
+its button, and a mode that is on, until it is reopened, reconnected after its
+session dropped, or the page is reloaded. A pane whose read of the setting
+fails offers the button, as the default would. The other requirements — both
+roles configured, and a browser that supports microphone capture — are checked
 separately, so turning this on cannot make the button appear where it could
 not work.
 
