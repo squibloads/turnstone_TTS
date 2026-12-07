@@ -163,6 +163,19 @@ class TestVoicePromptFile:
         assert "and the user did not ask for several agents at once" in text
         assert "If a request needs several pieces of work, say so briefly" not in text
 
+    def test_a_refused_spawn_is_not_repeated(self) -> None:
+        """At the default limit of one, a batch for a user who asked for
+        several agents is refused whole.  "Stop and ask the user" then led
+        nowhere: the user says yes, the model sends the same batch and gets
+        the same refusal.  So the prompt says a refused batch started nothing,
+        that the same call is never sent again, and what to do instead."""
+        text = _VOICE_PROMPT.read_text(encoding="utf-8")
+        assert "a batch over the limit starts nothing" in text
+        assert "never repeat the same call" in text
+        assert "start no more than the refusal allows" in text
+        assert "tell the user what was started and what was not" in text
+        assert "a refused spawn means stop and ask the user" not in text
+
 
 class TestVoicePersonaMigration:
     def test_upgrade_skips_an_existing_voice_row(self, tmp_path: Path) -> None:
