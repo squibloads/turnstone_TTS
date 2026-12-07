@@ -177,6 +177,10 @@ export function loadVad() {
 //   onState    optional (state) => void; "recording" | "transcribing" |
 //              "idle" on every change; a repeated state is not re-announced
 //              and construction is not a change (the controller starts idle).
+//   ownsLabel  optional () => boolean; true while the pane labels the button
+//              itself (hands-free voice mode's mic switch).  The recording
+//              timer then leaves the tooltip alone: its "activate to stop"
+//              would describe a press that the pane has claimed.
 //   loadVad    optional detector loader (tests / a pane with its own source);
 //              resolves to { watch(stream, onProbability) -> { stop() } } or
 //              null.  Defaults to the vendored build.
@@ -278,6 +282,7 @@ export function createMicController(opts) {
 
   function tickTimer() {
     if (!recording || !btn) return;
+    if (typeof opts.ownsLabel === "function" && opts.ownsLabel()) return;
     const secs = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
     const mmss =
       Math.floor(secs / 60) + ":" + String(secs % 60).padStart(2, "0");
