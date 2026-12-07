@@ -140,6 +140,42 @@ console.log(JSON.stringify(clips));
     ]
 
 
+def test_a_numbered_list_item_keeps_its_number_out_of_the_speech() -> None:
+    # "1." at the start of a line is a list marker.  Cut after its period, the
+    # marker became a clip of its own ("one.") ahead of every item: an extra
+    # request and an audible pause per item.  It rides with its item instead,
+    # where the Markdown strip removes it, as the rendered reply's list does.
+    out = _run(
+        """
+const whole = [], split = [];
+const a = createStreamFeeder({ onClip: (clip) => whole.push(clip.text) });
+a.push("Steps:\\n1. Open the valve\\n12. Close it\\n");
+a.end();
+const b = createStreamFeeder({ onClip: (clip) => split.push(clip.text) });
+for (const delta of ["Steps:\\n1", ".", " Open the valve\\n  2.", " Close it", "\\n"]) b.push(delta);
+b.end();
+console.log(JSON.stringify({ whole, split }));
+"""
+    )
+    assert out["whole"] == ["Steps:", "Open the valve.", "Close it."]
+    assert out["split"] == ["Steps:", "Open the valve.", "Close it."]
+
+
+def test_a_number_that_ends_a_sentence_mid_line_is_still_spoken() -> None:
+    # Only the start of a line makes a number a list marker.  Mid-line it is
+    # an answer, and keeping it with the next sentence would strip it.
+    out = _run(
+        """
+const clips = [];
+const feeder = createStreamFeeder({ onClip: (clip) => clips.push(clip.text) });
+feeder.push("How many are left? 3. That is all of them.");
+feeder.end();
+console.log(JSON.stringify(clips));
+"""
+    )
+    assert out == ["How many are left?", "3.", "That is all of them."]
+
+
 def test_stream_end_flushes_a_reply_that_trails_off() -> None:
     out = _run(
         """

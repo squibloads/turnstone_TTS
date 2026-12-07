@@ -914,11 +914,18 @@ function _streamAbbreviation(prefix) {
   );
 }
 
+// A list ordinal at the start of a line ("1. Open the valve") is a marker, not
+// a sentence.  Cut after its period and the marker becomes a clip of its own
+// ("one.") ahead of every item; kept with its item, _streamPlainText strips
+// it.  Mid-line the same text is an answer ("How many? 3."), so the feeder
+// says whether the buffer starts a line.
+const STREAM_ORDINAL = /^[ \t]*\d{1,3}\.$/;
+
 // The index just past the first completed sentence in *text*, or 0 when the
 // buffer ends inside one.  A mark only completes a sentence when whitespace
 // follows it: that one rule keeps "3.14" whole and holds a delta that stops on
 // "3." or "Dr." until the next delta shows what the mark belongs to.
-function _streamCut(text, minChars) {
+function _streamCut(text, minChars, lineStart) {
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (ch === "\n") return i + 1;
@@ -934,6 +941,10 @@ function _streamCut(text, minChars) {
       continue;
     }
     if (ch === "." && _streamAbbreviation(text.slice(0, i + 1))) {
+      i = j - 1;
+      continue;
+    }
+    if (ch === "." && lineStart && STREAM_ORDINAL.test(text.slice(0, i + 1))) {
       i = j - 1;
       continue;
     }
@@ -979,6 +990,9 @@ export function createStreamFeeder(opts) {
   const onClip = opts.onClip || (() => {});
   let pending = "";
   let closed = false;
+  // Whether `pending` begins a line: the reply's first character, and the
+  // text after a cut that ended on a line break.
+  let lineStart = true;
   const emit = (raw) => {
     const text = _streamPlainText(raw);
     if (!text.trim()) return;
@@ -991,10 +1005,11 @@ export function createStreamFeeder(opts) {
       if (closed) return;
       pending += delta || "";
       for (;;) {
-        const cut = _streamCut(pending, profile.clip_min_chars);
+        const cut = _streamCut(pending, profile.clip_min_chars, lineStart);
         if (!cut) return;
         const text = pending.slice(0, cut);
         pending = pending.slice(cut);
+        lineStart = text.endsWith("\n");
         emit(text);
       }
     },
