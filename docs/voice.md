@@ -801,10 +801,13 @@ A voice session does not have a memory scope of its own. It uses the same
 scopes as an interactive session: `global`, its own `workstream`, `user`, and
 the attached `project`. A voice conversation is for spitballing and setting
 work up for an orchestrator, so the point is that what you say is visible where
-the work continues — an orchestrator or interactive session can read a memory
-saved by voice, and every voice session that user opens sees the same
-`global`/`user` rows. An unscoped save follows the interactive rule too: it
-lands in the attached `project` when there is one, otherwise in `global`.
+the work continues. An interactive session reads the `global` rows a voice
+session saved, and every voice session that user opens sees the same
+`global`/`user` rows. A text orchestrator is different: it reads its own
+`coordinator` scope and the attached `project`, never `global` or `user`, so it
+reads a voice memory only through a project both sessions are attached to. An
+unscoped save follows the interactive rule too: it lands in the attached
+`project` when there is one, otherwise in `global`.
 
 A voice coordinator is still a coordinator by kind, but it can never read or
 write the `coordinator` scope. That private namespace accumulates working
