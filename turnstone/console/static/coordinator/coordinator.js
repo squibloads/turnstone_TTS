@@ -597,6 +597,9 @@ function createCoordinatorPane(root, wsId, opts) {
       if (voiceModeOn && voiceAutoStop) _voicePaintMute();
     },
     onToggle: () => _voiceMicToggle(),
+    // The same condition under which the press is the switch's, so the
+    // recording timer does not write "activate to stop" over the mute label.
+    ownsLabel: () => voiceModeOn && voiceAutoStop,
   });
   // The Voice button joins the mic in the composer action row; the status
   // line sits under the row.  Built once and reused for the pane's lifetime.

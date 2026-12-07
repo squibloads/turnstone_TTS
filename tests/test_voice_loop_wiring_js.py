@@ -981,6 +981,29 @@ console.log(JSON.stringify({ on, off: [voiceModeOn, read()] }));
     assert out == {"on": [True, recording], "off": [False, recording]}
 
 
+def test_the_pane_owns_the_mic_buttons_label_only_while_it_is_the_mute_switch() -> None:
+    """The mic's recording timer rewrites the tooltip with "activate to stop".
+    While the button is voice mode's mic switch that is wrong (the press mutes
+    and discards), so the pane tells the mic the label is its own.  In
+    dictation, and in voice mode without auto-stop, the timer's text stands."""
+    probe = (
+        """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+const before = mic.opts.ownsLabel();
+voiceBtn.click();
+const on = mic.opts.ownsLabel();
+voiceBtn.click();
+console.log(JSON.stringify({ before, on, off: mic.opts.ownsLabel() }));
+"""
+    )
+    assert _run(probe) == {"before": False, "on": True, "off": False}
+    assert _run("autoStop = false;\n" + probe) == {"before": False, "on": False, "off": False}
+
+
 _VOICE_ON = """
 personaRows = [{ ws_id: "coord-1", persona: "voice" }];
 _applyVoiceRoles({ stt: true, tts: true });
