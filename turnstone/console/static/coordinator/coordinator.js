@@ -5741,11 +5741,28 @@ function createCoordinatorPane(root, wsId, opts) {
     ttsStream = null;
   }
 
+  // Tell the loop a reply's speech is over.  The loop reopens the mic on this,
+  // so it waits for the player to have nothing left to say: a run's `done`
+  // settles at its own last clip (or with nothing to say at all) while an
+  // earlier segment is still speaking or a queued reply is about to start.  A
+  // player that predates idle() keeps the immediate report instead of
+  // stranding the loop.  Naming the run lets the loop tell its end from the
+  // end of a run a later segment has already replaced.
+  function _voiceReportDone(result, run) {
+    const report = () => {
+      if (voiceModeOn && voiceLoop) voiceLoop.onPlaybackDone(result, run);
+    };
+    if (typeof ttsPlayer.idle === "function") {
+      ttsPlayer.idle().then(report);
+      return;
+    }
+    report();
+  }
+
   // The loop ends a spoken turn on the player's `done`; the run is created
   // before the reply has finished, so the bubble reference travels with it
-  // (currentAssistantEl is cleared at stream_end, before playback ends).  A
-  // voice run's own done can settle while a later reply is still queued, so
-  // the loop is told only once the player reports idle.
+  // (currentAssistantEl is cleared at stream_end, before playback ends).  The
+  // loop is told through _voiceReportDone, once the player reports idle.
   function _watchVoiceRun(run, replyEl) {
     if (!run || !run.done || typeof run.done.then !== "function") {
       // A run without `done` cannot say when it stops speaking.  Reopening the
@@ -5767,26 +5784,14 @@ function createCoordinatorPane(root, wsId, opts) {
         // No bubble reference means the run started before the reply had
         // anywhere to render; there is nothing to play, so end the turn.
         if (!replyEl) {
-          voiceLoop.onPlaybackDone(r, run);
+          _voiceReportDone(r, run);
           return;
         }
         voiceAwaitingReply = replyEl;
         _voiceSpeakAwaiting();
         return;
       }
-      // The loop reopens the mic on onPlaybackDone, so wait for the player's
-      // queue too: this run's `done` settles at its own last clip, but a
-      // queued reply may be about to start.  A player that predates idle()
-      // keeps the immediate behaviour instead of stranding the loop.  The run
-      // is named, so the loop can tell its end from the end of a run a later
-      // segment has already replaced.
-      if (typeof ttsPlayer.idle === "function") {
-        ttsPlayer.idle().then(() => {
-          if (voiceModeOn && voiceLoop) voiceLoop.onPlaybackDone(r, run);
-        });
-        return;
-      }
-      voiceLoop.onPlaybackDone(r, run);
+      _voiceReportDone(r, run);
     };
     run.done.then(finish, () => finish({ reason: "cancelled", heard: [] }));
   }
@@ -5806,10 +5811,9 @@ function createCoordinatorPane(root, wsId, opts) {
     if (_voicePlayFinished(replyEl)) return true;
     // Nothing playable (a tool-only turn, a reply cancelled before it
     // rendered): report the empty run so the mic reopens instead of waiting
-    // for audio nobody will hear.
-    if (voiceModeOn && voiceLoop) {
-      voiceLoop.onPlaybackDone({ reason: "finished", heard: [] });
-    }
+    // for audio nobody will hear.  An earlier segment of the turn may still be
+    // speaking, which is why this report waits for the player as well.
+    _voiceReportDone({ reason: "finished", heard: [] });
     return false;
   }
 
@@ -5839,9 +5843,7 @@ function createCoordinatorPane(root, wsId, opts) {
     const finish = (result) => {
       if (settled) return;
       settled = true;
-      if (voiceModeOn && voiceLoop) {
-        voiceLoop.onPlaybackDone(result || { reason: "finished", heard: [] }, run);
-      }
+      _voiceReportDone(result || { reason: "finished", heard: [] }, run);
     };
     run.done.then(finish, () => finish({ reason: "cancelled", heard: [] }));
     return true;

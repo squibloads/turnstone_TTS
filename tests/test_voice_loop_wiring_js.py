@@ -68,6 +68,7 @@ _COORD_FNS = "\n".join(
         "  function _voicePaintMute() {",
         "  function _voiceRefresh() {",
         "  function _voiceSetup() {",
+        "  function _voiceReportDone(result, run) {",
         "  function _watchVoiceRun(run, replyEl) {",
         "  function _voiceSpeakAwaiting() {",
         "  function _voicePlayFinished(replyEl) {",
@@ -1181,5 +1182,83 @@ console.log(JSON.stringify({
         extra=_BUBBLE,
     )
     assert out["plays"] == 2
+    assert out["mid"] == {"state": "speaking", "started": 0}
+    assert out["after"] == "listening" and out["started"] == 1
+
+
+# The player can still be speaking when a run reports its end: a queued reply,
+# or an earlier segment behind one that had nothing to say.  idle() is the
+# player's word for "nothing left to speak".
+_IDLE_PLAYER = """
+const idleWaiters = [];
+ttsPlayer.idle = () => new Promise((r) => idleWaiters.push(r));
+const goIdle = () => { for (const r of idleWaiters.splice(0)) r(); };
+"""
+
+
+def test_a_segment_with_nothing_to_say_does_not_end_the_turn_under_an_earlier_one() -> None:
+    """The first segment is still speaking when the second, a code block,
+    settles with nothing to say.  Its empty report waits for the player."""
+    out = _run(
+        _VOICE_ON
+        + _IDLE_PLAYER
+        + """
+composer.value = "hello";
+mic.opts.onTranscript("hello");
+_feedTtsStream("first part. ");
+_endTtsStream();
+const two = new El("div"); two.className = "msg assistant";     // code only: no speaker
+messagesEl.appendChild(two);
+currentAssistantEl = two;
+_feedTtsStream("```diff```");
+ttsLog.streams[1].resolve({ reason: "finished", heard: [] });
+await tick();
+_endTtsStream();
+finishAssistantStream();                        // the fallback finds nothing to play
+await tick();
+const before = mic.started;
+setBusy(false);
+await tick();
+const mid = { state: voiceLoop.state, started: mic.started - before };
+ttsLog.streams[0].resolve({ reason: "finished", heard: ["first part."] });
+await tick();
+goIdle();                                       // the first segment's audio has ended
+await tick();
+console.log(JSON.stringify({ plays: ttsLog.plays.length, mid,
+  after: voiceLoop.state, started: mic.started - before }));
+"""
+    )
+    assert out["plays"] == 0
+    assert out["mid"] == {"state": "speaking", "started": 0}
+    assert out["after"] == "listening" and out["started"] == 1
+
+
+def test_a_finished_reply_run_is_not_reported_until_the_player_is_idle() -> None:
+    """The speaker path's run settles at its own last clip, like a stream
+    run's.  The mic waits for the player here too."""
+    out = _run(
+        _VOICE_ON
+        + _IDLE_PLAYER
+        + """
+const one = bubble();
+currentAssistantEl = one;
+composer.value = "hello";
+mic.opts.onTranscript("hello");
+_feedTtsStream("the reply. ");
+ttsLog.streams[0].resolve({ reason: "finished", heard: [] });   // the gate was off
+await tick();
+_endTtsStream();
+finishAssistantStream();                        // the reply plays through the speaker path
+setBusy(false);
+const before = mic.started;
+ttsLog.plays[0].resolve({ reason: "finished", heard: ["the reply."] });
+await tick();
+const mid = { state: voiceLoop.state, started: mic.started - before };
+goIdle();
+await tick();
+console.log(JSON.stringify({ mid, after: voiceLoop.state, started: mic.started - before }));
+""",
+        extra=_BUBBLE,
+    )
     assert out["mid"] == {"state": "speaking", "started": 0}
     assert out["after"] == "listening" and out["started"] == 1
