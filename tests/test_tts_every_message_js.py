@@ -114,6 +114,7 @@ function mkPane(tts) {
   T._voiceRoles = { stt: false, tts };
   T._retryHolderEl = null; T.currentAssistantEl = null; T.composer = null; T._micBtn = null;
   T._retryLast = () => {};
+  T._endTTSStream = () => {};  // the streamed read-aloud's segment-end hook
   T._ttsBtnActive = null;
   T._ttsPlayer = { stop() { T._ttsBtnActive && T._ttsBtnActive.classList.remove("is-playing"); T._ttsBtnActive = null; } };
   T._playMessageTTS = async function (el, btn) {
