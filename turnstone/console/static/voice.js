@@ -237,10 +237,12 @@ function loadVoiceSettings() {
         _voiceMeta && Array.isArray(_voiceMeta.profile_fields)
           ? _voiceMeta.profile_fields
           : [];
-      _voiceProfiles = _voiceProfilesFrom(
-        _voiceSettingValue(results[0].settings || [], VOICE_PROFILE_KEY),
-        fields,
-        _voiceProfileMaxStr(),
+      _voiceProfilesLoaded(
+        _voiceProfilesFrom(
+          _voiceSettingValue(results[0].settings || [], VOICE_PROFILE_KEY),
+          fields,
+          _voiceProfileMaxStr(),
+        ),
       );
       _voiceProfileAlias = _voiceProfileResolveAlias(
         _voiceProfileModels(_voiceMeta),
@@ -1106,6 +1108,17 @@ function _showVoiceProfileError(message) {
   const el = document.querySelector("[data-profile-error]");
   if (!el) return;
   el.textContent = message || "";
+}
+
+// Take the stored override map from a settings load.  Any control's save
+// re-reads the settings, and that answer can be older than a profile edit
+// still waiting to be written.  A queued write reads the map when its turn
+// comes, so taking the loaded one would send the old map over the edit.  The
+// page's map is kept while a write is waiting or in flight; the re-read after
+// the last write brings the stored map back.
+function _voiceProfilesLoaded(stored) {
+  if (_voiceProfilePending > 0) return;
+  _voiceProfiles = stored;
 }
 
 // The whole override map is one setting, so every edit PUTs all of it.  The
