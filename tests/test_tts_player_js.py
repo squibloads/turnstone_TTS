@@ -448,9 +448,11 @@ def test_the_picker_is_hidden_when_unsupported_unavailable_or_empty() -> None:
 stylesMode = "off";
 const unsupported = reply("A base whose TTS model takes no instructions.");
 addTtsAction(unsupported, () => {}, "");
+await tick();                                         // the probe's fetch is deferred: let it run in this mode
 stylesMode = "down";
 const failed = reply("A base whose styles probe fails.");
 addTtsAction(failed, () => {}, "/node/down");
+await tick();
 stylesMode = "empty";
 const empty = reply("A base with no style in the menu.");
 addTtsAction(empty, () => {}, () => "/node/empty");   // a function base, as the interactive pane passes it
@@ -459,9 +461,11 @@ console.log(JSON.stringify({
   tts: [unsupported, failed, empty].map((el) => !!el.querySelector(".msg-tts-btn")),
   style: [unsupported, failed, empty].map((el) => !!el.querySelector(".msg-style-btn")),
   urls: log.fetches.filter((f) => f.url.endsWith("/tts/styles")).map((f) => f.url),
+  modes: log.fetches.filter((f) => f.url.endsWith("/tts/styles")).map((f) => f.mode),
 }));
 """
     )
+    assert out["modes"] == ["off", "down", "empty"]  # each case really got its own answer
     assert out["tts"] == [True, True, True]
     assert out["style"] == [False, False, False]
     assert out["urls"] == [

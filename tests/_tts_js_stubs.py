@@ -156,6 +156,7 @@ function authFetch(url, opts) {
   log.fetches.push(f);
   if (fetchMode === "down") return Promise.reject(new Error("down"));
   if (url.endsWith("/v1/api/tts/styles")) {
+    f.mode = stylesMode;   // the answer is chosen when the fetch runs, not when the probe is asked for
     if (stylesMode === "down") return Promise.reject(new Error("down"));
     return _stylesResponse().then((r) => ({ ok: r.ok, json: async () => {
       const d = await r.json();
