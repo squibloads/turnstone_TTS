@@ -953,6 +953,34 @@ console.log(JSON.stringify({ pressed: mic.button.attrs["aria-pressed"],
     assert out == {"pressed": "true", "label": "Stop recording and transcribe"}
 
 
+def test_without_auto_stop_voice_mode_leaves_a_dictation_in_flight_on_its_button() -> None:
+    """With auto-stop off the button stays dictation's.  Turning voice mode on
+    or off repainted it as an idle mic all the same, so a dictation already
+    recording lost its "stop" label and its pressed state until the clip
+    ended."""
+    out = _run(
+        "autoStop = false;\n"
+        + """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+const label = "Stop recording and transcribe";   // stt_mic.js syncButton, recording
+mic.button.setAttribute("aria-pressed", "true");
+mic.button.setAttribute("aria-label", label);
+mic.button.title = label;
+const read = () => [mic.button.attrs["aria-pressed"], mic.button.attrs["aria-label"], mic.button.title];
+voiceBtn.click();
+const on = [voiceModeOn, read()];
+voiceBtn.click();
+console.log(JSON.stringify({ on, off: [voiceModeOn, read()] }));
+"""
+    )
+    recording = ["true", "Stop recording and transcribe", "Stop recording and transcribe"]
+    assert out == {"on": [True, recording], "off": [False, recording]}
+
+
 _VOICE_ON = """
 personaRows = [{ ws_id: "coord-1", persona: "voice" }];
 _applyVoiceRoles({ stt: true, tts: true });

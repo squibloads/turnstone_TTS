@@ -6040,13 +6040,17 @@ function createCoordinatorPane(root, wsId, opts) {
     // A blocked microphone keeps the browser guidance on its button; a mute
     // label there would describe a switch that cannot work.
     if (mic.isDenied()) return;
+    // Without auto-stop the press still ends a spoken turn, so the button is
+    // never the switch.  It keeps the mic controller's own labels, which may
+    // say that a dictation is recording right now.
+    if (!voiceAutoStop) return;
     const on = !!(voiceModeOn && voiceLoop && voiceLoop.muted);
     if (on) b.classList.add("is-muted");
     else b.classList.remove("is-muted");
     b.setAttribute("aria-pressed", on ? "true" : "false");
     const label = on
       ? "Microphone off \u2014 press to listen again"
-      : voiceModeOn && voiceAutoStop
+      : voiceModeOn
         ? "Turn the microphone off (voice mode keeps playing replies)"
         : "Record speech to text";
     b.title = label;
