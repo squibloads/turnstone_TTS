@@ -228,7 +228,8 @@ def test_the_idle_mute_help_says_it_needs_auto_stop() -> None:
     operator with auto-stop off could set this and believe the mic was guarded."""
     from turnstone.core.settings_registry import SETTINGS
 
-    assert "audio.stt_auto_stop" in SETTINGS["audio.voice_idle_mute_seconds"].help
+    help_text = SETTINGS["audio.voice_idle_mute_seconds"].help
+    assert "no effect while audio.stt_auto_stop is off" in help_text
 
 
 def test_zero_turns_the_idle_mute_off() -> None:
