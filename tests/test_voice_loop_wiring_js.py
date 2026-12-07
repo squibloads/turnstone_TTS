@@ -293,6 +293,31 @@ console.log(JSON.stringify({ shown: shown(), state: voiceLoop && voiceLoop.state
     assert out["state"] is None  # the mode never started
 
 
+def test_an_open_pane_reads_the_setting_once() -> None:
+    """docs/voice.md: a pane reads audio.voice_mode_enabled when it opens.
+    Turning the setting off afterwards reaches panes opened later, not this
+    one, even when the roles resolve again."""
+    out = _run(
+        _show()
+        + """
+voiceSetting = true;
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+const before = shown();
+voiceSetting = false;                                // the operator turns it off
+_applyVoiceRoles({ stt: true, tts: true });          // the roles resolve again
+"""
+        + _settle()
+        + """
+console.log(JSON.stringify({ before, after: shown() }));
+"""
+    )
+    assert out["before"] == ["", "false"]
+    assert out["after"] == ["", "false"]
+
+
 def test_a_failed_settings_probe_defaults_to_offering_the_button() -> None:
     """Missing field or a dead probe = the registry default, which is on."""
     out = _run(
