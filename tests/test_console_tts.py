@@ -417,3 +417,19 @@ def test_styles_reports_the_admin_playback_rate() -> None:
     assert (
         _client(settings=_style_settings()).get("/v1/api/tts/styles").json()["playback_rate"] == 1.0
     )
+
+
+def test_teardown_shuts_the_speech_threads_down_off_the_event_loop() -> None:
+    # The pool's shutdown waits for a synthesis thread that can sit in a backend
+    # read for over a minute.  The console lifespan offloads its other blocking
+    # teardown steps so the loop keeps moving; this one belongs with them.
+    import inspect
+
+    from turnstone.console import server as console_server
+
+    teardown = inspect.getsource(console_server._lifespan)
+    assert "await asyncio.to_thread(app.state.tts.shutdown)" in teardown
+    assert "app.state.tts.shutdown()" not in teardown
+    # The transcription pool waits the same way.
+    assert "await asyncio.to_thread(app.state.stt.shutdown, " in teardown
+    assert "    app.state.stt.shutdown(" not in teardown
