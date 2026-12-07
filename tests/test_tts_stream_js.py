@@ -347,6 +347,70 @@ console.log(JSON.stringify({{ posts: {_posts_js()}, audios: log.audios.length,
     assert out["playing"] is True
 
 
+def test_a_run_that_never_spoke_leaves_a_pressed_reply_playing() -> None:
+    # With streaming off (the default) every reply still opens a run, which
+    # holds its text and never plays.  Such a run owns no audio, so ending it,
+    # cancelling it or replacing it with the next reply's run must not stop
+    # the reply the user pressed the speaker on.
+    out = _run(
+        f"""
+stubStream = false;
+const player = createTtsPlayer({{ base: "" }});
+const btn = new El("button");
+player.play(reply("The reply the user explicitly chose, long enough to read."), btn);
+await tick();
+const playing = () => ({{ paused: log.audios[0].paused, on: player.isPlaying(),
+  pressed: btn.classList.contains("is-playing") }});
+const before = playing();
+
+const first = player.stream();                  // the next reply starts streaming
+first.push("A sentence that streaming is off for.");
+first.end();
+await tick();
+const afterSilentRun = playing();
+
+const second = player.stream();                 // and the one after replaces it
+await tick();
+const afterReplaced = playing();
+
+second.cancel();                                // the pane cancels a run that never spoke
+await tick();
+console.log(JSON.stringify({{ before, afterSilentRun, afterReplaced, afterCancel: playing(),
+  posts: {_posts_js()} }}));
+"""
+    )
+    still_playing = {"paused": False, "on": True, "pressed": True}
+    assert out["before"] == still_playing
+    assert out["afterSilentRun"] == still_playing
+    assert out["afterReplaced"] == still_playing
+    assert out["afterCancel"] == still_playing
+    assert out["posts"] == ["The reply the user explicitly chose, long enough to read."]
+
+
+def test_a_run_waiting_on_its_first_clip_is_dropped_without_stopping_the_player() -> None:
+    # Streaming on, but the run is cancelled before the config probe answers:
+    # it has no clip and no audio, so only its own text is dropped.
+    out = _run(
+        f"""
+stubStream = true;
+const player = createTtsPlayer({{ base: "" }});
+const btn = new El("button");
+player.play(reply("The reply the user explicitly chose, long enough to read."), btn);
+await tick();
+const run = player.stream();
+run.push("A streamed sentence that is cancelled first. Another one follows.");
+run.cancel();
+await tick();
+console.log(JSON.stringify({{ paused: log.audios[0].paused, on: player.isPlaying(),
+  posts: {_posts_js()}, heard: [...run.heard] }}));
+"""
+    )
+    assert out["paused"] is False
+    assert out["on"] is True
+    assert out["posts"] == ["The reply the user explicitly chose, long enough to read."]
+    assert out["heard"] == []
+
+
 def test_with_the_setting_off_a_stream_fetches_and_plays_nothing() -> None:
     out = _run(
         f"""

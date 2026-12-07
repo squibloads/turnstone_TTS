@@ -1502,8 +1502,17 @@ export function createTtsPlayer(opts) {
       if (ready && enabled && feeder) feeder.end();
     };
     run.cancel = () => {
-      if (streamRun === run) stop(); // clears the player and drops the queue
-      else drop();
+      // Only a run that has started owns the player's audio.  One that is
+      // still waiting (for the config probe, for its first clip, or because
+      // streaming is off) has played nothing, so it gives up the slot and
+      // drops its own text; stopping the player here would cut a reply the
+      // user pressed the speaker on.
+      if (streamRun === run && started) {
+        stop(); // clears the player and drops the queue
+        return;
+      }
+      if (streamRun === run) streamRun = null;
+      drop();
     };
     run._drop = drop;
     streamRun = run;
