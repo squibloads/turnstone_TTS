@@ -16,13 +16,14 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from tests._js_harness_helpers import node_skip, run_node_source
+from tests._js_harness_helpers import extract_braced, node_skip, run_node_source
 
 pytestmark = node_skip
 
 _ROOT = Path(__file__).resolve().parents[1]
 _JS = _ROOT / "turnstone/console/static/voice_cleanup.js"
 _INDEX = _ROOT / "turnstone/console/static/index.html"
+_CSS = _ROOT / "turnstone/console/static/voice_cleanup.css"
 
 _HARNESS = """
 import assert from 'node:assert/strict';
@@ -168,6 +169,19 @@ def test_voice_cleanup_js_parses() -> None:
         timeout=15,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_the_groups_table_gives_up_its_width_floor_on_a_narrow_screen() -> None:
+    """The groups table sits inside the rules wrapper, whose two-class rule
+    gives it a 660px floor.  The narrow-screen block has to lift the floor with
+    a selector at least as specific, or the three-column table still scrolls
+    sideways at phone width."""
+    css = _CSS.read_text(encoding="utf-8")
+    floor = ".voice-cleanup-rules-wrap .voice-cleanup-groups-grid {"
+    assert "min-width: 660px;" in extract_braced(css, floor)
+    narrow = extract_braced(css, "@media (max-width: 700px) {")
+    assert floor in narrow, "the narrow block never out-ranks the 660px floor"
+    assert "min-width: 0;" in extract_braced(narrow, floor)
 
 
 # -- stored rules -----------------------------------------------------------
