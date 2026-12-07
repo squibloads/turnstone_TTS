@@ -597,6 +597,9 @@ function createCoordinatorPane(root, wsId, opts) {
       if (voiceModeOn && voiceAutoStop) _voicePaintMute();
     },
     onToggle: () => _voiceMicToggle(),
+    // The same condition under which the press is the switch's, so the
+    // recording timer does not write "activate to stop" over the mute label.
+    ownsLabel: () => voiceModeOn && voiceAutoStop,
   });
   // The Voice button joins the mic in the composer action row; the status
   // line sits under the row.  Built once and reused for the pane's lifetime.
@@ -5997,6 +6000,10 @@ function createCoordinatorPane(root, wsId, opts) {
     voiceBtn.setAttribute("aria-label", "Disable hands-free voice mode");
     if (!voiceLoop) _voiceCreateLoop();
     voiceLoop.enable();
+    // A turn already running when the mode comes on is the loop's to wait
+    // out.  Without this edge it would sit in `listening`, ignore that reply's
+    // speech and open the mic at the idle edge, under the audio.
+    if (busy) voiceLoop.onBusy(true);
     _voicePaintMute();
   }
 
@@ -6008,9 +6015,14 @@ function createCoordinatorPane(root, wsId, opts) {
     voiceBtn.title = "Hands-free voice mode";
     voiceBtn.setAttribute("aria-label", "Enable hands-free voice mode");
     if (voiceLoop) voiceLoop.disable();
-    // Drop any stream run the mode owned; with the mode off nothing should
-    // keep auto-playing into the pane.
+    // With the mode off nothing may keep playing into the pane.  The stream
+    // handle is dropped at stream_end while its run keeps speaking, and the
+    // finished-reply fallback is never held, so the player itself is stopped:
+    // that ends the run in flight and anything waiting behind it.  A reply
+    // still waiting for its speaker is forgotten for the same reason.
     _cancelTtsStream();
+    voiceAwaitingReply = null;
+    ttsPlayer.stop();
     _voiceSetStatus("off");
     _voicePaintMute();
   }
@@ -6031,13 +6043,17 @@ function createCoordinatorPane(root, wsId, opts) {
     // A blocked microphone keeps the browser guidance on its button; a mute
     // label there would describe a switch that cannot work.
     if (mic.isDenied()) return;
+    // Without auto-stop the press still ends a spoken turn, so the button is
+    // never the switch.  It keeps the mic controller's own labels, which may
+    // say that a dictation is recording right now.
+    if (!voiceAutoStop) return;
     const on = !!(voiceModeOn && voiceLoop && voiceLoop.muted);
     if (on) b.classList.add("is-muted");
     else b.classList.remove("is-muted");
     b.setAttribute("aria-pressed", on ? "true" : "false");
     const label = on
       ? "Microphone off \u2014 press to listen again"
-      : voiceModeOn && voiceAutoStop
+      : voiceModeOn
         ? "Turn the microphone off (voice mode keeps playing replies)"
         : "Record speech to text";
     b.title = label;

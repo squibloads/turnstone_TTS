@@ -169,6 +169,41 @@ console.log(JSON.stringify({ before, handover, after, again }));
     assert out["again"] == [True, False]
 
 
+def test_a_superseded_empty_reply_does_not_stop_the_run_that_replaced_it() -> None:
+    """A reply with nothing to say stops its own run.  When the press that
+    replaced it lands while the first play is still waiting on its probes, the
+    first play wakes up superseded: it has to leave without stopping, or its
+    stop() ends the newer run and the second press goes silent."""
+    out = _run(
+        """
+const p = createTtsPlayer({ base: "" });
+const empty = reply("placeholder");
+empty.querySelector(".msg-body").replaceChildren();          // nothing speakable
+const btnA = new El("button"), btnB = new El("button");
+p.play(empty, btnA);                                          // waiting on the styles probe
+p.play(reply("The reply the second press asked for."), btnB);
+await tick();
+const clips = log.fetches.filter((f) => f.url.endsWith("/v1/api/tts")).map((f) => f.text);
+const replaced = {
+  playing: [p.isPlaying(), p.activeButton() === btnB, btnB.classList.contains("is-playing")],
+  first: [btnA.classList.contains("is-busy"), btnA.classList.contains("is-playing")],
+  clips,
+};
+p.stop();
+await p.play(empty, btnA);                                    // alone, it still ends itself
+const alone = [p.isPlaying(), p.activeButton(), btnA.classList.contains("is-busy")];
+console.log(JSON.stringify({ replaced, alone, toasts: log.toasts }));
+"""
+    )
+    assert out["replaced"] == {
+        "playing": [True, True, True],
+        "first": [False, False],
+        "clips": ["The reply the second press asked for."],
+    }
+    assert out["alone"] == [False, None, False]
+    assert out["toasts"] == []
+
+
 def test_a_changed_auth_generation_ends_the_run_before_it_speaks() -> None:
     out = _run(
         """

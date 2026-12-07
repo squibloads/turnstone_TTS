@@ -320,6 +320,46 @@ console.log(JSON.stringify({ state: state() }));
     assert out["state"] == "thinking"
 
 
+def test_a_recording_that_ends_with_nothing_to_upload_reopens_the_mic() -> None:
+    """An empty clip goes recording -> idle with no upload, so neither a
+    transcript nor `transcribing` ever arrives.  The loop used to stay in
+    listening with the mic closed; that edge now opens it again, once."""
+    out = _run(
+        """
+const starts = () => calls.filter((c) => c === "start").length;
+loop.enable();                            // start 1
+loop.onMicState("recording");
+loop.onMicState("idle");                  // the clip was empty: nothing uploaded
+const reopened = [starts(), state()];
+loop.onMicState("idle");                  // a repeated idle is not another clip
+console.log(JSON.stringify({ reopened, repeated: starts() }));
+"""
+    )
+    assert out == {"reopened": [2, "listening"], "repeated": 2}
+
+
+def test_only_a_recording_that_ended_is_restarted() -> None:
+    """The restart is for a mic that recorded and then closed.  A start that
+    never recorded (a microphone that cannot open reports idle again) is not
+    retried, or it would spin, and a clip that went up is the transcript's
+    business."""
+    out = _run(
+        """
+const starts = () => calls.filter((c) => c === "start").length;
+loop.enable();
+loop.onMicState("idle");                  // never recorded
+const neverRecorded = starts();
+loop.onMicState("recording");
+loop.onMicState("transcribing");
+loop.onTranscript("hello");               // thinking
+loop.onMicState("idle");
+const uploaded = [starts(), state()];
+console.log(JSON.stringify({ neverRecorded, uploaded }));
+"""
+    )
+    assert out == {"neverRecorded": 1, "uploaded": [1, "thinking"]}
+
+
 def test_every_transition_tells_the_status_line() -> None:
     out = _run(
         """
@@ -419,6 +459,27 @@ console.log(JSON.stringify({ calls, muted: loop.muted }));
     )
     assert out["calls"] == [["status", "listening"], "start"]
     assert out["muted"] is False
+
+
+def test_an_unmute_that_beats_the_recorders_stop_still_reopens_the_mic() -> None:
+    """Muting stops the recorder, and its stop event lands a moment later.  An
+    unmute inside that moment asks for the mic while the old recording is
+    still closing, and the mic controller ignores a start then.  The stop
+    event's idle report is what opens the mic, so the loop is not left in
+    listening with nothing recording."""
+    out = _run(
+        """
+const starts = () => calls.filter((c) => c === "start").length;
+loop.enable();                            // start 1
+loop.onMicState("recording");
+loop.setMuted(true);                      // the recorder is told to stop
+loop.setMuted(false);                     // start 2: ignored by a mic still recording
+const early = starts();
+loop.onMicState("idle");                  // the muted clip's stop event
+console.log(JSON.stringify({ early, late: [starts(), state(), loop.muted] }));
+"""
+    )
+    assert out == {"early": 2, "late": [3, "listening", False]}
 
 
 def test_muting_mid_turn_only_takes_effect_when_the_turn_ends() -> None:

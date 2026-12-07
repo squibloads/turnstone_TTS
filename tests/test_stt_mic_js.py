@@ -337,6 +337,31 @@ console.log(JSON.stringify({ label, interval: log.timers[0][1], cleared: log.cle
     assert out["interval"] == 500 and out["cleared"] is True
 
 
+def test_a_pane_that_owns_the_button_label_keeps_it_through_the_recording_timer() -> None:
+    """In hands-free voice mode the button is the mic on/off switch and the
+    pane labels it.  The recording timer wrote "activate to stop" over that
+    label twice a second, so the tooltip promised to stop and send a clip that
+    the press mutes and discards."""
+    out = _run(
+        """
+const composer = makeComposer();
+let owned = true;
+const m = createMicController({ composer, base: "", wsId: "w", ownsLabel: () => owned });
+m.button.click(); await tick();
+m.button.title = "the pane's label";
+log.timers[0][0]();                               // one tick of the 500ms interval
+const kept = m.button.title;
+owned = false;
+log.timers[0][0]();
+const released = m.button.title;
+m.button.click(); await tick();
+console.log(JSON.stringify({ kept, released }));
+"""
+    )
+    assert out["kept"] == "the pane's label"
+    assert out["released"].startswith("Recording 0:0")
+
+
 def test_server_refusal_and_silence_are_reported_not_inserted() -> None:
     out = _run(
         """
