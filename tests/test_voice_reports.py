@@ -148,6 +148,25 @@ def test_voice_open_preview_steers_away_from_url_targets() -> None:
     assert "do not pass an http(s) url" in target_desc.lower()
 
 
+def test_voice_open_preview_does_not_send_the_model_after_a_childs_file() -> None:
+    """The preview runs in the voice session's own process.  A path is read
+    from that host and an attachment must belong to this conversation, so a
+    file an agent wrote on its node is reachable by neither.  The wording must
+    not tell the model to start an agent and preview what it produces: that
+    spends an agent and ends in "file not found"."""
+    voice = next(t for t in VOICE_COORDINATOR_TOOLS if t["function"]["name"] == "open_preview")
+    desc = " ".join(voice["function"]["description"].lower().split())
+    target = " ".join(
+        voice["function"]["parameters"]["properties"]["target"]["description"].lower().split()
+    )
+    for label, text in (("description", desc), ("target", target)):
+        assert "attachment:<id>" in text, f"positive control: {label} names the attachment form"
+        assert "child" not in text, label
+        assert "to fetch" not in text, label
+    assert "cannot be opened from here" in desc
+    assert "preview the file" not in desc
+
+
 # ---------------------------------------------------------------------------
 # Capture — the adapter side
 # ---------------------------------------------------------------------------
