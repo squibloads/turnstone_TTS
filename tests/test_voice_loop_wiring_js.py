@@ -592,7 +592,8 @@ def test_the_stream_run_is_started_only_in_voice_mode() -> None:
     # Every stream run is watched for its done promise and tells the loop the
     # reply's speech has begun.
     assert "_watchVoiceRun(" in feed
-    assert "onReplyStarted()" in feed
+    # The run is named, so the loop can tell its end from an earlier run's.
+    assert "onReplyStarted(ttsStream)" in feed
 
 
 def test_destroy_disables_voice_mode_before_releasing_the_mic() -> None:
@@ -735,3 +736,117 @@ console.log(JSON.stringify({ first, afterRender: ttsLog.plays.length, awaiting: 
     assert out["first"] == 1
     assert out["afterRender"] == 1
     assert out["awaiting"] is None
+
+
+_VOICE_ON = """
+personaRows = [{ ws_id: "coord-1", persona: "voice" }];
+_applyVoiceRoles({ stt: true, tts: true });
+""" + _settle()
+
+# One assistant bubble with a speaker, as a settled reply has.
+_BUBBLE = """
+function bubble() {
+  const el = new El("div"); el.className = "msg assistant";
+  const body = new El("div"); body.className = "msg-body"; el.appendChild(body);
+  const btn = new El("button"); btn.className = "msg-tts-btn"; el.appendChild(btn);
+  messagesEl.appendChild(el);
+  return el;
+}
+"""
+
+
+def test_a_second_segments_speech_keeps_the_mic_closed_after_the_turn_settles() -> None:
+    """Text, a tool call, more text: two stream runs in one turn.  The first
+    run ends while the turn is still running and must not reopen the mic under
+    the second."""
+    out = _run(
+        _VOICE_ON
+        + """
+composer.value = "hello";
+mic.opts.onTranscript("hello");                 // thinking, busy=true
+_feedTtsStream("first part. ");
+_endTtsStream();                                // the segment's text is complete
+ttsLog.streams[0].resolve({ reason: "finished", heard: ["first part."] });
+await tick();
+_feedTtsStream("second part. ");                // after the tool call
+const before = mic.started;
+setBusy(false);                                 // the turn settles mid-speech
+const mid = { state: voiceLoop.state, started: mic.started - before };
+ttsLog.streams[1].resolve({ reason: "finished", heard: ["second part."] });
+await tick();
+console.log(JSON.stringify({
+  streams: ttsLog.streams.length, mid,
+  after: voiceLoop.state, started: mic.started - before,
+}));
+"""
+    )
+    assert out["streams"] == 2
+    assert out["mid"] == {"state": "speaking", "started": 0}
+    assert out["after"] == "listening" and out["started"] == 1
+
+
+def test_a_replaced_stream_runs_late_end_does_not_reopen_the_mic() -> None:
+    """The second segment starts while the first is still speaking.  The
+    player cancels the first run, whose end lands after the second began."""
+    out = _run(
+        _VOICE_ON
+        + """
+composer.value = "hello";
+mic.opts.onTranscript("hello");
+_feedTtsStream("first part. ");
+_endTtsStream();
+_feedTtsStream("second part. ");                // replaces the run still speaking
+ttsLog.streams[0].resolve({ reason: "cancelled", heard: [] });
+await tick();
+const before = mic.started;
+setBusy(false);
+const mid = { state: voiceLoop.state, started: mic.started - before };
+ttsLog.streams[1].resolve({ reason: "finished", heard: ["second part."] });
+await tick();
+console.log(JSON.stringify({ mid, after: voiceLoop.state, started: mic.started - before }));
+"""
+    )
+    assert out["mid"] == {"state": "speaking", "started": 0}
+    assert out["after"] == "listening" and out["started"] == 1
+
+
+def test_a_replaced_finished_reply_runs_end_does_not_reopen_the_mic() -> None:
+    """audio.tts_stream is off, so each segment is spoken through the speaker
+    path.  The second segment's play replaces the first, and the first play's
+    `cancelled` must not end the turn under the second."""
+    out = _run(
+        _VOICE_ON
+        + """
+const one = bubble();
+currentAssistantEl = one;
+composer.value = "hello";
+mic.opts.onTranscript("hello");
+_feedTtsStream("first part. ");
+ttsLog.streams[0].resolve({ reason: "finished", heard: [] });   // the gate was off
+await tick();
+_endTtsStream();
+finishAssistantStream();                        // the first segment plays
+const two = bubble();
+currentAssistantEl = two;
+_feedTtsStream("second part. ");                // after the tool call
+ttsLog.streams[1].resolve({ reason: "finished", heard: [] });
+await tick();
+_endTtsStream();
+finishAssistantStream();                        // the second segment plays
+ttsLog.plays[0].resolve({ reason: "cancelled", heard: [] });    // replaced by it
+await tick();
+const before = mic.started;
+setBusy(false);
+const mid = { state: voiceLoop.state, started: mic.started - before };
+ttsLog.plays[1].resolve({ reason: "finished", heard: ["second part."] });
+await tick();
+console.log(JSON.stringify({
+  plays: ttsLog.plays.length, mid,
+  after: voiceLoop.state, started: mic.started - before,
+}));
+""",
+        extra=_BUBBLE,
+    )
+    assert out["plays"] == 2
+    assert out["mid"] == {"state": "speaking", "started": 0}
+    assert out["after"] == "listening" and out["started"] == 1

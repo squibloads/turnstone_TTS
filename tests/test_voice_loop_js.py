@@ -366,3 +366,92 @@ console.log(JSON.stringify({ opened, afterIdle, afterRepeat, state: deferred.sta
 """
     )
     assert out == {"opened": 0, "afterIdle": 1, "afterRepeat": 1, "state": "listening"}
+
+
+# A turn can speak more than once: text, a tool call, more text.  Each segment
+# is its own speech run, so these cover whose end the loop believes.
+_STARTS = 'const starts = () => calls.filter((c) => c === "start").length;'
+
+
+def test_a_second_spoken_segment_keeps_the_mic_closed_until_it_ends() -> None:
+    """The first segment's end arrives while the turn is still running.  It
+    must not stand in for the second segment's: the mic stays shut until the
+    audio playing now has ended."""
+    out = _run(
+        _STARTS
+        + """
+loop.enable();
+loop.onTranscript("hi");
+loop.onBusy(true);
+const first = {}, second = {};
+loop.onReplyStarted(first);
+loop.onPlaybackDone({ reason: "finished", heard: ["a"] }, first);
+loop.onReplyStarted(second);                    // more speech after a tool call
+loop.onBusy(false);                             // the turn settles mid-speech
+const mid = { state: state(), starts: starts() };
+loop.onPlaybackDone({ reason: "finished", heard: ["b"] }, second);
+const statuses = calls.filter((c) => Array.isArray(c) && c[0] === "status").map((c) => c[1]);
+console.log(JSON.stringify({ mid, end: state(), starts: starts(), statuses }));
+"""
+    )
+    assert out["mid"] == {"state": "speaking", "starts": 1}
+    assert out["end"] == "listening" and out["starts"] == 2
+    # One `speaking` for the whole turn: a second segment is not a new state.
+    assert out["statuses"] == ["listening", "thinking", "speaking", "listening"]
+
+
+def test_the_late_end_of_a_replaced_run_does_not_reopen_the_mic() -> None:
+    """A new segment replaces a run that is still speaking, and the replaced
+    run reports `cancelled` a moment after the new one started."""
+    out = _run(
+        _STARTS
+        + """
+loop.enable();
+loop.onTranscript("hi");
+loop.onBusy(true);
+const first = {}, second = {};
+loop.onReplyStarted(first);
+loop.onReplyStarted(second);
+loop.onPlaybackDone({ reason: "cancelled", heard: [] }, first);
+loop.onBusy(false);
+const mid = { state: state(), starts: starts() };
+loop.onPlaybackDone({ reason: "finished", heard: ["b"] }, second);
+console.log(JSON.stringify({ mid, end: state(), starts: starts() }));
+"""
+    )
+    assert out["mid"] == {"state": "speaking", "starts": 1}
+    assert out["end"] == "listening" and out["starts"] == 2
+
+
+def test_an_end_that_names_no_run_counts_for_the_current_one() -> None:
+    """The pane reports a refused send and an unplayable reply without a run
+    to name.  Those still end the wait."""
+    out = _run(
+        """
+loop.enable();
+loop.onTranscript("hi");
+loop.onBusy(true);
+loop.onReplyStarted({});
+loop.onPlaybackDone({ reason: "cancelled", heard: [] });
+loop.onBusy(false);
+console.log(JSON.stringify({ end: state() }));
+"""
+    )
+    assert out["end"] == "listening"
+
+
+def test_a_named_end_is_believed_when_the_turn_named_no_run() -> None:
+    """A pane that does not name its runs must not strand the loop: with no
+    run to compare against, any end is the turn's."""
+    out = _run(
+        """
+loop.enable();
+loop.onTranscript("hi");
+loop.onBusy(true);
+loop.onReplyStarted();
+loop.onPlaybackDone({ reason: "finished", heard: ["a"] }, {});
+loop.onBusy(false);
+console.log(JSON.stringify({ end: state() }));
+"""
+    )
+    assert out["end"] == "listening"

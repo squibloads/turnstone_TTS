@@ -20,6 +20,13 @@
 //  and forwards the player's run.done result to onPlaybackDone.  A run that
 //  ended with `heard: []` is a reply with nothing to say, not a failure.
 //
+//  A turn can speak more than once (text, a tool call, more text), each time
+//  through its own run.  Pass the run to both calls: onReplyStarted(run) and
+//  onPlaybackDone(result, run).  The loop waits on the newest run it was told
+//  about and ignores the end of any other, so an earlier segment finishing, or
+//  a replaced run reporting `cancelled` late, cannot reopen the mic under the
+//  audio playing now.  An end that names no run counts for the current one.
+//
 //  onMicState() is the bridge for the mic controller's onState callback: it
 //  makes the short `transcribing` phase visible (and recovers `listening`
 //  when a clip was discarded or failed).  It is additive to the required
@@ -47,6 +54,9 @@ export function createVoiceLoop(opts) {
   let replyRun = false;
   // The player's completion result for this turn, if it has arrived.
   let doneResult = null;
+  // The speech run this turn is waiting on, as onReplyStarted named it.  Only
+  // this run's end may finish the turn.
+  let replyRef = null;
   // Set when a listening entry could not open the mic — the coordinator was
   // still mid-turn (a session reopened while another tab's turn ran).  The
   // idle edge completes that entry rather than making a second transition.
@@ -55,6 +65,7 @@ export function createVoiceLoop(opts) {
   function resetTurn() {
     replyRun = false;
     doneResult = null;
+    replyRef = null;
   }
 
   // Every state change goes through here so the pane's status line can never
@@ -177,16 +188,26 @@ export function createVoiceLoop(opts) {
     maybeFinish();
   }
 
-  function onReplyStarted() {
-    // Only a turn this loop is waiting on can start speaking; a run from an
-    // earlier turn (or a manual speaker press while idle) is not ours.
-    if (state !== "thinking" || doneResult) return;
+  function onReplyStarted(run) {
+    // Only a turn this loop is waiting on can start speaking; a manual speaker
+    // press while idle is not ours.
+    if (state !== "thinking" && state !== "speaking") return;
+    // A later run in the same turn takes the turn over.  An end already
+    // reported belongs to the run before it, so it is dropped: the mic stays
+    // shut until this run has ended too.
     replyRun = true;
-    enter("speaking");
+    replyRef = run;
+    doneResult = null;
+    if (state !== "speaking") enter("speaking");
   }
 
-  function onPlaybackDone(result) {
+  function onPlaybackDone(result, run) {
     if (state !== "thinking" && state !== "speaking") return;
+    // The end of a run the turn has moved on from says nothing about the audio
+    // playing now.  With no run to compare (the caller named none, or the turn
+    // has not started one) any end is the turn's, so the loop is never left
+    // waiting on a pane that does not name its runs.
+    if (run !== undefined && replyRef != null && run !== replyRef) return;
     const r = result || { reason: "finished", heard: [] };
     doneResult = r;
     // `cancelled` covers cancel(), a superseding run, an error and an
