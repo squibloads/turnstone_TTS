@@ -380,6 +380,31 @@ def test_factory_passes_one_atomic_model_binding_to_chat_session() -> None:
     assert kwargs["registry_generation"] == binding.registry_generation
 
 
+def test_factory_hands_its_settings_store_to_the_session() -> None:
+    """A session reads session.environment_notes from the store it was built
+    with, and from nowhere else.  docs/settings.md says the coordinator
+    sessions the console hosts get the notes; that holds only while the
+    factory passes its own store on."""
+    from unittest.mock import patch
+
+    from tests._coord_test_helpers import _fake_registry
+
+    config_store = _FakeConfigStore({"session.environment_notes": "mounted at /host"})
+    factory = build_console_session_factory(
+        registry=_fake_registry(),
+        config_store=config_store,  # type: ignore[arg-type]
+        node_id="console",
+        coord_client_factory=lambda ws_id, uid: MagicMock(),
+    )
+    ui = MagicMock()
+    ui._user_id = ""
+
+    with patch("turnstone.console.session_factory.ChatSession") as chat_session:
+        factory(ui, ws_id="w1")
+
+    assert chat_session.call_args.kwargs["config_store"] is config_store
+
+
 def test_unknown_explicit_alias_preserves_registry_value_error() -> None:
     registry = MagicMock()
     registry.default = "default"
