@@ -700,9 +700,10 @@ CONSOLE_ENDPOINTS: list[EndpointSpec] = [
         "POST",
         "Synthesize text to speech audio for browser playback (coordinator "
         "read-aloud) using the configured TTS model role.  Returns audio bytes; "
-        "503 when no TTS role is configured.",
+        "429 with Retry-After when the console is already synthesizing as many "
+        "clips as it runs at once; 503 when no TTS role is configured.",
         request_model=TextToSpeechRequest,
-        error_codes=[400, 502, 503],
+        error_codes=[400, 429, 502, 503],
         tags=["Models"],
     ),
     # --- Skills ---
