@@ -363,6 +363,7 @@ def test_a_profile_save_puts_the_whole_json_object() -> None:
         """
 let _voiceProfiles = {a: {pause_heading_ms: 300}, b: {code_marker: ""}};
 let _voiceProfilePending = 0;
+let _voiceProfileChain = Promise.resolve();
 const calls = [];
 const authFetch = (url, init) => {
   calls.push([url, init]);
@@ -395,6 +396,7 @@ def test_a_refused_profile_save_shows_the_servers_message() -> None:
         """
 let _voiceProfiles = {a: {pause_heading_ms: 300}};
 let _voiceProfilePending = 0;
+let _voiceProfileChain = Promise.resolve();
 const authFetch = () =>
   Promise.resolve({ok: false, json: () => Promise.resolve({error: "not valid JSON: boom"})});
 let reloads = 0;
@@ -407,6 +409,79 @@ _saveVoiceProfiles();
 await drain();
 assert.deepEqual(errors, ["not valid JSON: boom"]);
 assert.equal(reloads, 0, "a refused save keeps the editor as it is");
+""",
+    )
+
+
+_QUEUED_SAVES = """
+let _voiceProfiles = {a: {pause_heading_ms: 300}};
+let _voiceProfilePending = 0;
+let _voiceProfileChain = Promise.resolve();
+const sent = [];
+const answers = [];
+const authFetch = (url, init) => {
+  sent.push(JSON.parse(JSON.parse(init.body).value));
+  return new Promise((resolve) => answers.push(resolve));
+};
+const ok = {ok: true, json: () => Promise.resolve({})};
+const refused = {ok: false, json: () => Promise.resolve({error: "boom"})};
+let reloads = 0;
+const loadVoiceSettings = () => { reloads++; };
+const errors = [];
+const _showVoiceProfileError = (message) => errors.push(message);
+const drain = async () => { for (let i = 0; i < 3; i++) await new Promise(setImmediate); };
+"""
+
+
+def test_profile_saves_go_out_one_at_a_time_with_the_newest_map() -> None:
+    """Each PUT carries the whole map.  Two in flight can be applied in either
+    order, and the older map landing last would undo the newer edit."""
+    _run(
+        _source("function _saveVoiceProfiles() {"),
+        _QUEUED_SAVES
+        + """
+_saveVoiceProfiles();
+await drain();
+_voiceProfiles = {a: {pause_heading_ms: 450}};
+_saveVoiceProfiles();
+_voiceProfiles = {a: {pause_heading_ms: 600}};
+_saveVoiceProfiles();
+await drain();
+assert.deepEqual(sent, [{a: {pause_heading_ms: 300}}], "a later write waits for the first answer");
+
+answers[0](ok);
+await drain();
+assert.equal(sent.length, 2);
+assert.deepEqual(sent[1], {a: {pause_heading_ms: 600}}, "a queued write sends the map as it is now");
+assert.equal(reloads, 0, "the re-read waits for the last write");
+
+answers[1](ok);
+await drain();
+answers[2](ok);
+await drain();
+assert.equal(sent.length, 3);
+assert.equal(reloads, 1);
+assert.deepEqual(errors, []);
+""",
+    )
+
+
+def test_a_refused_profile_save_does_not_hold_up_the_next_one() -> None:
+    _run(
+        _source("function _saveVoiceProfiles() {"),
+        _QUEUED_SAVES
+        + """
+_saveVoiceProfiles();
+await drain();
+_voiceProfiles = {a: {pause_heading_ms: 450}};
+_saveVoiceProfiles();
+answers[0](refused);
+await drain();
+assert.deepEqual(errors, ["boom"]);
+assert.deepEqual(sent[1], {a: {pause_heading_ms: 450}});
+answers[1](ok);
+await drain();
+assert.equal(reloads, 1);
 """,
     )
 

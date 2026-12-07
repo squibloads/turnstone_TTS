@@ -317,13 +317,20 @@ def _report(storage: Any, body: str = "All done.", title: str = "Research") -> d
 
 
 def _user_turn(session: Any, text: str = "what's new?") -> None:
+    """Admit one user turn the way a send does: storage reads while planning,
+    the in-memory commit, then the deferred writes in order."""
     from turnstone.core.session import _GenuineUserTurnPlan
 
-    session._append_genuine_user_turn(
-        _GenuineUserTurnPlan(content=text, principal_id="u1", memory_pointer=""),
-        (),
-        deferred_persistence=[],
+    plan = _GenuineUserTurnPlan(
+        content=text,
+        principal_id="u1",
+        memory_pointer="",
+        voice_reports=session._plan_voice_reports(),
     )
+    deferred: list[Any] = []
+    session._append_genuine_user_turn(plan, (), deferred_persistence=deferred)
+    for write in deferred:
+        write()
 
 
 def _notes(session: Any) -> list[str]:
@@ -382,11 +389,74 @@ class TestOffer:
         monkeypatch.chdir(elsewhere)
         before = len(session.messages)
 
-        session._append_voice_report_note([])
+        reports = session._plan_voice_reports()
+        deferred: list[Any] = []
+        session._append_voice_report_note(reports, deferred)
 
+        assert reports == ()
+        assert deferred == []
         assert len(session.messages) == before
         assert is_storage_initialized() is False
         assert not (elsewhere / ".turnstone.db").exists()
+
+    def test_planning_reads_the_reports_and_the_commit_touches_no_storage(
+        self, storage: Any, monkeypatch: Any
+    ) -> None:
+        """The commit that admits a user turn runs under the generation lock,
+        which may guard only in-memory work: a slow read or write there holds
+        up Stop and close.  The read belongs to planning and the mark to the
+        deferred writes, which run after the lock is released."""
+        from turnstone.core.session import _GenuineUserTurnPlan
+
+        report = _report(storage)
+        session = _voice_session()
+        calls: list[str] = []
+        real_list = storage.list_voice_reports
+        real_update = storage.update_voice_report_state
+
+        def _list(*args: Any, **kwargs: Any) -> Any:
+            calls.append("list")
+            return real_list(*args, **kwargs)
+
+        def _update(*args: Any, **kwargs: Any) -> Any:
+            calls.append("update")
+            return real_update(*args, **kwargs)
+
+        monkeypatch.setattr(storage, "list_voice_reports", _list)
+        monkeypatch.setattr(storage, "update_voice_report_state", _update)
+
+        plan = session._plan_genuine_user_turn("what's new?", "u1")
+        assert [row["report_id"] for row in plan.voice_reports] == [report["report_id"]]
+        assert calls == ["list"]
+
+        calls.clear()
+        deferred: list[Any] = []
+        session._append_genuine_user_turn(plan, (), deferred_persistence=deferred)
+        assert len(_notes(session)) == 1
+        assert calls == [], "the commit reached storage"
+
+        # The mark is the last deferred write, so it lands after the note's own
+        # row: a crash between the two offers the report again next turn.
+        for write in deferred[:-1]:
+            write()
+        assert calls == []
+        deferred[-1]()
+        assert calls == ["update"]
+        assert real_list(_COORD, ("offered",))[0]["report_id"] == report["report_id"]
+        assert isinstance(plan, _GenuineUserTurnPlan)
+
+    def test_a_failed_mark_does_not_fail_the_turn(self, storage: Any, monkeypatch: Any) -> None:
+        _report(storage)
+        session = _voice_session()
+
+        def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("storage is down")
+
+        monkeypatch.setattr(storage, "update_voice_report_state", _boom)
+        _user_turn(session)
+        assert len(_notes(session)) == 1
+        # Still pending, so the next turn offers it again.
+        assert len(storage.list_voice_reports(_COORD, ("pending",))) == 1
 
     def test_the_note_lists_at_most_six_reports(self, storage: Any) -> None:
         for n in range(8):
