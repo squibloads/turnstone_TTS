@@ -67,13 +67,16 @@ never changes the words. The profile does decide where one clip ends and the
 next begins, and the steps below see one clip at a time: with
 `pause_list_item_ms` above 0 each list item starts a clip of its own, and with
 `table_cell_joiner` set to `pause` so does each table cell. That clip is not
-always the item or the cell alone: a line shorter than `clip_min_chars` just
-before it (a heading, a lead-in) is folded into it, and text longer than
-`clip_max_chars` is split, so a rule can meet a heading together with the
-first item, or only part of a long one. The profile's structure fields also
-decide what text reaches the speech model: code and diagrams become their
-markers, and the cells of a table row are joined with a comma or a semicolon
-unless the joiner is `pause`. For each clip, in this order:
+always the item or the cell alone: a short line of ordinary text just before
+it (a heading or a lead-in under `clip_min_chars`) is folded into it, and text
+longer than `clip_max_chars` is split, so a rule can meet a heading together
+with the first item, or only part of a long one. A short item or cell is not
+folded into the next: it stays a clip of its own. The profile's structure
+fields also decide what text reaches the speech model: code and diagrams
+become their markers, and the cells of a table row are joined with a comma or
+a semicolon unless the joiner is `pause`. A reply read aloud while it streams
+is cut from its text instead, and these clip rules do not apply to it: see
+[Streaming read-aloud](#streaming-read-aloud). For each clip, in this order:
 
 1. **Built-in rule groups** ([Rule groups](#rule-groups)) rewrite symbols,
    units, dates, versions, file names and abbreviations. A group the operator
@@ -978,12 +981,27 @@ At the end of the turn the remainder is flushed, so a reply that trails off is
 still spoken in full. A cancel, a stop, or a new reply drops every clip that
 was queued but not yet played.
 
-Streaming and finished-reply playback share the same voice, style, playback
-rate and pacing profile, and the same one-request-at-a-time rule: the next
+Streaming and finished-reply playback share the same voice, style and playback
+rate, and the same one-request-at-a-time rule: the next
 sentence is synthesized while the current one plays. Only one reading plays at
 a time on a page, so starting a new reply stops anything still speaking. The
 speaker button on finished replies is unchanged; it reads the whole reply again
 from the beginning.
+
+The two do not cut a reply the same way. Finished-reply playback reads the
+rendered reply, so it knows a heading from a list item from a table cell.
+Streaming reads the text as the model writes it: it cuts at every completed
+sentence and every line break, and shapes each piece by itself. Of the pacing
+profile it uses the clip sizes (`clip_min_chars` keeps a short lead-in such as
+"Note:" with the rest of its line, `clip_max_chars` splits a long sentence) and
+`max_clips`. The profile's pauses and structure fields do not apply to a
+streamed reply: no pause is planned between its clips, every line is a clip of
+its own, a short heading is not folded into the text after it, the text of a
+code block is spoken instead of its marker, and a Markdown table is not
+rebuilt, so its lines go to the cleanup as written, `|` marks included. What
+[Order of operations](#order-of-operations) and
+[Pacing profiles](#pacing-profiles) say about clips, pauses and structure
+describes finished-reply playback.
 
 `audio.tts_stream` · default off · on/off · Admin › Settings, section **Audio**
 
@@ -1074,10 +1092,10 @@ Closing the pane does the same.
 Whether coordinator sessions offer the Voice button. It is the single switch
 for the mode: off hides the button in every pane opened after the change. A
 pane reads the setting once, when it opens. One that is already open keeps
-its button, and a mode that is on, until it is reopened or the page is
-reloaded. A pane whose read of the setting fails offers the button, as the
-default would. The other requirements — both roles
-configured, and a browser that supports microphone capture — are checked
+its button, and a mode that is on, until it is reopened, reconnected after its
+session dropped, or the page is reloaded. A pane whose read of the setting
+fails offers the button, as the default would. The other requirements — both
+roles configured, and a browser that supports microphone capture — are checked
 separately, so turning this on cannot make the button appear where it could
 not work.
 
