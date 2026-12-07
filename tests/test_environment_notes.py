@@ -114,6 +114,31 @@ def test_environment_notes_docs_anchor_exists() -> None:
     assert "environment-notes" in slugs
 
 
+def _environment_notes_section() -> str:
+    """The section's text with its line wrapping removed."""
+    text = _SETTINGS_DOC.read_text(encoding="utf-8")
+    start = text.index("## Environment notes")
+    end = text.find("\n## ", start + 1)
+    return " ".join((text[start:] if end == -1 else text[start:end]).split())
+
+
+def test_the_docs_say_the_cli_does_not_read_the_notes() -> None:
+    """Only a session with a settings store gets the notes.  The CLI has none
+    and no config.toml key for them, so a line written there is ignored."""
+    section = _environment_notes_section()
+    assert "on a server node" in section
+    assert "The CLI does not read it" in section
+
+
+def test_the_docs_name_where_the_missing_path_rule_lives() -> None:
+    """The rule is prompt wording, not part of the notes: a persona with its
+    own base prompt replaces the engineer prompt and does not inherit it."""
+    section = _environment_notes_section()
+    assert "Agents are told separately" not in section
+    assert "default engineer prompt" in section
+    assert "does not inherit" in section
+
+
 # -- persona and base-prompt wording -----------------------------------------
 
 
