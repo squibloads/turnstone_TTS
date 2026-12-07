@@ -62,9 +62,13 @@ fields. Everything else is stored in `audio.*` settings and documented below.
 Read-aloud cleanup is server-side and model-agnostic. By the time it runs,
 the browser has already cut the reply into clips and planned the pauses from
 the active model's profile ([Pacing profiles](#pacing-profiles)). A pause
-never changes a clip's text. The profile's structure fields do decide what
-text reaches the speech model: code and diagrams become their markers, and
-the cells of a table row are joined. For each clip, in this order:
+never changes the words. The profile does decide where one clip ends and the
+next begins, and the steps below see one clip at a time: with
+`pause_list_item_ms` above 0 each list item is its own clip, and with
+`table_cell_joiner` set to `pause` so is each table cell. The profile's
+structure fields also decide what text reaches the speech model: code and
+diagrams become their markers, and the cells of a table row are joined. For
+each clip, in this order:
 
 1. **Built-in rule groups** ([Rule groups](#rule-groups)) rewrite symbols,
    units, dates, versions, file names and abbreviations. A group the operator
@@ -482,8 +486,10 @@ repeat inside another, such as `(\w+\s?)+:`, doubles its work with each extra
 character: one ordinary sentence can keep it busy for minutes, and the server
 answers nothing else while it runs. Keeping each repeat outside any other
 repeat avoids the commonest case and is not enough on its own: alternatives
-that overlap, such as `(a|a)+`, double the work the same way, and repeats
-side by side, such as `\w*\w*\w*x`, take seconds on one long clip.
+that overlap, followed by something that can fail to match, such as
+`(a|a)+$`, double the work the same way, and repeats side by side, such as
+`\w*\w*\w*x`, take seconds on a run of a few hundred letters or digits with
+no space in it, such as a key or a hash.
 
 The rule's test line runs the pattern on this server as well. It shows what a
 rule does, not that the rule is fast: a line of a few words passes a pattern
