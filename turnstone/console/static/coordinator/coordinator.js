@@ -5977,6 +5977,10 @@ function createCoordinatorPane(root, wsId, opts) {
     voiceBtn.setAttribute("aria-label", "Disable hands-free voice mode");
     if (!voiceLoop) _voiceCreateLoop();
     voiceLoop.enable();
+    // A turn already running when the mode comes on is the loop's to wait
+    // out.  Without this edge it would sit in `listening`, ignore that reply's
+    // speech and open the mic at the idle edge, under the audio.
+    if (busy) voiceLoop.onBusy(true);
   }
 
   function _voiceTurnOff() {

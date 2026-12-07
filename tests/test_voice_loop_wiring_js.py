@@ -632,7 +632,8 @@ setBusy(false);
 console.log(JSON.stringify({ opened, afterIdle, afterRepeat: mic.started }));
 """
     )
-    assert out["opened"] == {"state": "listening", "started": 0, "mode": True}
+    # The loop is told about the running turn, so it waits in `thinking`.
+    assert out["opened"] == {"state": "thinking", "started": 0, "mode": True}
     assert out["afterIdle"] == 1
     assert out["afterRepeat"] == 1
 
@@ -850,3 +851,33 @@ console.log(JSON.stringify({
     assert out["plays"] == 2
     assert out["mid"] == {"state": "speaking", "started": 0}
     assert out["after"] == "listening" and out["started"] == 1
+
+
+def test_voice_mode_turned_on_mid_reply_waits_for_that_replys_speech() -> None:
+    """Voice turned on while a reply is streaming: the rest of that reply is
+    spoken.  The loop had not been told a turn was running, so it sat in
+    listening, ignored the reply's speech and opened the mic at the idle edge,
+    under the audio."""
+    out = _run(
+        """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+busy = true;                                    // a reply is streaming
+voiceBtn.click();                               // the user turns Voice on mid-turn
+const opened = { state: voiceLoop.state, started: mic.started };
+_feedTtsStream("the rest of the reply ");
+const run = ttsLog.streams[0];
+setBusy(false);                                 // the text is done; the audio is not
+const idle = { state: voiceLoop.state, started: mic.started };
+run.resolve({ reason: "finished", heard: ["the rest of the reply"] });
+await tick();
+console.log(JSON.stringify({ opened, idle, after: { state: voiceLoop.state, started: mic.started } }));
+"""
+    )
+    assert out["opened"] == {"state": "thinking", "started": 0}
+    assert out["idle"] == {"state": "speaking", "started": 0}
+    assert out["after"] == {"state": "listening", "started": 1}
+
