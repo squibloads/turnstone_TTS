@@ -127,7 +127,8 @@ class TestVoicePromptFile:
             "only when the user explicitly asks for work",
             '"I was wondering" are conversation, not a request',
             "one agent per turn by default",
-            "the server enforces the limit",
+            "When the user asks for several agents at once, start them together",
+            "server enforces the limit",
             "refused spawn",
             "Leave the model empty",
             "under 800 characters",
@@ -140,6 +141,16 @@ class TestVoicePromptFile:
         # so the prompt must not tell the model a fixed number it would then
         # obey over a raised cap.
         assert "at most one agent" not in text
+
+    def test_a_request_for_several_agents_is_not_held_to_one(self) -> None:
+        """Raising coordinator.voice_max_agents_per_turn is for a user who asks
+        for several agents at once.  A prompt that only ever starts one would
+        leave the raised cap unused, so the one-agent default and the
+        one-step-at-a-time plan both yield to that request."""
+        text = _VOICE_PROMPT.read_text(encoding="utf-8")
+        assert "When the user asks for several agents at once, start them together" in text
+        assert "and the user did not ask for several agents at once" in text
+        assert "If a request needs several pieces of work, say so briefly" not in text
 
 
 class TestVoicePersonaMigration:
