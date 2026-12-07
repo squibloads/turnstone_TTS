@@ -497,6 +497,24 @@ def test_inline_svg_and_media_elements_are_skipped_silently() -> None:
     ]
 
 
+def test_an_unloaded_markdown_image_is_skipped_like_a_loaded_one() -> None:
+    # renderer.js shows a Markdown image as a click-to-load placeholder until
+    # the user loads it: an icon, the alt text and the host, the last two with
+    # nothing between them.  It used to be read out ("chart of
+    # resultsexample.com"), so a reply sounded different once its image loaded.
+    placeholder = (
+        '<span class="img-placeholder" tabindex="0" role="button" '
+        'aria-label="Load image: chart of results" data-src="https://example.com/a.png" '
+        'data-alt="chart of results">'
+        '<span class="img-placeholder-icon">\U0001f5bc</span> '
+        '<span class="img-placeholder-label">chart of results</span>'
+        '<span class="img-placeholder-domain">example.com</span></span>'
+    )
+    assert _segs(f"<p>See {placeholder} the picture for details.</p>") == [
+        ("See the picture for details.", 0),
+    ]
+
+
 def test_katex_is_removed() -> None:
     assert _segs(
         '<p>The value <span class="katex"><span>x squared annotation</span></span> is quite large.</p>'
