@@ -330,7 +330,7 @@ const operatorSourceLabel = (source) => source;
 const pane = {
   _scrollFollow: v.follow, messagesEl: v.scroller,
   _reasoningActivity: { finish() {} }, _compaction: {},
-  removeEmptyState() {},
+  removeEmptyState() {}, _addTtsActionsToFinished() {},
 """
         + methods.replace("\n  }", "\n  },")
         + """

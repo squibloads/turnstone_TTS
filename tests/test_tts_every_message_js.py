@@ -45,6 +45,12 @@ _PANE_METHODS = "\n".join(
         "_stopTTS() {",
     )
 )
+# The stream_end branch of the event handler, as a method: the segment-end edge.
+_STREAM_END = (
+    " _streamEnd() { switch (1) { case 1: "
+    + extract_braced(_SRC, 'case "stream_end": {')[len('case "stream_end": ') :]
+    + " } }"
+)
 _COPY_FNS = "\n".join(
     extract_braced(_COPY, sig)
     for sig in (
@@ -130,11 +136,19 @@ const names = (el) => el.children.filter((c) => c.className.includes("msg-action
 # its copy_actions imports resolve to the bar helpers sliced above.
 _PLAYER_MODULE = demodulize(_ROOT / "tts_player.js")
 
-_PRELUDE = _DOM + _COPY_FNS + _PLAYER_MODULE + _HELPERS.replace("METHODS", _PANE_METHODS)
+_PRELUDE = (
+    _DOM
+    + _COPY_FNS
+    + _PLAYER_MODULE
+    + _HELPERS.replace("METHODS", _PANE_METHODS + _STREAM_END)
+)
 
 
 def _run(body: str) -> Any:
-    src = _PRELUDE + f"\n(async () => {{\n{body}\n}})().catch((e) => {{ console.error(e); process.exit(1); }});"
+    src = (
+        _PRELUDE
+        + f"\n(async () => {{\n{body}\n}})().catch((e) => {{ console.error(e); process.exit(1); }});"
+    )
     r = run_node_source(src)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout.strip().splitlines()[-1])
@@ -222,3 +236,25 @@ console.log(JSON.stringify(names(a)));
 """
     )
     assert out == ["tts", "copy"]
+
+
+def test_a_finished_segment_gets_its_speaker_while_the_turn_goes_on() -> None:
+    """A turn can be text, a tool call, then more text.  The first segment is a
+    finished reply as soon as its stream ends, so it gets its speaker then, not
+    when the whole turn goes idle.  Retry still waits for idle."""
+    out = _run(
+        """
+const T = mkPane(true);
+globalThis.resetCompactionHolder = () => {};
+globalThis.streamingRenderFinalize = () => {};
+T._reasoningActivity = { finish() {} };
+T.scrollToBottom = () => {};
+const live = bubble(T);
+T.currentAssistantEl = live; T.currentAssistantBodyEl = live.children[0]; T.contentBuffer = "hi";
+T.busy = true;
+const during = names(live);
+T._streamEnd();                         // segment ends; the turn is still running
+console.log(JSON.stringify([during, names(live), T.currentAssistantEl]));
+"""
+    )
+    assert out == [["copy"], ["tts", "copy"], None]

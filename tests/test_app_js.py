@@ -3374,9 +3374,10 @@ def test_copy_button_survives_retry_teardown_in_both_clients() -> None:
     start = _pane_method_offset(interactive, "_attachRetryToLastAssistant")
     end = _pane_method_offset(interactive, "announceToolBlock")
     teardown = interactive[start:end]
-    assert '".msg-retry-btn"' in teardown and ".msg-tts-btn" not in teardown.split(
-        "_addTtsActionsToFinished"
-    )[0], (
+    assert (
+        '".msg-retry-btn"' in teardown
+        and ".msg-tts-btn" not in teardown.split("_addTtsActionsToFinished")[0]
+    ), (
         "interactive teardown must remove only the transient retry button by class; "
         "the read-aloud button belongs to every finished reply"
     )
@@ -3521,8 +3522,9 @@ def test_copy_affordances_are_idle_only() -> None:
 
     * no ``.is-streaming`` mechanism anywhere in either client or the
       shared stylesheet (its per-bubble gate was replaced wholesale);
-    * the chat.css busy rule covers ALL action buttons — no copy
-      exemption;
+    * the chat.css busy rule covers ALL action buttons but the
+      read-aloud one (its reply is finished, and it is the stop control
+      for a clip that is playing) — no copy exemption;
     * the module enforces the gate in JS at each activation path (bubble
       click, floating-button click, Enter keydown, hover reveal, and the
       within-block fast path's dismissal) — CSS pointer-events alone is
@@ -3539,8 +3541,8 @@ def test_copy_affordances_are_idle_only() -> None:
             f"{label} resurrects the per-bubble is-streaming gate — the busy "
             "gate is pane-level data-busy only"
         )
-    assert '[data-busy="true"] .msg-action-btn {' in css, (
-        "chat.css must disable every .msg-action-btn while busy"
+    assert '[data-busy="true"] .msg-action-btn:not(.msg-tts-btn) {' in css, (
+        "chat.css must disable every .msg-action-btn while busy, the read-aloud button excepted"
     )
     assert ":not(.msg-copy-btn)" not in css, (
         "the busy rule must not exempt the copy button — copy is idle-only"
