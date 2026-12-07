@@ -598,9 +598,11 @@ function createCoordinatorPane(root, wsId, opts) {
       if (voiceModeOn && voiceAutoStop) _voicePaintMute();
     },
     // The strip analyses the live mic as the user's voice.  A null release is
-    // the mic closing, which leaves the strip with no source to draw.
+    // the mic closing, which leaves the strip with no source to draw.  Only
+    // voice mode shows the strip, so plain dictation attaches nothing: an
+    // attach builds the page's audio graph.
     onStream: (s) => {
-      if (s) voiceViz.attachStream(s, "user");
+      if (s && voiceModeOn) voiceViz.attachStream(s, "user");
       else voiceViz.detach("user");
     },
     onToggle: () => _voiceMicToggle(),
@@ -5697,9 +5699,11 @@ function createCoordinatorPane(root, wsId, opts) {
   const ttsPlayer = createTtsPlayer({ base: "" });
   // The strip reads the element of the reply that is speaking, so it hears each
   // run's element as the player makes it.  Attached after construction to leave
-  // the player's constructor call untouched.
+  // the player's constructor call untouched.  Outside voice mode the element
+  // is left alone: tapping it would route a text session's read-aloud through
+  // the strip's audio graph.
   ttsPlayer.setAudioListener((a) => {
-    if (a) voiceViz.attachAudio(a, "ai");
+    if (a && voiceModeOn) voiceViz.attachAudio(a, "ai");
     else voiceViz.detach("ai");
   });
   // The live streaming-read-aloud run for the reply being written, if any
