@@ -92,6 +92,7 @@ _VOICE_STATE = "\n".join(
         _decl(r"let voiceDoneProbe = [^;]*;", "let voiceDoneProbe = undefined;"),
         _decl(r"let voiceAutoStop = [^;]*;", "let voiceAutoStop = undefined;"),
         _decl(r"let voiceIdleMuteSeconds = [^;]*;", "let voiceIdleMuteSeconds = undefined;"),
+        _decl(r"let voiceLaunch = [^;]*;", "let voiceLaunch = undefined;"),
         _decl(
             r"const voiceControls = _buildVoiceControls\(\);",
             "const voiceControls = { button: new El('button'), status: new El('div') };",
@@ -1059,6 +1060,87 @@ console.log(JSON.stringify({ first, again: voiceModeOn }));
     )
     assert out["first"] == {"mode": True, "started": 1, "left": 0}
     assert out["again"] is False
+
+
+# A later mount of the same session in the same page: a new pane instance, so
+# its own state starts over.  Only the launcher's page-level record carries.
+_REOPENED = """
+voiceSetup = null; voiceLoop = null; voiceDoneProbe = null; voiceLaunch = null;
+"""
+
+
+def test_a_launch_is_not_left_behind_when_the_setting_is_off() -> None:
+    """The launcher shows the Voice tab to a user who cannot read the switch,
+    so a session can be launched while voice mode is off.  That mount takes the
+    record.  Reopening the session after the switch is turned on must not come
+    back as a live mic."""
+    out = _run(
+        """
+voiceSetting = false;
+personaRows = [{ ws_id: "coord-1", persona: "voice" }];
+launched.add("coord-1");
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+const first = { mode: voiceModeOn, left: launched.size };
+voiceSetting = true;
+"""
+        + _REOPENED
+        + """
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+console.log(JSON.stringify({ first, again: voiceModeOn, started: mic.started }));
+"""
+    )
+    assert out == {"first": {"mode": False, "left": 0}, "again": False, "started": 0}
+
+
+def test_a_launch_is_not_left_behind_when_a_speech_role_is_missing() -> None:
+    out = _run(
+        """
+personaRows = [{ ws_id: "coord-1", persona: "voice" }];
+launched.add("coord-1");
+_applyVoiceRoles({ stt: false, tts: true });   // no dictation role: nothing to offer
+"""
+        + _settle()
+        + """
+const first = { mode: voiceModeOn, left: launched.size };
+"""
+        + _REOPENED
+        + """
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+console.log(JSON.stringify({ first, again: voiceModeOn, started: mic.started }));
+"""
+    )
+    assert out == {"first": {"mode": False, "left": 0}, "again": False, "started": 0}
+
+
+def test_a_role_that_arrives_later_in_the_same_mount_still_opens_the_launch() -> None:
+    """The record is kept for the mount that took it: a speech role resolving
+    after the first look is the same deliberate launch."""
+    out = _run(
+        """
+personaRows = [{ ws_id: "coord-1", persona: "voice" }];
+launched.add("coord-1");
+_applyVoiceRoles({ stt: false, tts: true });
+"""
+        + _settle()
+        + """
+const first = voiceModeOn;
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+console.log(JSON.stringify({ first, then: voiceModeOn, started: mic.started }));
+"""
+    )
+    assert out == {"first": False, "then": True, "started": 1}
 
 
 def test_a_page_without_the_launcher_bridge_opens_off() -> None:

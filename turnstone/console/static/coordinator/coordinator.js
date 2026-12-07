@@ -585,6 +585,10 @@ function createCoordinatorPane(root, wsId, opts) {
   // audio.voice_idle_mute_seconds: how long the open mic may hear nothing
   // before voice mode turns it off (0 = never).  Read on the same probe.
   let voiceIdleMuteSeconds = 60;
+  // Whether this page just launched this session as a voice session: null
+  // until the pane first works out its voice offer, then the launcher's
+  // answer, then false once it has been used.  See _voiceRefresh.
+  let voiceLaunch = null;
   const mic = createMicController({
     composer: composer,
     base: "",
@@ -6138,6 +6142,15 @@ function createCoordinatorPane(root, wsId, opts) {
   // setup probe is memoized so repeated role resolutions cannot refetch; the
   // button paints immediately once a decision exists.
   function _voiceRefresh() {
+    // Take the launcher's record at the first look, before anything below can
+    // decline the offer.  A mount that cannot offer voice mode (no speech role
+    // yet, the setting off) would otherwise leave it in the page, and a later
+    // reopen of the session would come up with a live mic and no launch.
+    if (voiceLaunch === null) {
+      const app = window.TS_APP;
+      voiceLaunch =
+        !!app && typeof app.takeVoiceLaunch === "function" && !!app.takeVoiceLaunch(wsId);
+    }
     if (!_voiceHooksReady()) {
       _voiceShow(false);
       return;
@@ -6163,10 +6176,10 @@ function createCoordinatorPane(root, wsId, opts) {
         // session with no launch behind it, and a mic that comes back on by
         // itself hears whatever is said next in the room.  The launcher's
         // record lives in page memory, so a reload forgets it by construction;
-        // a page without the launcher (a missing bridge) opens off.
-        const app = window.TS_APP;
-        const justLaunched =
-          !!app && typeof app.takeVoiceLaunch === "function" && app.takeVoiceLaunch(wsId);
+        // a page without the launcher (a missing bridge) opens off.  The
+        // record was taken in _voiceRefresh and is good for one use.
+        const justLaunched = voiceLaunch === true;
+        voiceLaunch = false;
         if (voicePersona && justLaunched) _voiceTurnOn();
       });
     });
