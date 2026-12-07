@@ -266,6 +266,50 @@ console.log(JSON.stringify({ mid, on: m.isRecording(), recorders: log.recorders.
     assert out == {"mid": [False, False, 0], "on": True, "recorders": 1}
 
 
+def test_a_replaced_request_that_fails_late_leaves_the_live_recording_alone() -> None:
+    # The same two requests settling the other way round: the newer one is
+    # granted and recording before the cancelled one fails.  The failure belongs
+    # to a request nothing is waiting on, so it must not end the recording or
+    # mark the microphone blocked.
+    out = _run(
+        """
+fake.gum = "pending";
+const composer = makeComposer();
+const m = createMicController({ composer, base: "", wsId: "w" });
+m.button.click(); await tick();
+m.stop(true);
+m.button.click(); await tick();
+fake.pendingGums[1].grant(); await tick();       // the newer request is recording
+fake.pendingGums[0].deny(); await tick();        // then the cancelled one fails
+console.log(JSON.stringify({ on: m.isRecording(), denied: m.isDenied(), disabled: m.button.disabled,
+  tracksStopped: log.tracks.map((t) => t.stopped), toasts: log.toasts.length }));
+"""
+    )
+    assert out == {
+        "on": True,
+        "denied": False,
+        "disabled": False,
+        "tracksStopped": [False],
+        "toasts": 0,
+    }
+
+
+def test_a_cancelled_request_that_fails_with_no_replacement_still_blocks_the_microphone() -> None:
+    # Nothing replaced it, so its refusal is the newest answer the browser gave.
+    out = _run(
+        """
+fake.gum = "pending";
+const composer = makeComposer();
+const m = createMicController({ composer, base: "", wsId: "w" });
+m.button.click(); await tick();
+m.stop(true);
+fake.pendingGums[0].deny(); await tick();
+console.log(JSON.stringify({ on: m.isRecording(), denied: m.isDenied(), disabled: m.button.disabled }));
+"""
+    )
+    assert out == {"on": False, "denied": True, "disabled": True}
+
+
 def test_the_recording_timer_labels_the_button_and_stops_with_the_clip() -> None:
     out = _run(
         """
