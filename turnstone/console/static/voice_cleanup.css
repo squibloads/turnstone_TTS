@@ -433,7 +433,8 @@
 }
 
 @media (max-width: 700px) {
-  .voice-cleanup-groups-grid {
+  /* Written with the wrapper so it out-ranks the 660px floor above. */
+  .voice-cleanup-rules-wrap .voice-cleanup-groups-grid {
     grid-template-columns: minmax(110px, 1fr) minmax(160px, 1.4fr) 46px;
     min-width: 0;
   }

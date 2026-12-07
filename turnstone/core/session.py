@@ -3184,6 +3184,9 @@ class _GenuineUserTurnPlan:
     content: str
     principal_id: str
     memory_pointer: str
+    # A voice coordinator's waiting agent reports, read while planning so the
+    # commit that offers them does no storage work under the generation lock.
+    voice_reports: tuple[dict[str, Any], ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3296,7 +3299,12 @@ class ChatSession:
         # not user turns and must not reopen the budget.  Sibling tool calls in
         # one assistant message execute on a thread pool, so a slot is reserved
         # before its spawn attempt and released if the child never starts.
+        # The epoch names the turn a slot was reserved in: a spawn can outlive
+        # its turn (a force-cancel abandons the tool thread, which keeps
+        # running), and its late release must not free a slot the next turn
+        # has taken.
         self._voice_spawns_this_turn: int = 0
+        self._voice_spawn_epoch: int = 0
         self._voice_spawn_lock = threading.Lock()
         # The session owns ONE immutable binding snapshot.  Registry-backed
         # construction resolves provider/client/model/config/generation under
@@ -21576,7 +21584,28 @@ class ChatSession:
                 origin_generation=origin_generation,
                 allow_rerank=allow_rerank,
             ),
+            voice_reports=self._plan_voice_reports(),
         )
+
+    def _plan_voice_reports(self) -> tuple[dict[str, Any], ...]:
+        """Read a voice coordinator's waiting reports for the turn being planned.
+
+        The storage half of :meth:`_append_voice_report_note`.  It runs with
+        the other storage-backed planning, before the generation commit: that
+        commit holds the generation lock and may touch only in-memory state,
+        so a slow read there would hold up Stop and close.
+        """
+        if not self._voice_spawn_guard_active():
+            return ()
+        # ``get_storage`` auto-initializes SQLite; a read on a session with no
+        # host storage (CLI/tests) must not create a stray database file.
+        if not is_storage_initialized():
+            return ()
+        try:
+            return tuple(get_storage().list_voice_reports(self._ws_id, ("pending", "offered")))
+        except Exception:
+            log.warning("voice.report_offer_read_failed ws=%s", self._ws_id[:8], exc_info=True)
+            return ()
 
     def _append_genuine_user_turn(
         self,
@@ -21612,9 +21641,13 @@ class ChatSession:
                 plan.memory_pointer,
                 deferred_persistence=deferred_persistence,
             )
-        self._append_voice_report_note(deferred_persistence)
+        self._append_voice_report_note(plan.voice_reports, deferred_persistence)
 
-    def _append_voice_report_note(self, deferred_persistence: list[Callable[[], None]]) -> None:
+    def _append_voice_report_note(
+        self,
+        reports: tuple[dict[str, Any], ...],
+        deferred_persistence: list[Callable[[], None]],
+    ) -> None:
         """Offer finished agents' reports on a voice session's user turn.
 
         A voice coordinator has no ``wait_for_workstream`` (its call would
@@ -21633,23 +21666,15 @@ class ChatSession:
         are sanitised again here (the belt-and-braces rule every system-turn
         producer follows).
 
-        Pending reports are marked ``offered`` only AFTER the note is
-        admitted, so a crash in between re-offers them next turn rather than
+        Pending reports are marked ``offered`` only AFTER the note's row is
+        stored, so a crash in between re-offers them next turn rather than
         dropping them unmentioned.  Rows already ``offered`` keep being
         listed (the user may not have answered yet) but are never re-marked.
+
+        This runs inside the generation commit, so it touches no storage:
+        *reports* were read by :meth:`_plan_voice_reports`, and the mark is
+        queued behind the note's own deferred write.
         """
-        if not self._voice_spawn_guard_active():
-            return
-        # ``get_storage`` auto-initializes SQLite; a note on a session with
-        # no host storage (CLI/tests) must not create a stray database file.
-        if not is_storage_initialized():
-            return
-        try:
-            storage = get_storage()
-            reports = storage.list_voice_reports(self._ws_id, ("pending", "offered"))
-        except Exception:
-            log.warning("voice.report_offer_read_failed ws=%s", self._ws_id[:8], exc_info=True)
-            return
         if not reports:
             return
         # Pending first: a report the model just learned about must not be
@@ -21678,15 +21703,22 @@ class ChatSession:
             "\n".join(lines),
             deferred_persistence=deferred_persistence,
         )
-        for row in shown:
-            if row.get("state") != "pending":
-                continue
-            report_id = str(row.get("report_id") or "")
+        newly_offered = [
+            str(row.get("report_id") or "") for row in shown if row.get("state") == "pending"
+        ]
+        if newly_offered:
+            deferred_persistence.append(lambda: self._mark_voice_reports_offered(newly_offered))
+
+    def _mark_voice_reports_offered(self, report_ids: list[str]) -> None:
+        """Mark the reports a note just offered; a deferred write.
+
+        Best-effort: a failed mark re-offers the same report next turn (a
+        harmless duplicate) instead of failing the user turn.
+        """
+        for report_id in report_ids:
             try:
-                storage.update_voice_report_state(report_id, "offered")
+                get_storage().update_voice_report_state(report_id, "offered")
             except Exception:
-                # Best-effort: a failed mark re-offers the same report next
-                # turn (harmless duplicate) instead of failing the user turn.
                 log.warning(
                     "voice.report_offer_mark_failed ws=%s report=%s",
                     self._ws_id[:8],
@@ -22375,28 +22407,39 @@ class ChatSession:
         with self._voice_spawn_lock:
             return self._voice_spawn_denial_locked(count, batch=batch)
 
-    def _voice_reserve_spawns(self, count: int, *, batch: bool = False) -> str:
+    def _voice_reserve_spawns(self, count: int, *, batch: bool = False) -> tuple[str, int]:
         """Reserve *count* per-turn spawn slots, or return the denial text.
 
         The reservation happens before the spawn attempt so two sibling tool
         calls cannot both pass the same check on the parallel executor; the
         caller releases a slot when its child never starts, so the count ends
         up reflecting children that actually exist.
+
+        The second value is the budget epoch the slots were taken in, read
+        under the same lock; :meth:`_voice_release_spawns` wants it back.
         """
         with self._voice_spawn_lock:
             denial = self._voice_spawn_denial_locked(count, batch=batch)
             if not denial:
                 self._voice_spawns_this_turn += count
-            return denial
+            return denial, self._voice_spawn_epoch
 
     def _voice_reset_spawn_budget(self) -> None:
         """Reopen the per-turn budget at the start of a genuine USER turn."""
         with self._voice_spawn_lock:
             self._voice_spawns_this_turn = 0
+            self._voice_spawn_epoch += 1
 
-    def _voice_release_spawns(self, count: int) -> None:
-        """Give back reserved slots whose children never started."""
+    def _voice_release_spawns(self, count: int, epoch: int) -> None:
+        """Give back reserved slots whose children never started.
+
+        *epoch* is what the reservation returned.  A release from a turn that
+        is over is dropped: the count it would lower belongs to the turn that
+        reopened the budget.
+        """
         with self._voice_spawn_lock:
+            if epoch != self._voice_spawn_epoch:
+                return
             self._voice_spawns_this_turn = max(0, self._voice_spawns_this_turn - count)
 
     def _voice_spawn_failure(self, call_id: str, func_name: str, denial: str) -> tuple[str, str]:
@@ -22598,8 +22641,9 @@ class ChatSession:
         # message run concurrently; a slot whose child never starts goes back
         # below, so a failed spawn does not cost the turn an agent.
         voice = self._voice_spawn_guard_active()
+        spawn_epoch = 0
         if voice:
-            denial = self._voice_reserve_spawns(1)
+            denial, spawn_epoch = self._voice_reserve_spawns(1)
             if denial:
                 return self._voice_spawn_failure(call_id, "spawn_workstream", denial)
         stopped = self._tool_stop_check(item)
@@ -22618,13 +22662,13 @@ class ChatSession:
             )
         except Exception as e:
             if voice:
-                self._voice_release_spawns(1)
+                self._voice_release_spawns(1, spawn_epoch)
             msg = f"Error: spawn_workstream failed: {e}"
             self._report_tool_result(call_id, "spawn_workstream", msg, is_error=True)
             return call_id, msg
         if result.get("error"):
             if voice:
-                self._voice_release_spawns(1)
+                self._voice_release_spawns(1, spawn_epoch)
             msg = f"Error: {self._spawn_error(result)}"
             self._report_tool_result(call_id, "spawn_workstream", msg, is_error=True)
             return call_id, msg
@@ -22637,7 +22681,7 @@ class ChatSession:
         child_ws_id = str(result.get("ws_id") or "")
         if not child_ws_id:
             if voice:
-                self._voice_release_spawns(1)
+                self._voice_release_spawns(1, spawn_epoch)
             msg = (
                 "Error: spawn's reply carried no ws_id, so whether the child was created "
                 "is unknown; check with list_workstreams before retrying"
@@ -22647,7 +22691,7 @@ class ChatSession:
         if voice and result.get("initial_message_status") == "refused_closed":
             # Closed before it took its first message, so it never started any
             # work, and the reply tells the model to spawn it again.
-            self._voice_release_spawns(1)
+            self._voice_release_spawns(1, spawn_epoch)
         if stopped():
             # Audited as the console's cascade records its own cancels, as spawn_batch does.
             cancelled = self._cancel_child_created_after_stop(child_ws_id)
@@ -22843,14 +22887,15 @@ class ChatSession:
         # this turn sees the true count instead of the reservation.
         voice = self._voice_spawn_guard_active()
         planned = sum(1 for spec in children if "_error" not in spec)
+        spawn_epoch = 0
         if voice:
-            denial = self._voice_reserve_spawns(planned, batch=True)
+            denial, spawn_epoch = self._voice_reserve_spawns(planned, batch=True)
             if denial:
                 return self._voice_spawn_failure(call_id, "spawn_batch", denial)
 
         def _child_not_started() -> None:
             if voice:
-                self._voice_release_spawns(1)
+                self._voice_release_spawns(1, spawn_epoch)
 
         # Emit ``batch_started`` so the coordinator sidebar can show a
         # "spawning N children" indicator.  Mirrors wait_for_workstream's
