@@ -29,9 +29,9 @@
 //
 //  onMicState() is the bridge for the mic controller's onState callback: it
 //  makes the short `transcribing` phase visible (and recovers `listening`
-//  when a clip was discarded or failed).  It is additive to the required
-//  surface; a pane that does not call it still runs the cycle, because the
-//  transcript itself moves listening -> thinking.
+//  when a clip was discarded, failed or was empty).  It is additive to the
+//  required surface; a pane that does not call it still runs the cycle,
+//  because the transcript itself moves listening -> thinking.
 // ===========================================================================
 
 // The status strings live in the pane: this module only names the states.
@@ -61,6 +61,10 @@ export function createVoiceLoop(opts) {
   // still mid-turn (a session reopened while another tab's turn ran).  The
   // idle edge completes that entry rather than making a second transition.
   let micPending = false;
+  // The mic reported a recording and has not yet said where it went.  Only a
+  // recording that then ends with no upload is restarted (see onMicState), so
+  // a microphone that cannot open is never retried in a loop.
+  let micRecorded = false;
 
   function resetTurn() {
     replyRun = false;
@@ -220,17 +224,29 @@ export function createVoiceLoop(opts) {
 
   function onMicState(next) {
     if (state === "off") return;
+    if (next === "recording") {
+      micRecorded = true;
+      return;
+    }
+    const recorded = micRecorded;
+    micRecorded = false;
     if (next === "transcribing") {
       if (state === "listening") enter("transcribing");
       return;
     }
-    if (next === "idle" && state === "transcribing") {
+    if (next !== "idle") return;
+    if (state === "transcribing") {
       // The clip was discarded or its upload failed: onTranscript is never
       // called for those, so this is the only edge that can bring the mic
       // back.  (The success path calls onTranscript first, which moves the
       // loop to thinking before the mic reports idle.)
       enterListening();
+      return;
     }
+    // A recording that ended with nothing to upload (an empty clip) reports
+    // idle straight from recording: the mic is closed while the loop still
+    // says listening, and no transcript will come to move it on.
+    if (state === "listening" && recorded) enterListening();
   }
 
   return {
