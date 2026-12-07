@@ -853,7 +853,10 @@ def _int_query(params: Any, name: str) -> int:
     from turnstone.core.speech_frames import FrameCaptureError
 
     raw = (params.get(name) or "").strip()
-    if not raw or not raw.isascii() or not raw.isdigit():
+    # The length bound keeps int() from raising: it refuses a decimal string
+    # past 4,300 digits with ValueError, which would leave here as a 500.
+    # Eighteen digits is more than any frame count or millisecond offset.
+    if not raw or len(raw) > 18 or not raw.isascii() or not raw.isdigit():
         raise FrameCaptureError(f"{name} must be a non-negative integer")
     return int(raw)
 

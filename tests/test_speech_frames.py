@@ -278,6 +278,34 @@ def test_the_route_requires_octet_stream_and_numeric_query_values() -> None:
     assert "seq" in response.json()["error"]
 
 
+@pytest.mark.parametrize("name", ["seq", "t0_ms"])
+def test_the_route_answers_400_to_a_number_too_long_to_parse(name: str) -> None:
+    """int() refuses a decimal string past 4,300 digits with ValueError, which
+    is not the error this route turns into a response."""
+    client = _client({"audio.stt_frame_capture": True})
+    values = {"seq": "0", "t0_ms": "0"}
+    values[name] = "9" * 5000
+    response = client.post(
+        f"/v1/api/workstreams/{_WS}/speech-to-text/frames"
+        f"?capture_id={_CAPTURE}&seq={values['seq']}&t0_ms={values['t0_ms']}",
+        content=_frame(),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert response.status_code == 400
+    assert name in response.json()["error"]
+
+
+def test_the_route_still_accepts_the_largest_number_a_client_can_mean() -> None:
+    client = _client({"audio.stt_frame_capture": True})
+    response = client.post(
+        f"/v1/api/workstreams/{_WS}/speech-to-text/frames"
+        f"?capture_id={_CAPTURE}&seq=0&t0_ms={'9' * 18}",
+        content=_frame(),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert response.status_code == 200, response.text
+
+
 def test_the_route_rejects_a_batch_larger_than_a_capture_may_hold() -> None:
     """The configured cap is 10 s (the registry minimum); the sender gets a
     413 once the buffered audio would pass it, and the capture closes."""
