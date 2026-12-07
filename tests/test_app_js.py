@@ -3524,7 +3524,8 @@ def test_copy_affordances_are_idle_only() -> None:
       shared stylesheet (its per-bubble gate was replaced wholesale);
     * the chat.css busy rule covers ALL action buttons but the
       read-aloud one (its reply is finished, and it is the stop control
-      for a clip that is playing) — no copy exemption;
+      for a clip that is playing) and its style picker — no copy
+      exemption;
     * the module enforces the gate in JS at each activation path (bubble
       click, floating-button click, Enter keydown, hover reveal, and the
       within-block fast path's dismissal) — CSS pointer-events alone is
@@ -3541,8 +3542,8 @@ def test_copy_affordances_are_idle_only() -> None:
             f"{label} resurrects the per-bubble is-streaming gate — the busy "
             "gate is pane-level data-busy only"
         )
-    assert '[data-busy="true"] .msg-action-btn:not(.msg-tts-btn) {' in css, (
-        "chat.css must disable every .msg-action-btn while busy, the read-aloud button excepted"
+    assert '[data-busy="true"] .msg-action-btn:not(.msg-tts-btn):not(.msg-style-btn) {' in css, (
+        "chat.css must disable every .msg-action-btn while busy, the read-aloud controls excepted"
     )
     assert ":not(.msg-copy-btn)" not in css, (
         "the busy rule must not exempt the copy button — copy is idle-only"

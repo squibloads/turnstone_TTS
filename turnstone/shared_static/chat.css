@@ -2524,8 +2524,9 @@
    refuse independently, since pointer-events cannot stop a keyboard
    activation.  The read-aloud button is exempt: its reply is already
    finished, and it is the only control that stops a clip that is
-   playing while a new turn runs. */
-[data-busy="true"] .msg-action-btn:not(.msg-tts-btn) {
+   playing while a new turn runs.  The speaking-style picker beside it
+   stays usable with it. */
+[data-busy="true"] .msg-action-btn:not(.msg-tts-btn):not(.msg-style-btn) {
   opacity: 0.3;
   pointer-events: none;
   cursor: not-allowed;

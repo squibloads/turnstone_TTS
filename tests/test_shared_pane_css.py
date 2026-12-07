@@ -130,3 +130,6 @@ def test_busy_gate_leaves_the_read_aloud_button_clickable() -> None:
     assert gates, "the busy gate on message action buttons is gone"
     for selector in gates:
         assert ":not(.msg-tts-btn)" in selector, selector
+        # The speaking-style picker sits beside the speaker and sets how the
+        # next clip is read, so it stays usable with it.
+        assert ":not(.msg-style-btn)" in selector, selector
