@@ -54,10 +54,6 @@ const _MIME_CANDIDATES = [
 // around the threshold during speech from starting the silence clock, and it
 // is the same 0.15 the setting's help text names.
 const _VAD_FLOOR_GAP = 0.15;
-// How often continuing speech is reported to onSpeech.  The detector hands
-// over about thirty frames a second; a listener only needs to know that the
-// speech has not stopped, and once a second tells it that.
-const _SPEECH_REPORT_MS = 1000;
 
 // The settings route always sends all three fields.  These are the last-resort
 // fallbacks for a degraded page (an older server, a failed probe) and match
@@ -219,13 +215,13 @@ export function loadVad() {
 //              "idle" on every change; a repeated state is not re-announced
 //              and construction is not a change (the controller starts idle).
 //   onSpeech   optional () => void; the voice detector hears speech in the
-//              live recording.  Called when speech starts and then about once
-//              a second while it goes on, and only with auto-stop on (there is
-//              no detector otherwise).  Sound under the detector's speech
-//              threshold is never reported, even where it keeps the clip from
-//              ending.  The clip itself ends later, after the speech and a run
-//              of silence, so this is the only early sign that someone is
-//              talking.
+//              live recording.  Called for every frame the detector calls
+//              speech, many times a second while someone talks, and only with
+//              auto-stop on (there is no detector otherwise).  Sound under the
+//              detector's speech threshold is never reported, even where it
+//              keeps the clip from ending.  The clip itself ends later, after
+//              the speech and a run of silence, so this is the only early sign
+//              that someone is talking.
 //   onStream   optional (stream | null) => void; the live microphone stream
 //              once capture has started, and null when it is released.  Only
 //              the page's analyser reads it, never the destination, so the
@@ -418,7 +414,6 @@ export function createMicController(opts) {
             return null;
           }
           vadState = null;
-          let reportedAt = null; // when opts.onSpeech was last called
           return vad.watch(s, (prob) => {
             if (vadToken !== token) return;
             const now = Date.now();
@@ -427,20 +422,17 @@ export function createMicController(opts) {
               silenceMs: cfg.silence_ms,
             });
             vadState = step.state;
-            // Reported at the start of speech and then on a slow beat while
-            // frames keep reaching the threshold, so a listener can tell
-            // speech that is still going on from one sound followed by noise
-            // the detector does not call speech: that reports once and then
-            // nothing, however long it keeps the clip open.
+            // Every frame the detector calls speech is reported.  A listener
+            // that counts from the last speech heard needs each one: on a
+            // slower beat, a count as short as the beat ran out between two
+            // reports in the middle of a sentence.  One sound followed by
+            // noise the detector does not call speech reports once and then
+            // nothing, however long the noise keeps the clip open.
             if (
               step.speech &&
               recording &&
-              typeof opts.onSpeech === "function" &&
-              (step.action === "start" ||
-                reportedAt === null ||
-                now - reportedAt >= _SPEECH_REPORT_MS)
+              typeof opts.onSpeech === "function"
             ) {
-              reportedAt = now;
               opts.onSpeech();
             }
             if (step.action === "stop" && recording) stop();

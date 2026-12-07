@@ -1177,8 +1177,10 @@ listen again.
 
 Only open-mic time counts. Speech restarts the clock, and the time spent
 waiting for a reply or playing one does not count, so a long job never mutes
-the mic out from under the next turn. `0` never turns the mic off. With
-auto-stop off there is no mute switch, so this has no effect.
+the mic out from under the next turn. A clip still open when the mic turns off
+is discarded, not sent: steady room noise can hold one open long after you
+stop talking. `0` never turns the mic off. With auto-stop off there is no mute
+switch, so this has no effect.
 
 ### Half-duplex
 

@@ -258,12 +258,11 @@ console.log(JSON.stringify([start, more, band, quiet, before].map((r) => r.speec
     assert out == [True, True, False, False, False]
 
 
-def test_the_detector_reports_speech_when_it_starts_and_while_it_goes_on() -> None:
+def test_the_detector_reports_every_frame_of_speech() -> None:
     """Voice mode restarts its idle countdown on speech, and the clip itself
-    ends only after the speech and a run of silence.  So the mic reports the
-    detector's onset at once and then about once a second while frames keep
-    reaching the threshold: often enough to carry a long sentence past the
-    countdown, without a call for every frame."""
+    ends only after the speech and a run of silence.  So the mic reports each
+    frame the detector calls speech, from the first one on, and nothing for
+    the frames between them that it does not."""
     out = _run(
         _VAD_FAKE
         + """
@@ -282,17 +281,57 @@ m.button.click(); await tick();
 frames[0](0.05);                        // quiet: nothing to report
 const quiet = heard.length;
 now = 1200; frames[0](0.90);            // speech starts: reported at once
-now = 1300; frames[0](0.95);            // still talking, well inside the second
-now = 1400; frames[0](0.05);            // a short dip inside it
+now = 1300; frames[0](0.95);            // still talking
+now = 1400; frames[0](0.05);            // a short dip: not speech, not reported
 now = 1500; frames[0](0.90);
-now = 2199; frames[0](0.90);            // 999 ms since the report
-now = 2200; frames[0](0.90);            // a full second: reported again
-now = 2300; frames[0](0.90);
-now = 3300; frames[0](0.90);            // and again
+now = 2199; frames[0](0.90);
+now = 2200; frames[0](0.90);
+now = 3300; frames[0](0.90);
 console.log(JSON.stringify({ quiet, heard, recording: m.isRecording() }));
 """
     )
-    assert out == {"quiet": 0, "heard": [1200, 2200, 3300], "recording": True}
+    assert out == {
+        "quiet": 0,
+        "heard": [1200, 1300, 1500, 2199, 2200, 3300],
+        "recording": True,
+    }
+
+
+def test_a_one_second_countdown_never_runs_out_while_someone_is_talking() -> None:
+    """audio.voice_idle_mute_seconds may be as low as one second.  The mic
+    once reported continuing speech only once a second, so a countdown that
+    short ran out between two reports in the middle of a sentence and the
+    sentence was discarded; a longer one muted up to a second early.  Here a
+    listener restarts a one-second count on every report, as voice mode does,
+    and steady speech must never let it reach zero."""
+    out = _run(
+        _VAD_FAKE
+        + """
+let now = 1000;
+Date.now = () => now;
+let deadline = null;
+let ranOut = 0;
+let reports = 0;
+let sent = 0;
+const composer = makeComposer();
+const m = createMicController({
+  composer, base: "", wsId: "w",
+  sttConfig: { auto_stop: true, silence_ms: 900, vad_threshold: 0.5 },
+  loadVad: async () => vad,
+  onSpeech: () => { reports++; deadline = now + 1000; },
+});
+m.setAvailable(true);
+m.button.click(); await tick();
+for (now = 1200; now <= 6200; now += 33) {      // about thirty frames a second
+  // A timer due at `deadline` fires before a frame that arrives at or after it.
+  if (deadline !== null && now >= deadline) ranOut++;
+  frames[0](0.90);
+  sent++;
+}
+console.log(JSON.stringify({ ranOut, everyFrame: reports === sent, sent }));
+"""
+    )
+    assert out == {"ranOut": 0, "everyFrame": True, "sent": 152}
 
 
 def test_noise_under_the_speech_threshold_is_never_reported_as_speech() -> None:
