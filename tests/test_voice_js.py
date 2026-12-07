@@ -372,45 +372,104 @@ assert.equal(box.checked, true, "saved: stays flipped");
 def test_a_toggle_whose_save_outcome_is_unknown_asks_the_server() -> None:
     """A server error, an answer that cannot be read and a dropped connection do
     not say the save was refused: the value may be stored (the route writes it
-    before it publishes the change).  The box is not flipped back on a guess;
-    the page loads what the server holds."""
+    before it publishes the change).  The box is not flipped back on a guess; it
+    takes the value the server holds."""
     _run(
-        _source("function _saveVoiceToggle(box) {", "function saveVoiceSetting(key, value) {"),
+        _source(
+            "function _saveVoiceToggle(box) {",
+            "function _syncVoiceToggle(box, key) {",
+            "function saveVoiceSetting(key, value) {",
+        ),
         """
-let answer;
-const authFetch = () => answer();
+let put;
+let stored;
+const reads = [];
+const authFetch = (url, init) => {
+  if (init && init.method === "PUT") return put();
+  reads.push(url);
+  return Promise.resolve({ok: true, json: () => Promise.resolve({settings: [
+    {key: "audio.tts_enabled", value: true},
+    {key: "audio.tts_normalize", value: stored},
+  ]})});
+};
 const toasts = [];
 const showToast = (text) => toasts.push(text);
 let reloads = 0;
 const loadVoiceSettings = () => { reloads++; };
 const box = {checked: true, getAttribute: () => "audio.tts_normalize"};
 
-answer = () => Promise.resolve({ok: false, status: 500, json: () => Promise.reject(new SyntaxError("not JSON"))});
+put = () => Promise.resolve({ok: false, status: 500, json: () => Promise.reject(new SyntaxError("not JSON"))});
+stored = true;
 await _saveVoiceToggle(box);
-assert.equal(box.checked, true, "a server error with no readable body: not flipped back");
-assert.equal(reloads, 1, "the page asks the server what is stored");
+assert.equal(box.checked, true, "the write landed: the box keeps the new value");
+assert.deepEqual(reads, ["/v1/api/admin/settings"], "the page asks the server what is stored");
 assert.deepEqual(toasts, ["Error: HTTP 500"]);
 
-answer = () => Promise.resolve({ok: false, status: 502, json: () => Promise.resolve({error: "bad gateway"})});
+put = () => Promise.resolve({ok: false, status: 502, json: () => Promise.resolve({error: "bad gateway"})});
+stored = false;
 await _saveVoiceToggle(box);
-assert.equal(box.checked, true, "a server error that names itself is still not a refusal");
-assert.equal(reloads, 2);
+assert.equal(box.checked, false, "the write did not land: the box shows what is stored");
+assert.equal(reads.length, 2, "a server error that names itself is still not a refusal");
 
-answer = () => Promise.reject(new Error("network down"));
+box.checked = true;
+put = () => Promise.reject(new Error("network down"));
 await _saveVoiceToggle(box);
-assert.equal(box.checked, true, "no answer at all");
-assert.equal(reloads, 3);
+assert.equal(box.checked, false, "no answer to the save: the stored value again");
+assert.equal(reads.length, 3);
 
-answer = () => Promise.resolve({ok: false, status: 400, json: () => Promise.resolve({error: "no"})});
+box.checked = true;
+put = () => Promise.resolve({ok: false, status: 400, json: () => Promise.resolve({error: "no"})});
 await _saveVoiceToggle(box);
 assert.equal(box.checked, false, "a refusal still goes back");
-assert.equal(reloads, 3, "and needs no reload");
+assert.equal(reads.length, 3, "and needs no read");
+assert.equal(reloads, 0, "the tab is never redrawn, so text typed in another editor is kept");
+""",
+    )
+
+
+def test_an_unknown_toggle_outcome_leaves_the_tab_alone_when_the_server_cannot_be_asked() -> None:
+    """The commonest unknown outcome is a dropped connection, and then the read
+    fails as well.  Reloading the tab at that point replaced every editor on it
+    with a load error.  Nothing is known, so the box stays as the user left it,
+    and so does the rest of the tab."""
+    _run(
+        _source(
+            "function _saveVoiceToggle(box) {",
+            "function _syncVoiceToggle(box, key) {",
+            "function saveVoiceSetting(key, value) {",
+        ),
+        """
+let read;
+const authFetch = (url, init) =>
+  init && init.method === "PUT" ? Promise.reject(new Error("network down")) : read();
+const toasts = [];
+const showToast = (text) => toasts.push(text);
+let reloads = 0;
+const loadVoiceSettings = () => { reloads++; };
+const box = {checked: true, getAttribute: () => "audio.tts_normalize"};
+const answers = [
+  () => Promise.reject(new Error("network down")),
+  () => Promise.resolve({ok: false, status: 503, json: () => Promise.resolve({error: "busy"})}),
+  () => Promise.resolve({ok: true, json: () => Promise.reject(new SyntaxError("not JSON"))}),
+  () => Promise.resolve({ok: true, json: () => Promise.resolve({})}),
+  () => Promise.resolve({ok: true, json: () => Promise.resolve({settings: [{key: "audio.tts_enabled", value: false}]})}),
+  () => Promise.resolve({ok: true, json: () => Promise.resolve({settings: [{key: "audio.tts_normalize", value: "false"}]})}),
+  () => Promise.resolve({ok: true, json: () => Promise.resolve({settings: [{key: "audio.tts_normalize", value: null}]})}),
+];
+for (const answer of answers) {
+  read = answer;
+  await _saveVoiceToggle(box);
+  assert.equal(box.checked, true, "no stored value was read, so the box is not moved");
+}
+assert.equal(reloads, 0, "the tab is not reloaded into an error");
+assert.equal(toasts.length, answers.length, "only the failed save is announced");
+assert.ok(toasts.every((t) => t === "Error: network down"));
 """,
     )
 
 
 def test_an_unknown_save_outcome_keeps_a_typed_value() -> None:
-    """Only the toggle reloads on an unknown outcome.  A text editor keeps what
+    """No save reloads the tab on an unknown outcome.  A text editor keeps what
     was typed: loading the stored value over it would drop the edit whenever the
     save had not landed."""
     _run(
