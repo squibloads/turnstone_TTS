@@ -22451,8 +22451,8 @@ class ChatSession:
         The flag is a hint the model writes; the turn has to have named at
         least *count* agents of its own accord or the normal cap applies.  A
         mismatch is not an error — a batch that fits the normal cap still
-        runs — but a denied one gets the confirmation prompt from
-        :meth:`_voice_spawn_denial`.
+        runs — and a denied one is told by :meth:`_voice_spawn_refusal` what
+        the turn can still start.
         """
         return bool(flag) and self._voice_named_agent_count >= count
 
@@ -22500,86 +22500,90 @@ class ChatSession:
         return value.strip() if isinstance(value, str) else ""
 
     @staticmethod
-    def _voice_spawn_denial(cap: int, *, flagged: bool = False, reach: int | None = None) -> str:
-        """Model-readable refusal for a voice spawn over the turn budget.
-
-        Only a call that set ``user_requested_count`` is told to ask for a
-        number: without the flag there is no number for the user to confirm,
-        and the base ask is simply whether to start another.
-
-        The count is only ever taken from the user's own words directly before
-        "agents" (:func:`_voice_explicit_agent_count`), and a spoken "yes" or
-        "four" has none.  The flagged refusal says so, or the retry after such
-        a reply is refused again with the same text.
-
-        *reach* is the most a named count can buy
-        (:meth:`_voice_spawn_reach`).  At that point one more agent is not
-        something the user can ask for by number, so the flagged refusal does
-        not suggest it: the reply would be refused with these same words.
-        """
-        if cap <= 0:
-            return "Voice mode is set to start no agents."
-        noun = "agent" if cap == 1 else "agents"
-        if not flagged:
-            return (
-                f"Voice mode starts at most {cap} {noun} per turn. "
-                "Ask the user before starting another."
-            )
-        if reach is not None and cap + 1 > reach:
-            return (
-                f"Voice mode starts at most {cap} {noun} per turn, even when the "
-                "user names a larger number. Ask the user before starting another."
-            )
-        return (
-            f"Voice mode starts at most {cap} {noun} per turn. "
-            "Ask the user to confirm the number. It only counts when they say "
-            f'it with the word agents, for example "{cap + 1} agents"; when they '
-            "do, call spawn_workstream once with user_requested_count."
-        )
-
-    @staticmethod
-    def _voice_batch_spawn_denial(
-        count: int, cap: int, *, flagged: bool = False, reach: int | None = None
+    def _voice_spawn_refusal(
+        count: int,
+        *,
+        batch: bool,
+        flagged: bool,
+        base: int,
+        turn_cap: int,
+        reach: int,
+        started: int,
     ) -> str:
-        """Refusal for a whole batch — partial spawns would split one request
-        into children the user never got to approve as a set.
+        """Model-readable refusal for a voice spawn the turn's budget does not cover.
 
-        A batch larger than *reach* (:meth:`_voice_spawn_reach`) cannot start
-        whatever the user says, so its refusal names the most a turn can start
-        instead of asking them to repeat the number.
+        The refusal is the model's only account of the budget, and it does
+        what the refusal says.  So the text is built from the state the guard
+        decided on, and every number in it is one the guard would honour: what
+        this turn can start (*turn_cap*: the normal cap *base*, or the count
+        the user named once the ceiling has clipped it), what it has
+        *started*, and what a call could still start now.  A refusal that
+        only stated the cap sent the model back to the user for a number they
+        had just said, or for a go-ahead that the same batch would be refused
+        after.
+
+        ``user_requested_count`` is model-authored, so what still starts now
+        can depend on it: the count the user named only widens a call that
+        sets the flag.  Whatever *turn_cap* holds above *base* is therefore
+        room for a flagged call alone, and the refusal says so.
+
+        A count is only ever taken from the user's own words directly before
+        "agents" (:func:`_voice_explicit_agent_count`), and a spoken "yes" or
+        "four" has none.  A refused batch names its number by its size, so it
+        is told what the user has to say for a turn to hold it.  One more
+        agent has no number: the user's go-ahead opens a new turn, and only a
+        call that set the flag is told what a wider turn takes, because the
+        model thought it had one.
+
+        *reach* is the most any turn can start (:meth:`_voice_spawn_reach`).
+        Nothing above it is ever suggested: the user would say the number and
+        the call would be refused again.
+
+        A batch is refused whole.  Starting part of it would split one
+        request into children the user never got to approve as a set.
         """
-        if cap <= 0:
-            return "Voice mode is set to start no agents; this batch was not started."
-        noun = "agent" if cap == 1 else "agents"
-        if not flagged:
-            return (
-                f"Voice mode starts at most {cap} {noun} per turn; this batch would "
-                f"start {count}, so the whole batch was not started. Ask the user "
-                "before starting another."
-            )
-        if reach is not None and count > reach:
-            if cap < reach:
-                return (
-                    f"Voice mode starts at most {cap} {noun} per turn, or {reach} when "
-                    f"the user names that many; this batch would start {count}, so the "
-                    f"whole batch was not started. Tell the user the most is {reach}. A "
-                    "number only counts when they say it with the word agents, for "
-                    f'example "{reach} agents"; when they do, call spawn_batch once with '
-                    f"user_requested_count and at most {reach} children."
+        if base <= 0:
+            if batch:
+                return "Voice mode is set to start no agents; this batch was not started."
+            return "Voice mode is set to start no agents."
+        plain_room = max(0, base - started)
+        room = max(plain_room, turn_cap - started)
+        noun = "agent" if turn_cap == 1 else "agents"
+        head = f"Voice mode can start at most {turn_cap} {noun} this turn"
+        if started > 0:
+            head += f" and has already started {started}"
+        if batch:
+            head += f"; this batch would start {count}, so the whole batch was not started."
+        else:
+            head += "."
+        parts = [head]
+        if room > 0:
+            flag = ", in a call that sets user_requested_count" if room > plain_room else ""
+            parts.append(f"At most {room} can start now{flag}.")
+        elif batch:
+            parts.append("Nothing more can start this turn; ask the user before starting more.")
+        else:
+            parts.append("Ask the user before starting another.")
+        if batch and count > room:
+            want = min(count, reach)
+            if count > reach:
+                parts.append(f"The most one turn can start is {reach}.")
+            if want > turn_cap or (room == 0 and want > base):
+                parts.append(
+                    f"To start {want} in one turn the user has to say the number with "
+                    f'the word agents, for example "{want} agents"; then call '
+                    "spawn_batch once with user_requested_count."
                 )
-            return (
-                f"Voice mode starts at most {cap} {noun} per turn, even when the user "
-                f"names a larger number; this batch would start {count}, so the whole "
-                f"batch was not started. Tell the user the most is {reach}, and start "
-                "no more than that."
-            )
-        return (
-            f"Voice mode starts at most {cap} {noun} per turn; this batch would "
-            f"start {count}, so the whole batch was not started. Ask the user to "
-            "confirm the number. It only counts when they say it with the word "
-            f'agents, for example "{count} agents"; when they do, call spawn_batch '
-            "once with user_requested_count."
-        )
+        elif not batch and flagged and room == 0:
+            if turn_cap < reach:
+                parts.append(
+                    f"More than {turn_cap} in one turn needs the user to say the "
+                    f'number with the word agents, for example "{turn_cap + 1} agents", '
+                    "and a call that sets user_requested_count."
+                )
+            else:
+                parts.append("Naming a larger number does not raise that.")
+        return " ".join(parts)
 
     def _voice_spawn_denial_locked(
         self,
@@ -22590,13 +22594,20 @@ class ChatSession:
         flagged: bool = False,
     ) -> str:
         """Denial text for *count* spawns; caller holds ``_voice_spawn_lock``."""
-        cap = self._voice_spawn_cap(requested=requested)
-        if self._voice_spawns_this_turn + count <= cap:
+        started = self._voice_spawns_this_turn
+        if started + count <= self._voice_spawn_cap(requested=requested):
             return ""
-        reach = self._voice_spawn_reach()
-        if batch:
-            return self._voice_batch_spawn_denial(count, cap, flagged=flagged, reach=reach)
-        return self._voice_spawn_denial(cap, flagged=flagged, reach=reach)
+        return self._voice_spawn_refusal(
+            count,
+            batch=batch,
+            flagged=flagged,
+            base=self._voice_max_agents_per_turn(),
+            # What the turn holds for a call the user's words back: the count
+            # they named, clipped by the ceiling, or the normal cap.
+            turn_cap=self._voice_spawn_cap(requested=True),
+            reach=self._voice_spawn_reach(),
+            started=started,
+        )
 
     def _voice_spawn_peek(
         self,
