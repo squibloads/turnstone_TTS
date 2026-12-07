@@ -101,9 +101,7 @@ def _all_memories(engine: sa.Engine) -> dict[str, tuple[str, str, str, str]]:
 
 
 class TestMigration086:
-    def test_moves_voice_rows_to_global_and_leaves_other_scopes_alone(
-        self, tmp_path: Path
-    ) -> None:
+    def test_moves_voice_rows_to_global_and_leaves_other_scopes_alone(self, tmp_path: Path) -> None:
         db_path = tmp_path / "086-move.db"
         cfg = _alembic_cfg(db_path)
         command.upgrade(cfg, "dt_voice_reports")
