@@ -1009,6 +1009,17 @@
     if (input) input.disabled = !_canWrite();
   }
 
+  // Every switch in a table PUTs that table's whole list, built from the
+  // stored state.  A second flip before the first answer would send a list
+  // without the first change, and whichever PUT landed last would win.  So
+  // the table's switches wait for the save, and a redraw that lands while it
+  // is out (the tab shown again) keeps them waiting: its list may predate the
+  // write.
+  function _setSwitchesDisabled(root, selector, disabled) {
+    const toggles = root.querySelectorAll(selector);
+    for (let i = 0; i < toggles.length; i++) toggles[i].disabled = disabled;
+  }
+
   function _renderGroups(root) {
     const state = root._vc;
     const el = root.querySelector("#voice-cleanup-groups");
@@ -1017,6 +1028,7 @@
       el,
       groupsTableHtml(_groups(state), state.disabled, _canWrite()),
     );
+    if (state.groupsSaving) _setSwitchesDisabled(root, "[data-vc-group]", true);
   }
 
   function _renderRules(root) {
@@ -1033,6 +1045,9 @@
         limits,
       ),
     );
+    if (state.rulesSaving) {
+      _setSwitchesDisabled(root, "[data-vc-rule-toggle]", true);
+    }
     const count = root.querySelector("#voice-cleanup-rule-count");
     if (count) {
       count.textContent = state.rules.length + " of " + limits.max_rules;
@@ -1215,9 +1230,11 @@
     const id = input.getAttribute("data-vc-group");
     const wanted = input.checked;
     const next = toggleDisabled(state.disabled, id, wanted);
-    input.disabled = true;
+    state.groupsSaving = true;
+    _setSwitchesDisabled(root, "[data-vc-group]", true);
     putSetting(DISABLED_KEY, JSON.stringify(next))
       .then(function (data) {
+        state.groupsSaving = false;
         state.disabled = parseDisabled(
           data && typeof data.value === "string"
             ? data.value
@@ -1232,7 +1249,8 @@
       })
       .catch(function (err) {
         input.checked = !wanted;
-        input.disabled = false;
+        state.groupsSaving = false;
+        _setSwitchesDisabled(root, "[data-vc-group]", false);
         showToast("Error: " + (err.message || "Save failed"), "error");
       });
   }
@@ -1253,9 +1271,11 @@
       };
     });
     const value = serializeRules(next);
-    input.disabled = true;
+    state.rulesSaving = true;
+    _setSwitchesDisabled(root, "[data-vc-rule-toggle]", true);
     putSetting(RULES_KEY, value)
       .then(function (data) {
+        state.rulesSaving = false;
         state.rules = parseRules(
           data && typeof data.value === "string" ? data.value : value,
           _limits(state),
@@ -1267,7 +1287,8 @@
       })
       .catch(function (err) {
         input.checked = !wanted;
-        input.disabled = false;
+        state.rulesSaving = false;
+        _setSwitchesDisabled(root, "[data-vc-rule-toggle]", false);
         showToast("Error: " + (err.message || "Save failed"), "error");
       });
   }
@@ -1770,6 +1791,8 @@
       normalize: true,
       disabled: [],
       rules: [],
+      groupsSaving: false,
+      rulesSaving: false,
       justAddedIndex: -1,
       editingIndex: null,
       saveAttempted: false,
