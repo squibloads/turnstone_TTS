@@ -61,9 +61,10 @@ export function getVoiceRoles(base) {
 // /v1/api/tts/styles, fetched from the SAME transport base as the TTS POST:
 // a console pane proxies a node-hosted session, so its menu must come from
 // that node's settings, not the console's.  Memoized per base like the voice
-// roles — one probe per page load, no retry storm after a failure.  A failed
-// or unusable response resolves to null, and every caller treats that as
-// "no picker, no style" rather than an error.
+// roles.  Unlike them it keeps a failed answer too: this probe is read on
+// every play, so one per page load means a failing server is not asked again
+// for each clip.  A failed or unusable response resolves to null, and every
+// caller treats that as "no picker, no style" rather than an error.
 const _ttsStylesPromises = {};
 
 function _ttsConfig(base) {
