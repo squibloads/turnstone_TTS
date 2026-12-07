@@ -3184,6 +3184,9 @@ class _GenuineUserTurnPlan:
     content: str
     principal_id: str
     memory_pointer: str
+    # A voice coordinator's waiting agent reports, read while planning so the
+    # commit that offers them does no storage work under the generation lock.
+    voice_reports: tuple[dict[str, Any], ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -21581,7 +21584,28 @@ class ChatSession:
                 origin_generation=origin_generation,
                 allow_rerank=allow_rerank,
             ),
+            voice_reports=self._plan_voice_reports(),
         )
+
+    def _plan_voice_reports(self) -> tuple[dict[str, Any], ...]:
+        """Read a voice coordinator's waiting reports for the turn being planned.
+
+        The storage half of :meth:`_append_voice_report_note`.  It runs with
+        the other storage-backed planning, before the generation commit: that
+        commit holds the generation lock and may touch only in-memory state,
+        so a slow read there would hold up Stop and close.
+        """
+        if not self._voice_spawn_guard_active():
+            return ()
+        # ``get_storage`` auto-initializes SQLite; a read on a session with no
+        # host storage (CLI/tests) must not create a stray database file.
+        if not is_storage_initialized():
+            return ()
+        try:
+            return tuple(get_storage().list_voice_reports(self._ws_id, ("pending", "offered")))
+        except Exception:
+            log.warning("voice.report_offer_read_failed ws=%s", self._ws_id[:8], exc_info=True)
+            return ()
 
     def _append_genuine_user_turn(
         self,
@@ -21617,9 +21641,13 @@ class ChatSession:
                 plan.memory_pointer,
                 deferred_persistence=deferred_persistence,
             )
-        self._append_voice_report_note(deferred_persistence)
+        self._append_voice_report_note(plan.voice_reports, deferred_persistence)
 
-    def _append_voice_report_note(self, deferred_persistence: list[Callable[[], None]]) -> None:
+    def _append_voice_report_note(
+        self,
+        reports: tuple[dict[str, Any], ...],
+        deferred_persistence: list[Callable[[], None]],
+    ) -> None:
         """Offer finished agents' reports on a voice session's user turn.
 
         A voice coordinator has no ``wait_for_workstream`` (its call would
@@ -21638,23 +21666,15 @@ class ChatSession:
         are sanitised again here (the belt-and-braces rule every system-turn
         producer follows).
 
-        Pending reports are marked ``offered`` only AFTER the note is
-        admitted, so a crash in between re-offers them next turn rather than
+        Pending reports are marked ``offered`` only AFTER the note's row is
+        stored, so a crash in between re-offers them next turn rather than
         dropping them unmentioned.  Rows already ``offered`` keep being
         listed (the user may not have answered yet) but are never re-marked.
+
+        This runs inside the generation commit, so it touches no storage:
+        *reports* were read by :meth:`_plan_voice_reports`, and the mark is
+        queued behind the note's own deferred write.
         """
-        if not self._voice_spawn_guard_active():
-            return
-        # ``get_storage`` auto-initializes SQLite; a note on a session with
-        # no host storage (CLI/tests) must not create a stray database file.
-        if not is_storage_initialized():
-            return
-        try:
-            storage = get_storage()
-            reports = storage.list_voice_reports(self._ws_id, ("pending", "offered"))
-        except Exception:
-            log.warning("voice.report_offer_read_failed ws=%s", self._ws_id[:8], exc_info=True)
-            return
         if not reports:
             return
         # Pending first: a report the model just learned about must not be
@@ -21683,15 +21703,22 @@ class ChatSession:
             "\n".join(lines),
             deferred_persistence=deferred_persistence,
         )
-        for row in shown:
-            if row.get("state") != "pending":
-                continue
-            report_id = str(row.get("report_id") or "")
+        newly_offered = [
+            str(row.get("report_id") or "") for row in shown if row.get("state") == "pending"
+        ]
+        if newly_offered:
+            deferred_persistence.append(lambda: self._mark_voice_reports_offered(newly_offered))
+
+    def _mark_voice_reports_offered(self, report_ids: list[str]) -> None:
+        """Mark the reports a note just offered; a deferred write.
+
+        Best-effort: a failed mark re-offers the same report next turn (a
+        harmless duplicate) instead of failing the user turn.
+        """
+        for report_id in report_ids:
             try:
-                storage.update_voice_report_state(report_id, "offered")
+                get_storage().update_voice_report_state(report_id, "offered")
             except Exception:
-                # Best-effort: a failed mark re-offers the same report next
-                # turn (harmless duplicate) instead of failing the user turn.
                 log.warning(
                     "voice.report_offer_mark_failed ws=%s report=%s",
                     self._ws_id[:8],
