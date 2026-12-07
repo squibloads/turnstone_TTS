@@ -72,6 +72,10 @@ let _voiceMetaError = "";
 let _voiceProfiles = {};
 let _voiceProfileAlias = "";
 let _voiceProfilePending = 0;
+// Profile writes go out one at a time.  Each PUT carries the whole map, so two
+// in flight could be applied in either order and the older map could land
+// last.
+let _voiceProfileChain = Promise.resolve();
 
 // ---------------------------------------------------------------------------
 // Sub-section switcher
@@ -1096,28 +1100,36 @@ function _showVoiceProfileError(message) {
 // re-read happens once the last in-flight write lands: reloading per write
 // could land an older GET on top of a newer edit.
 function _saveVoiceProfiles() {
-  const payload = JSON.stringify(_voiceProfiles);
   _voiceProfilePending++;
-  authFetch("/v1/api/admin/settings/" + encodeURIComponent(VOICE_PROFILE_KEY), {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ value: payload }),
-  })
-    .then(function (r) {
-      if (!r.ok)
-        return r.json().then(function (d) {
-          throw new Error((d && d.error) || "Save failed");
-        });
-      return r.json();
-    })
-    .then(function () {
-      _voiceProfilePending--;
-      if (_voiceProfilePending === 0) loadVoiceSettings();
-    })
-    .catch(function (e) {
-      _voiceProfilePending--;
-      _showVoiceProfileError(e.message || "Save failed");
-    });
+  // The map is read when this write's turn comes, so a queued write sends the
+  // newest one.  Each link settles its own failure: a refused save must not
+  // stop the writes behind it.
+  _voiceProfileChain = _voiceProfileChain.then(function () {
+    const payload = JSON.stringify(_voiceProfiles);
+    return authFetch(
+      "/v1/api/admin/settings/" + encodeURIComponent(VOICE_PROFILE_KEY),
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ value: payload }),
+      },
+    )
+      .then(function (r) {
+        if (!r.ok)
+          return r.json().then(function (d) {
+            throw new Error((d && d.error) || "Save failed");
+          });
+        return r.json();
+      })
+      .then(function () {
+        _voiceProfilePending--;
+        if (_voiceProfilePending === 0) loadVoiceSettings();
+      })
+      .catch(function (e) {
+        _voiceProfilePending--;
+        _showVoiceProfileError(e.message || "Save failed");
+      });
+  });
 }
 
 function _copyVoiceProfile(from) {
