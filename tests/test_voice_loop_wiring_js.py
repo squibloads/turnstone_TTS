@@ -488,6 +488,45 @@ console.log(JSON.stringify({
     assert out["state"] == "off"
 
 
+def test_the_delta_that_starts_a_run_without_done_is_dropped_not_thrown() -> None:
+    """The stand-down for a run with no `done` cancels the stream it was just
+    handed.  The content delta that started the run has to stop there: fed into
+    the cleared handle it threw in the middle of rendering the reply."""
+    out = _run(
+        """
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+if (!voiceModeOn) _voiceToggle();                    // the user's click
+const made = [];
+ttsPlayer.stream = () => {
+  const r = {                                        // no done
+    pushed: [], cancelled: false,
+    push(text) { this.pushed.push(text); }, end() {}, cancel() { this.cancelled = true; },
+  };
+  made.push(r);
+  return r;
+};
+const wasOn = voiceModeOn;
+let threw = null;
+try { _feedTtsStream("Hello there."); } catch (e) { threw = String(e); }
+console.log(JSON.stringify({
+  wasOn, threw, mode: voiceModeOn, cleared: ttsStream === null,
+  runs: made.length, pushed: made.length ? made[0].pushed.length : -1,
+  cancelled: made.length ? made[0].cancelled : null,
+}));
+"""
+    )
+    assert out["wasOn"] is True
+    assert out["threw"] is None
+    assert out["mode"] is False  # stood down, as for any run that cannot report its end
+    assert out["cleared"] is True
+    assert out["runs"] == 1
+    assert out["pushed"] == 0
+    assert out["cancelled"] is True
+
+
 def test_a_stream_run_with_empty_heard_plays_the_finished_reply() -> None:
     """audio.tts_stream is off, so the stream run drops its text.  Voice mode
     must still speak: the settled reply goes through the speaker path."""
