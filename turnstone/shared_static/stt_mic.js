@@ -202,7 +202,11 @@ export function createMicController(opts) {
   let stream = null;
   let recording = false;
   let discard = false;
-  let aborted = false;
+  // The getUserMedia request still waiting for its answer, or null.  One token
+  // per request, not a shared flag: stop() cancels exactly the request it
+  // interrupts and start() refuses while one is waiting, so two grants are
+  // never both adopted (the first would stay live with nothing left to stop it).
+  let pending = null;
   let timer = null;
   let startMs = 0;
   let uploadAbort = null;
@@ -339,7 +343,7 @@ export function createMicController(opts) {
   // false hands it to the upload.  Also aborts a getUserMedia still in flight.
   function stop(discardClip) {
     discard = !!discardClip;
-    aborted = true;
+    pending = null;
     if (recorder && recorder.state !== "inactive") {
       try {
         recorder.stop();
@@ -446,7 +450,7 @@ export function createMicController(opts) {
   }
 
   function start() {
-    if (recording || destroyed || isBusy()) return;
+    if (recording || pending || destroyed || isBusy()) return;
     if (
       !navigator.mediaDevices ||
       !navigator.mediaDevices.getUserMedia ||
@@ -455,17 +459,21 @@ export function createMicController(opts) {
       showToast("Microphone capture is not supported in this browser", "error");
       return;
     }
-    // Synchronous abort latch: if teardown (reset / pane switch) runs while the
-    // permission prompt is open, the stream the promise later hands us must be
-    // stopped instead of going hot after teardown.
-    aborted = false;
+    // If teardown (reset / pane switch) runs while the permission prompt is
+    // open, the stream the promise later hands us must be stopped instead of
+    // going hot after teardown.  stop() clears `pending`, and a later start()
+    // puts its own token there, so a grant is adopted only by the request that
+    // is still current.
+    const request = {};
+    pending = request;
     navigator.mediaDevices
       .getUserMedia({ audio: true })
       .then((s) => {
-        if (aborted) {
+        if (pending !== request) {
           s.getTracks().forEach((t) => t.stop());
           return;
         }
+        pending = null;
         stream = s;
         let mimeType = "";
         for (let i = 0; i < _MIME_CANDIDATES.length; i++) {
@@ -507,6 +515,10 @@ export function createMicController(opts) {
         armAutoStop(s);
       })
       .catch(() => {
+        // A request that was cancelled and then replaced says nothing here:
+        // the newer request reports its own outcome.
+        if (pending && pending !== request) return;
+        pending = null;
         // Denied / hardware unavailable: leave a persistent disabled state with
         // guidance — a hot button reads as dead once the browser blocks re-prompts.
         teardownStream();

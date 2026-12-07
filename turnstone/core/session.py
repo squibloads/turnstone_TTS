@@ -3296,7 +3296,12 @@ class ChatSession:
         # not user turns and must not reopen the budget.  Sibling tool calls in
         # one assistant message execute on a thread pool, so a slot is reserved
         # before its spawn attempt and released if the child never starts.
+        # The epoch names the turn a slot was reserved in: a spawn can outlive
+        # its turn (a force-cancel abandons the tool thread, which keeps
+        # running), and its late release must not free a slot the next turn
+        # has taken.
         self._voice_spawns_this_turn: int = 0
+        self._voice_spawn_epoch: int = 0
         self._voice_spawn_lock = threading.Lock()
         # The session owns ONE immutable binding snapshot.  Registry-backed
         # construction resolves provider/client/model/config/generation under
@@ -22375,28 +22380,39 @@ class ChatSession:
         with self._voice_spawn_lock:
             return self._voice_spawn_denial_locked(count, batch=batch)
 
-    def _voice_reserve_spawns(self, count: int, *, batch: bool = False) -> str:
+    def _voice_reserve_spawns(self, count: int, *, batch: bool = False) -> tuple[str, int]:
         """Reserve *count* per-turn spawn slots, or return the denial text.
 
         The reservation happens before the spawn attempt so two sibling tool
         calls cannot both pass the same check on the parallel executor; the
         caller releases a slot when its child never starts, so the count ends
         up reflecting children that actually exist.
+
+        The second value is the budget epoch the slots were taken in, read
+        under the same lock; :meth:`_voice_release_spawns` wants it back.
         """
         with self._voice_spawn_lock:
             denial = self._voice_spawn_denial_locked(count, batch=batch)
             if not denial:
                 self._voice_spawns_this_turn += count
-            return denial
+            return denial, self._voice_spawn_epoch
 
     def _voice_reset_spawn_budget(self) -> None:
         """Reopen the per-turn budget at the start of a genuine USER turn."""
         with self._voice_spawn_lock:
             self._voice_spawns_this_turn = 0
+            self._voice_spawn_epoch += 1
 
-    def _voice_release_spawns(self, count: int) -> None:
-        """Give back reserved slots whose children never started."""
+    def _voice_release_spawns(self, count: int, epoch: int) -> None:
+        """Give back reserved slots whose children never started.
+
+        *epoch* is what the reservation returned.  A release from a turn that
+        is over is dropped: the count it would lower belongs to the turn that
+        reopened the budget.
+        """
         with self._voice_spawn_lock:
+            if epoch != self._voice_spawn_epoch:
+                return
             self._voice_spawns_this_turn = max(0, self._voice_spawns_this_turn - count)
 
     def _voice_spawn_failure(self, call_id: str, func_name: str, denial: str) -> tuple[str, str]:
@@ -22598,8 +22614,9 @@ class ChatSession:
         # message run concurrently; a slot whose child never starts goes back
         # below, so a failed spawn does not cost the turn an agent.
         voice = self._voice_spawn_guard_active()
+        spawn_epoch = 0
         if voice:
-            denial = self._voice_reserve_spawns(1)
+            denial, spawn_epoch = self._voice_reserve_spawns(1)
             if denial:
                 return self._voice_spawn_failure(call_id, "spawn_workstream", denial)
         stopped = self._tool_stop_check(item)
@@ -22618,13 +22635,13 @@ class ChatSession:
             )
         except Exception as e:
             if voice:
-                self._voice_release_spawns(1)
+                self._voice_release_spawns(1, spawn_epoch)
             msg = f"Error: spawn_workstream failed: {e}"
             self._report_tool_result(call_id, "spawn_workstream", msg, is_error=True)
             return call_id, msg
         if result.get("error"):
             if voice:
-                self._voice_release_spawns(1)
+                self._voice_release_spawns(1, spawn_epoch)
             msg = f"Error: {self._spawn_error(result)}"
             self._report_tool_result(call_id, "spawn_workstream", msg, is_error=True)
             return call_id, msg
@@ -22637,7 +22654,7 @@ class ChatSession:
         child_ws_id = str(result.get("ws_id") or "")
         if not child_ws_id:
             if voice:
-                self._voice_release_spawns(1)
+                self._voice_release_spawns(1, spawn_epoch)
             msg = (
                 "Error: spawn's reply carried no ws_id, so whether the child was created "
                 "is unknown; check with list_workstreams before retrying"
@@ -22647,7 +22664,7 @@ class ChatSession:
         if voice and result.get("initial_message_status") == "refused_closed":
             # Closed before it took its first message, so it never started any
             # work, and the reply tells the model to spawn it again.
-            self._voice_release_spawns(1)
+            self._voice_release_spawns(1, spawn_epoch)
         if stopped():
             # Audited as the console's cascade records its own cancels, as spawn_batch does.
             cancelled = self._cancel_child_created_after_stop(child_ws_id)
@@ -22843,14 +22860,15 @@ class ChatSession:
         # this turn sees the true count instead of the reservation.
         voice = self._voice_spawn_guard_active()
         planned = sum(1 for spec in children if "_error" not in spec)
+        spawn_epoch = 0
         if voice:
-            denial = self._voice_reserve_spawns(planned, batch=True)
+            denial, spawn_epoch = self._voice_reserve_spawns(planned, batch=True)
             if denial:
                 return self._voice_spawn_failure(call_id, "spawn_batch", denial)
 
         def _child_not_started() -> None:
             if voice:
-                self._voice_release_spawns(1)
+                self._voice_release_spawns(1, spawn_epoch)
 
         # Emit ``batch_started`` so the coordinator sidebar can show a
         # "spawning N children" indicator.  Mirrors wait_for_workstream's

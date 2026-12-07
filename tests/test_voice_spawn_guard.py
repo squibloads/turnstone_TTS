@@ -10,6 +10,7 @@ the tests build the session the same way the console factory does.
 from __future__ import annotations
 
 import json
+import threading
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -292,6 +293,70 @@ def test_voice_failed_child_releases_its_slot(monkeypatch):
 
     denied = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "three"}))
     assert "error" in denied
+
+
+def _spawn_that_fails_when_told(coord: MagicMock) -> tuple[threading.Event, threading.Event]:
+    """Make ``coord.spawn`` wait for the second event, then fail; the first
+    event says the request is out."""
+    sent = threading.Event()
+    answer = threading.Event()
+
+    def _spawn(**_kwargs):
+        sent.set()
+        assert answer.wait(5)
+        return {"error": "upstream unavailable", "status": 502}
+
+    coord.spawn.side_effect = _spawn
+    return sent, answer
+
+
+def _start_one_agent_in_a_new_turn(sess: ChatSession, coord: MagicMock) -> None:
+    _append_user_turn(sess)
+    coord.spawn.side_effect = None
+    coord.spawn.return_value = _spawn_result("child-new")
+    new = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "new turn"}, "call-2"))
+    assert "error" not in new
+    sess._exec_spawn_workstream(new)
+    assert sess._voice_spawns_this_turn == 1
+
+
+def test_voice_spawn_from_an_abandoned_turn_cannot_free_the_next_turns_slot(monkeypatch):
+    """A force-cancel abandons a tool thread whose spawn is still out, and the
+    next user turn reopens the budget.  When the old spawn then fails, its
+    release belongs to a turn that is over: it must not free the slot the new
+    turn has taken, or that turn could start one agent more than the cap."""
+    sess, coord, _ui = _make_session(monkeypatch, voice=True)
+    sent, answer = _spawn_that_fails_when_told(coord)
+    old = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "old turn"}))
+    worker = threading.Thread(target=sess._exec_spawn_workstream, args=(old,))
+    worker.start()
+    assert sent.wait(5)
+
+    _start_one_agent_in_a_new_turn(sess, coord)
+
+    answer.set()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert sess._voice_spawns_this_turn == 1
+    denied = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "extra"}, "call-3"))
+    assert "error" in denied
+
+
+def test_voice_batch_from_an_abandoned_turn_cannot_free_the_next_turns_slot(monkeypatch):
+    sess, coord, _ui = _make_session(monkeypatch, voice=True)
+    sent, answer = _spawn_that_fails_when_told(coord)
+    old = sess._prepare_tool(_tc("spawn_batch", {"children": [{"initial_message": "old turn"}]}))
+    assert "error" not in old
+    worker = threading.Thread(target=sess._exec_spawn_batch, args=(old,))
+    worker.start()
+    assert sent.wait(5)
+
+    _start_one_agent_in_a_new_turn(sess, coord)
+
+    answer.set()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert sess._voice_spawns_this_turn == 1
 
 
 def test_voice_batch_releases_slots_for_children_that_never_start(monkeypatch):

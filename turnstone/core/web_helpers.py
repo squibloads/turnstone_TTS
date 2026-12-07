@@ -883,9 +883,12 @@ async def text_to_speech_response(
             pronunciations = config_store.get("audio.tts_pronunciations") or ""
             dictionary = config_store.get("audio.voice_dictionary") or ""
             options = cleanup_options(config_store.get)
-        # Every rule is linear and the length cap bounds the work; a thread would
-        # not help (the regex holds the GIL).  All three parsers are tolerant, so
-        # a bad stored value never breaks read-aloud.
+        # The built-in rules are linear and the length cap bounds their work.  A
+        # custom regex rule is the exception: it is admin-authored Python ``re``
+        # with no time limit, and no cap bounds its backtracking (see the notes
+        # above compile_rewrite_rule).  A thread would not help (the regex holds
+        # the GIL).  All three parsers are tolerant, so a bad stored value never
+        # breaks read-aloud.
         text = normalize_for_speech(
             text,
             parse_pronunciations(pronunciations),

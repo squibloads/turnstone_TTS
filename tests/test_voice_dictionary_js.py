@@ -10,9 +10,10 @@ pure function and pinned here.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
-from tests._js_harness_helpers import node_skip, run_node_source
+from tests._js_harness_helpers import extract_braced, node_skip, run_node_source
 
 pytestmark = node_skip
 
@@ -646,6 +647,116 @@ assert.ok(!failed.includes("data-vd-term"));
 // A legacy call without the optional state renders exactly the old list.
 const legacy = VD.renderHtml([], 0, true);
 assert.ok(!legacy.includes("Built in"));
+"""
+    )
+
+
+# -- built-in switches wait for their save ----------------------------------
+#
+# A switch PUTs the whole off-list, built from the stored state, so every
+# switch waits for the answer.  The tab loader runs on every show; a load that
+# lands while the save is out redraws the switches, and they must still wait.
+
+_SWITCH_STUBS = """
+import assert from 'node:assert/strict';
+const TERMS_OFF_KEY = "audio.tts_builtin_terms_off";
+const toasts = [];
+const showToast = (text, kind) => toasts.push([text, kind || ""]);
+const puts = [];
+let pending = null;
+const putSetting = (key, value) => {
+  puts.push([key, value]);
+  return new Promise((resolve, reject) => { pending = {resolve, reject}; });
+};
+const nextTermsOff = (off, term, on) => (on ? off.filter((t) => t !== term) : off.concat([term]));
+const termsOffJson = (off) => JSON.stringify(off);
+const parseLegacyPronunciations = () => [];
+const renderHtml = () => "";
+const canWrite = () => true;
+const openShelf = () => {};
+const deleteEntry = () => {};
+const runImport = () => {};
+let loads = 0;
+const loadVoiceDictionary = () => { loads++; };
+const drain = async () => { for (let i = 0; i < 3; i++) await new Promise(setImmediate); };
+
+// A panel with two built-in switches.  A redraw swaps in two fresh, enabled
+// ones, which is what replacing the panel's markup does on the page.
+const fresh = () => ["JSON", "YAML"].map((term) => ({
+  checked: true,
+  disabled: false,
+  getAttribute: () => term,
+  addEventListener: () => {},
+}));
+const panel = {
+  inputs: fresh(),
+  querySelector: () => null,
+  querySelectorAll: (selector) => {
+    assert.equal(selector, "[data-vd-term]");
+    return panel.inputs;
+  },
+};
+const setSafeHtml = (target) => { target.inputs = fresh(); };
+const held = () => panel.inputs.map((input) => input.disabled);
+"""
+
+
+def _run_switches(body: str) -> None:
+    source = _DICTIONARY_JS.read_text(encoding="utf-8")
+    # The module's own state, as declared, so the slices below find it.
+    state = re.findall(r"^  let _\w+ = [^;\n]*;$", source, re.MULTILINE)
+    assert "  let _termsOff = [];" in state
+    parts = [
+        extract_braced(source, signature)
+        for signature in (
+            "function render() {",
+            "function saveBuiltinTerm(input) {",
+            "function setBuiltinSwitchesDisabled(disabled) {",
+        )
+    ]
+    result = run_node_source(
+        _SWITCH_STUBS + "\n".join(state + parts) + "\n_panel = panel;\n" + body
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_reload_during_a_built_in_save_keeps_the_switches_waiting() -> None:
+    _run_switches(
+        """
+render();
+const flipped = panel.inputs[0];
+flipped.checked = false;
+saveBuiltinTerm(flipped);
+assert.deepEqual(puts, [["audio.tts_builtin_terms_off", '["JSON"]']]);
+assert.deepEqual(held(), [true, true]);
+
+// The tab is shown again: its load lands while the save is still out.
+render();
+assert.deepEqual(held(), [true, true], "a redraw during the save handed the switches back");
+
+pending.resolve({});
+await drain();
+assert.equal(loads, 1, "the save re-reads the stored list");
+render(); // that reload lands
+assert.deepEqual(held(), [false, false]);
+"""
+    )
+
+
+def test_a_refused_built_in_save_hands_the_switches_back() -> None:
+    _run_switches(
+        """
+render();
+const flipped = panel.inputs[1];
+flipped.checked = false;
+saveBuiltinTerm(flipped);
+pending.reject(new Error("nope"));
+await drain();
+assert.equal(flipped.checked, true, "the stored list did not change");
+assert.deepEqual(held(), [false, false]);
+assert.deepEqual(toasts, [["Error: nope", "error"]]);
+render();
+assert.deepEqual(held(), [false, false]);
 """
     )
 
