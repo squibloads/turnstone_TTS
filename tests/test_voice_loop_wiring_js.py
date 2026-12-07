@@ -746,13 +746,10 @@ console.log(JSON.stringify({ first, afterRender: ttsLog.plays.length, awaiting: 
 
 
 def _voice_on() -> str:
-    return (
-        """
+    return """
 personaRows = [{ ws_id: "coord-1", persona: "voice" }];
 _applyVoiceRoles({ stt: true, tts: true });
-"""
-        + _settle()
-    )
+""" + _settle()
 
 
 def test_the_mic_button_mutes_and_unmutes_without_leaving_voice_mode() -> None:
