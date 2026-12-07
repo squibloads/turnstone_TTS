@@ -2132,11 +2132,19 @@ def _voice_explicit_agent_count(message: str) -> int:
     :data:`_VOICE_COUNT_CUE_SPAN` tokens of "agent(s)" or "each".  Spoken
     words stop at ten because ``spawn_batch`` cannot start more than ten
     children in one call.
+
+    Only a run of one or two digits is read as a number.  A longer run cannot
+    name a count up to ten, and ``int()`` raises on a decimal string past the
+    interpreter's digit limit (4300 by default), which a pasted number in the
+    user's own message would reach.
     """
     tokens = re.findall(r"[a-z]+|\d+", message.lower())
     best = 0
     for idx, token in enumerate(tokens):
-        value = int(token) if token.isdigit() else _VOICE_COUNT_WORDS.get(token, 0)
+        if token.isdigit():
+            value = int(token) if len(token) <= 2 else 0
+        else:
+            value = _VOICE_COUNT_WORDS.get(token, 0)
         if not 1 <= value <= 10:
             continue
         nearby = tokens[max(0, idx - _VOICE_COUNT_CUE_SPAN) : idx + _VOICE_COUNT_CUE_SPAN + 1]

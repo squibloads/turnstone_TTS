@@ -588,6 +588,27 @@ def test_voice_explicit_agent_count(message: str, expected: int) -> None:
     assert _voice_explicit_agent_count(message) == expected
 
 
+@pytest.mark.parametrize("digits", [3, 20, 4300, 4301, 50_000])
+def test_a_long_digit_run_is_not_a_count_and_cannot_raise(digits: int) -> None:
+    """``int()`` refuses a decimal string past the interpreter's digit limit
+    (4300 by default), and the message is the user's own text: a pasted
+    number must read as "no count", never as an exception."""
+    assert _voice_explicit_agent_count("9" * digits + " agents") == 0
+    assert _voice_explicit_agent_count("start " + "0" * digits + "4 agents") == 0
+
+
+def test_a_pasted_number_does_not_break_a_flagged_spawn(monkeypatch):
+    """The guard reads the latest user turn when a spawn carries the flag.  A
+    huge number in that turn falls back to the normal cap."""
+    sess, coord, _ui = _make_session(monkeypatch, voice=True)
+    _append_user_turn(sess, "what is " + "7" * 5000 + " agents")
+
+    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+
+    assert "at most 1 agent" in batch["error"]
+    assert coord.spawn.call_count == 0
+
+
 def test_voice_explicit_four_agent_batch_is_allowed(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
