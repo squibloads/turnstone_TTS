@@ -43,8 +43,10 @@
 //  the mic open and nothing heard, through the same switch, then calls
 //  onIdleMute().  A forgotten session is otherwise a live microphone that
 //  will hear the next thing said in the room and send it as an instruction.
-//  Only time the mic is actually open counts: detected speech restarts it,
-//  and thinking, speaking or a mic still waiting on a busy turn do not count.
+//  Only time the mic is actually open counts, and thinking, speaking or a mic
+//  still waiting on a busy turn do not.  Speech restarts it: onSpeech() (the
+//  mic's detector heard someone start talking) holds the count, and the
+//  listening entry after that clip starts it again.
 //  setTimer/clearTimer default to setTimeout/clearTimeout (injected in tests).
 // ===========================================================================
 
@@ -307,6 +309,16 @@ export function createVoiceLoop(opts) {
     enterListening();
   }
 
+  // The detector heard speech start in the open mic.  The clip ends only after
+  // the speech and a run of silence, so without this the countdown would run
+  // through the sentence and discard it at the deadline.  The count is held,
+  // not restarted: the clip's own end is what leads back to a listening entry,
+  // and that entry arms it again.
+  function onSpeech() {
+    if (state !== "listening" || muted || micPending) return;
+    clearIdle();
+  }
+
   function onMicState(next) {
     if (state === "off") return;
     if (muted) return;
@@ -335,6 +347,8 @@ export function createVoiceLoop(opts) {
     onPlaybackDone,
     // Additive bridge for the mic's onState; see the header.
     onMicState,
+    // Additive bridge for the mic's onSpeech; see idleMuteMs in the header.
+    onSpeech,
     setMuted,
     get state() {
       return state;

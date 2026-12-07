@@ -243,6 +243,37 @@ console.log(JSON.stringify({
     assert out["announce"][-1] == "Transcript added to message."
 
 
+def test_the_detector_reports_the_start_of_speech_once_per_utterance() -> None:
+    """Voice mode holds its idle countdown while someone is speaking, and the
+    clip itself ends only after the speech and a run of silence.  So the mic
+    reports the detector's onset, once, not every loud frame."""
+    out = _run(
+        _VAD_FAKE
+        + """
+let now = 1000;
+Date.now = () => now;
+const heard = [];
+const composer = makeComposer();
+const m = createMicController({
+  composer, base: "", wsId: "w",
+  sttConfig: { auto_stop: true, silence_ms: 900, vad_threshold: 0.5 },
+  loadVad: async () => vad,
+  onSpeech: () => heard.push(now),
+});
+m.setAvailable(true);
+m.button.click(); await tick();
+frames[0](0.05);                        // quiet: nothing to report
+const quiet = heard.length;
+now = 1200; frames[0](0.90);            // speech starts
+now = 1300; frames[0](0.95);            // still the same utterance
+now = 1400; frames[0](0.05);            // a short dip inside it
+now = 1500; frames[0](0.90);
+console.log(JSON.stringify({ quiet, heard, recording: m.isRecording() }));
+"""
+    )
+    assert out == {"quiet": 0, "heard": [1200], "recording": True}
+
+
 def test_the_setting_off_leaves_click_to_stop_untouched_and_never_loads_the_detector() -> None:
     out = _run(
         _VAD_FAKE

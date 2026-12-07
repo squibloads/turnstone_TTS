@@ -76,13 +76,64 @@ console.log(JSON.stringify({ armed, muted: loop.muted, state: loop.state,
     assert out["live"] == 0
 
 
-def test_speech_restarts_the_count() -> None:
+def test_speech_in_progress_holds_the_count() -> None:
+    """The detector reports the start of speech well before the clip ends (the
+    clip ends only after the speech and a run of silence).  Someone who starts
+    talking near the deadline must not have the sentence discarded."""
     out = _run(
         """
 const loop = makeLoop(60000);
 loop.enable();
 const first = live()[0];
-loop.onMicState("transcribing");          // speech detected: the clip is uploading
+loop.onSpeech();                          // the detector heard speech start
+const held = live().length;
+first.fn();                               // a callback that was already queued
+const stale = { muted: loop.muted, stops: calls.filter((c) => c === "stop").length };
+loop.onMicState("transcribing");          // the utterance ended: the clip uploads
+loop.onMicState("idle");                  // discarded clip: back to listening
+console.log(JSON.stringify({ firstCleared: first.cleared, held, stale,
+  rearmed: live().length, muted: loop.muted }));
+"""
+    )
+    assert out == {
+        "firstCleared": True,
+        "held": 0,
+        "stale": {"muted": False, "stops": 0},
+        "rearmed": 1,
+        "muted": False,
+    }
+
+
+def test_speech_heard_outside_the_open_mic_window_changes_nothing() -> None:
+    out = _run(
+        """
+const loop = makeLoop(60000);
+loop.onSpeech();                          // voice mode is off
+const off = { state: loop.state, live: live().length };
+loop.enable();
+loop.setMuted(true);
+loop.onSpeech();                          // muted: the mic is shut
+const mutedNow = { muted: loop.muted, live: live().length };
+loop.setMuted(false);
+loop.onTranscript("what is the status");  // -> thinking: the mic is shut
+loop.onSpeech();
+console.log(JSON.stringify({ off, mutedNow, thinking: { state: loop.state, live: live().length } }));
+"""
+    )
+    assert out == {
+        "off": {"state": "off", "live": 0},
+        "mutedNow": {"muted": True, "live": 0},
+        "thinking": {"state": "thinking", "live": 0},
+    }
+
+
+def test_the_end_of_a_clip_restarts_the_count() -> None:
+    out = _run(
+        """
+const loop = makeLoop(60000);
+loop.enable();
+const first = live()[0];
+loop.onMicState("transcribing");          // the utterance ended: the clip uploads
 const duringClip = live().length;
 loop.onMicState("idle");                  // discarded clip: back to listening
 console.log(JSON.stringify({ firstCleared: first.cleared, duringClip,

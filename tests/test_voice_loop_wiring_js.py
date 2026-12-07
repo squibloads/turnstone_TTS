@@ -1100,6 +1100,20 @@ console.log(JSON.stringify({ armed, muted: voiceLoop.muted, mode: voiceModeOn,
     assert "press the mic" in out["status"].lower()
 
 
+def test_the_start_of_speech_reaches_the_loop_and_holds_the_idle_mute() -> None:
+    out = _run(
+        _voice_on()
+        + """
+const before = loopTimers.filter((t) => !t.cleared).length;
+const hook = typeof mic.opts.onSpeech;
+if (hook === "function") mic.opts.onSpeech();
+console.log(JSON.stringify({ before, hook,
+  after: loopTimers.filter((t) => !t.cleared).length, muted: voiceLoop.muted }));
+"""
+    )
+    assert out == {"before": 1, "hook": "function", "after": 0, "muted": False}
+
+
 def test_the_idle_mute_is_not_armed_without_auto_stop() -> None:
     """Without auto-stop there is no voice detector and no mute switch: the
     recording runs until the user presses the mic.  A countdown from mic-open

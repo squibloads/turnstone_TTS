@@ -600,6 +600,11 @@ function createCoordinatorPane(root, wsId, opts) {
       // voice mode's mic switch, put the switch's state back.
       if (voiceModeOn && voiceAutoStop) _voicePaintMute();
     },
+    // Someone started talking: the loop holds its idle-mute countdown so the
+    // sentence is not discarded at the deadline.
+    onSpeech: () => {
+      if (voiceLoop) voiceLoop.onSpeech();
+    },
     // The strip analyses the live mic as the user's voice.  A null release is
     // the mic closing, which leaves the strip with no source to draw.  Only
     // voice mode shows the strip, so plain dictation attaches nothing: an

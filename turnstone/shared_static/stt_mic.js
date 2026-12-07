@@ -196,6 +196,11 @@ export function loadVad() {
 //   onState    optional (state) => void; "recording" | "transcribing" |
 //              "idle" on every change; a repeated state is not re-announced
 //              and construction is not a change (the controller starts idle).
+//   onSpeech   optional () => void; the voice detector heard speech start in
+//              the live recording.  Once per utterance, and only with
+//              auto-stop on (there is no detector otherwise).  The clip itself
+//              ends later, after the speech and a run of silence, so this is
+//              the only early sign that someone is talking.
 //   onStream   optional (stream | null) => void; the live microphone stream
 //              once capture has started, and null when it is released.  Only
 //              the page's analyser reads it, never the destination, so the
@@ -391,6 +396,9 @@ export function createMicController(opts) {
               silenceMs: cfg.silence_ms,
             });
             vadState = step.state;
+            if (step.action === "start" && recording) {
+              if (typeof opts.onSpeech === "function") opts.onSpeech();
+            }
             if (step.action === "stop" && recording) stop();
           });
         });
