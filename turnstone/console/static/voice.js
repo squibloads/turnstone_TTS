@@ -965,18 +965,23 @@ function _saveVoiceSettingFromInput(key) {
 
 // A toggle commits on the flip.  A refused save leaves the stored value as it
 // was, so the box goes back with it instead of showing a state the server does
-// not have.
+// not have.  When the outcome is unknown the write may have landed, so the box
+// is not flipped back on a guess: the page loads what the server holds.
 function _saveVoiceToggle(box) {
   return saveVoiceSetting(
     box.getAttribute("data-setting-key"),
     box.checked,
   ).then(function (saved) {
-    if (!saved) box.checked = !box.checked;
+    if (saved === false) box.checked = !box.checked;
+    else if (saved === null) loadVoiceSettings();
   });
 }
 
-// Resolves true when the setting was stored, false when the save was refused
-// or failed (the toast has already said why).
+// Resolves true when the setting was stored, false when the server refused it
+// (a 4xx that says why), and null when the outcome is unknown: no answer, a
+// server error, or an answer that cannot be read.  The route stores the value
+// before it publishes the change, so a failure after that point is not a
+// refusal.  The toast has already said what happened.
 function saveVoiceSetting(key, value) {
   return authFetch("/v1/api/admin/settings/" + encodeURIComponent(key), {
     method: "PUT",
@@ -984,11 +989,17 @@ function saveVoiceSetting(key, value) {
     body: JSON.stringify({ value: value }),
   })
     .then(function (r) {
-      if (!r.ok)
-        return r.json().then(function (d) {
-          throw new Error(d.error || "Failed");
-        });
-      return r.json();
+      if (r.ok) return r.json();
+      return r.json().then(
+        function (d) {
+          const e = new Error((d && d.error) || "Failed");
+          e.refused = r.status >= 400 && r.status < 500;
+          throw e;
+        },
+        function () {
+          throw new Error("HTTP " + r.status);
+        },
+      );
     })
     .then(function () {
       showToast("Setting saved");
@@ -997,7 +1008,7 @@ function saveVoiceSetting(key, value) {
     })
     .catch(function (e) {
       showToast("Error: " + e.message);
-      return false;
+      return e && e.refused ? false : null;
     });
 }
 
