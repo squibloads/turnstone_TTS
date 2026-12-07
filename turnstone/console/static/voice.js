@@ -942,15 +942,35 @@ function _saveVoiceSettingFromInput(key) {
 // A toggle commits on the flip.  A refused save leaves the stored value as it
 // was, so the box goes back with it instead of showing a state the server does
 // not have.  When the outcome is unknown the write may have landed, so the box
-// is not flipped back on a guess: the page loads what the server holds.
+// is not flipped back on a guess: it takes the value the server holds.
 function _saveVoiceToggle(box) {
-  return saveVoiceSetting(
-    box.getAttribute("data-setting-key"),
-    box.checked,
-  ).then(function (saved) {
+  const key = box.getAttribute("data-setting-key");
+  return saveVoiceSetting(key, box.checked).then(function (saved) {
     if (saved === false) box.checked = !box.checked;
-    else if (saved === null) loadVoiceSettings();
+    else if (saved === null) return _syncVoiceToggle(box, key);
   });
+}
+
+// Set one toggle from its stored value.  Only the box is touched: the commonest
+// unknown outcome is a dropped connection, where this read fails too, and a
+// reload of the tab at that point would replace every editor on it with a load
+// error.  A read that fails, or that carries no on/off value for the key,
+// leaves the box as the user left it.
+function _syncVoiceToggle(box, key) {
+  return authFetch("/v1/api/admin/settings")
+    .then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    })
+    .then(function (d) {
+      const rows = (d && d.settings) || [];
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i].key !== key) continue;
+        if (typeof rows[i].value === "boolean") box.checked = rows[i].value;
+        return;
+      }
+    })
+    .catch(function () {});
 }
 
 // Resolves true when the setting was stored, false when the server refused it

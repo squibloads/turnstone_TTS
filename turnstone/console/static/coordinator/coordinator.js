@@ -5699,8 +5699,9 @@ function createCoordinatorPane(root, wsId, opts) {
   // stream, so the pane reports dead to its host the way a stream that gave up
   // does: the host's reconnect rebuilds the pane, which runs this GET again.
   async function init() {
-    // Voice roles are memoized per base, so this is one /v1/api/models fetch
-    // however many panes open; a failed probe resolves to "no roles".
+    // A good answer is memoized per base, so this is one /v1/api/models fetch
+    // however many panes open.  A failed probe resolves to "no roles" and is
+    // forgotten, so the next pane asks again.
     getVoiceRoles("").then(_applyVoiceRoles);
     let wsSnapshot = null;
     try {
