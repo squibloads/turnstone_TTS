@@ -34,13 +34,25 @@ const _voiceRolesPromises = {};
 export function getVoiceRoles(base) {
   base = base || "";
   if (!_voiceRolesPromises[base]) {
-    _voiceRolesPromises[base] = authFetch(base + "/v1/api/models")
-      .then((r) => (r.ok ? r.json() : {}))
-      .then((d) => ({
-        stt: !!(d && d.stt_default_alias),
-        tts: !!(d && d.tts_default_alias),
-      }))
-      .catch(() => ({ stt: false, tts: false }));
+    // Only a good answer is kept.  A probe that failed (signed out, the
+    // server down, an error answer) says "no roles" to the callers waiting on
+    // it and is then forgotten, so the next pane to ask probes again: without
+    // this the speaker and the mic stayed hidden after the user signed back
+    // in, until the page was reloaded.
+    const forget = () => {
+      if (_voiceRolesPromises[base] === probe) delete _voiceRolesPromises[base];
+      return { stt: false, tts: false };
+    };
+    const probe = authFetch(base + "/v1/api/models")
+      .then((r) => {
+        if (!r.ok) return forget();
+        return r.json().then((d) => ({
+          stt: !!(d && d.stt_default_alias),
+          tts: !!(d && d.tts_default_alias),
+        }));
+      })
+      .catch(forget);
+    _voiceRolesPromises[base] = probe;
   }
   return _voiceRolesPromises[base];
 }
@@ -49,9 +61,10 @@ export function getVoiceRoles(base) {
 // /v1/api/tts/styles, fetched from the SAME transport base as the TTS POST:
 // a console pane proxies a node-hosted session, so its menu must come from
 // that node's settings, not the console's.  Memoized per base like the voice
-// roles — one probe per page load, no retry storm after a failure.  A failed
-// or unusable response resolves to null, and every caller treats that as
-// "no picker, no style" rather than an error.
+// roles.  Unlike them it keeps a failed answer too: this probe is read on
+// every play, so one per page load means a failing server is not asked again
+// for each clip.  A failed or unusable response resolves to null, and every
+// caller treats that as "no picker, no style" rather than an error.
 const _ttsStylesPromises = {};
 
 function _ttsConfig(base) {
@@ -688,6 +701,9 @@ export function extractSpeechSegments(bodyEl, profile) {
       if (child.nodeType !== 1) continue;
       const cls = child.classList;
       if (cls.contains("katex") || cls.contains("katex-display")) continue;
+      // A Markdown image is a click-to-load placeholder (renderer.js) until
+      // the user loads it: silent, like the <img> that replaces it.
+      if (cls.contains("img-placeholder")) continue;
       if (child.tagName === "CODE" && child.textContent.length >= p.inline_code_max_chars) {
         // Adjacent markers collapse, except across a cell boundary: each
         // long-code cell of a row keeps its own.  An empty marker skips the
@@ -918,7 +934,8 @@ function _streamAbbreviation(prefix) {
 // a sentence.  Cut after its period and the marker becomes a clip of its own
 // ("one.") ahead of every item; kept with its item, _streamPlainText strips
 // it.  Mid-line the same text is an answer ("How many? 3."), so the feeder
-// says whether the buffer starts a line.
+// says whether the buffer starts a line; so is a number with nothing after it
+// on its line, which _streamCut checks.
 const STREAM_ORDINAL = /^[ \t]*\d{1,3}\.$/;
 
 // The index just past the first completed sentence in *text*, or 0 when the
@@ -945,8 +962,17 @@ function _streamCut(text, minChars, lineStart) {
       continue;
     }
     if (ch === "." && lineStart && STREAM_ORDINAL.test(text.slice(0, i + 1))) {
-      i = j - 1;
-      continue;
+      // A marker has its item's text after it on the same line.  Alone on
+      // its line ("How many are left?\n3.\n") the number is the answer: it
+      // is cut here, because kept with the line break it would look like a
+      // bullet to _streamPlainText and never be spoken.
+      let k = j;
+      while (k < text.length && (text[k] === " " || text[k] === "\t")) k++;
+      if (k >= text.length) return 0; // only spaces so far: the next delta decides
+      if (text[k] !== "\n" && text[k] !== "\r") {
+        i = j - 1;
+        continue;
+      }
     }
     // A colon usually introduces a list; a one- or two-word lead-in ("Note:")
     // sounds clipped on its own, so it waits for enough text to be a clip.

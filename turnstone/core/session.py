@@ -19081,6 +19081,10 @@ class ChatSession:
                 principal,
                 origin_generation=origin_generation,
                 allow_rerank=allow_rerank,
+                # A flush is planned after every tool round and on every Stop,
+                # nearly always with nothing to send, and an empty plan is
+                # never admitted: skip the storage read it could not use.
+                voice_reports=bool(content),
             ),
         )
 
@@ -21651,8 +21655,14 @@ class ChatSession:
         *,
         origin_generation: int = 0,
         allow_rerank: bool = True,
+        voice_reports: bool = True,
     ) -> _GenuineUserTurnPlan:
-        """Plan all metadata derived from an admitted human turn."""
+        """Plan all metadata derived from an admitted human turn.
+
+        *voice_reports* is False only for a plan that cannot be admitted (an
+        empty queued flush).  It is not derived from *content* here: a send
+        that carries only attachments has none and is still a turn.
+        """
         principal = principal_id.strip()
         return _GenuineUserTurnPlan(
             content=content,
@@ -21663,7 +21673,7 @@ class ChatSession:
                 origin_generation=origin_generation,
                 allow_rerank=allow_rerank,
             ),
-            voice_reports=self._plan_voice_reports(),
+            voice_reports=self._plan_voice_reports() if voice_reports else (),
         )
 
     def _plan_voice_reports(self) -> tuple[dict[str, Any], ...]:
@@ -22585,6 +22595,8 @@ class ChatSession:
                 parts.append("Naming a larger number does not raise that.")
         return " ".join(parts)
 
+    _VOICE_SPAWN_TURN_OVER = "Nothing was started: the turn that asked for it is over."
+
     def _voice_spawn_denial_locked(
         self,
         count: int,
@@ -22616,23 +22628,31 @@ class ChatSession:
         batch: bool = False,
         requested: bool = False,
         flagged: bool = False,
-    ) -> str:
+    ) -> tuple[str, int]:
         """Prepare-time check: would *count* spawns exceed the budget now?
 
         Deliberately non-reserving.  A prepared call may still be denied at
         approval or cancelled, and a reservation taken here would then be
         spent on a child that never existed.  The binding check is
         :meth:`_voice_reserve_spawns` at exec time.
+
+        The second value is the budget epoch of the turn that is asking, read
+        under the same lock.  The prepared call carries it to the reserve, so
+        a call that outlives its turn cannot spend the next turn's budget.
         """
         with self._voice_spawn_lock:
-            return self._voice_spawn_denial_locked(
-                count, batch=batch, requested=requested, flagged=flagged
+            return (
+                self._voice_spawn_denial_locked(
+                    count, batch=batch, requested=requested, flagged=flagged
+                ),
+                self._voice_spawn_epoch,
             )
 
     def _voice_reserve_spawns(
         self,
         count: int,
         *,
+        asked_in: int | None = None,
         batch: bool = False,
         requested: bool = False,
         flagged: bool = False,
@@ -22644,10 +22664,19 @@ class ChatSession:
         caller releases a slot when its child never starts, so the count ends
         up reflecting children that actually exist.
 
+        *asked_in* is the epoch the call was prepared in.  A force-cancel
+        abandons tool threads, and one of them can reach this point after the
+        next user turn has reopened the budget: the executor's own ownership
+        check ran before it.  That spawn belongs to a turn that is over, so it
+        is refused here, under the lock, instead of being charged to the new
+        turn, which would never get the slot back.
+
         The second value is the budget epoch the slots were taken in, read
         under the same lock; :meth:`_voice_release_spawns` wants it back.
         """
         with self._voice_spawn_lock:
+            if asked_in is not None and asked_in != self._voice_spawn_epoch:
+                return self._VOICE_SPAWN_TURN_OVER, asked_in
             denial = self._voice_spawn_denial_locked(
                 count, batch=batch, requested=requested, flagged=flagged
             )
@@ -22698,12 +22727,13 @@ class ChatSession:
         # refusal, not a persona round trip and an approval card first.
         requested = False
         flagged = False
+        asked_in: int | None = None
         if self._voice_spawn_guard_active():
             # ``user_requested_count`` is only a hint from the model; the
             # guard checks the latest user turn before widening the budget.
             flagged = self._coord_bool_arg(args, "user_requested_count")
             requested = self._voice_requested_count_honoured(flagged, 1)
-            denial = self._voice_spawn_peek(1, requested=requested, flagged=flagged)
+            denial, asked_in = self._voice_spawn_peek(1, requested=requested, flagged=flagged)
             if denial:
                 return self._coord_tool_error(call_id, "spawn_workstream", denial)
             if not model:
@@ -22766,6 +22796,7 @@ class ChatSession:
             # The raw flag survives for the refusal wording, which distinguishes
             # "you never asked for a count" from "the count was not backed".
             "user_requested_count_flagged": flagged,
+            "_voice_spawn_epoch": asked_in,
         }
         if skill:
             item["_batch_policy"] = _batch_policy("skills", "read", _SKILLS_MIXED_BATCH_ERROR)
@@ -22888,6 +22919,7 @@ class ChatSession:
         if voice:
             denial, spawn_epoch = self._voice_reserve_spawns(
                 1,
+                asked_in=item.get("_voice_spawn_epoch"),
                 requested=bool(item.get("user_requested_count")),
                 flagged=bool(item.get("user_requested_count_flagged")),
             )
@@ -23104,10 +23136,11 @@ class ChatSession:
         # only when the latest user turn names a count at least this large.
         requested = False
         flagged = False
+        asked_in: int | None = None
         if voice:
             flagged = self._coord_bool_arg(args, "user_requested_count")
             requested = self._voice_requested_count_honoured(flagged, valid_count)
-            denial = self._voice_spawn_peek(
+            denial, asked_in = self._voice_spawn_peek(
                 valid_count, batch=True, requested=requested, flagged=flagged
             )
             if denial:
@@ -23128,6 +23161,7 @@ class ChatSession:
             # note on spawn_workstream's item.
             "user_requested_count": requested,
             "user_requested_count_flagged": flagged,
+            "_voice_spawn_epoch": asked_in,
         }
         if any(spec.get("skill") for spec in normalised):
             item["_batch_policy"] = _batch_policy("skills", "read", _SKILLS_MIXED_BATCH_ERROR)
@@ -23149,6 +23183,7 @@ class ChatSession:
         if voice:
             denial, spawn_epoch = self._voice_reserve_spawns(
                 planned,
+                asked_in=item.get("_voice_spawn_epoch"),
                 batch=True,
                 requested=bool(item.get("user_requested_count")),
                 flagged=bool(item.get("user_requested_count_flagged")),

@@ -5,7 +5,8 @@ The shipped ``createMicController`` is evaluated in node against the fakes in
 ``MediaRecorder`` / transcription route), so these cover the recorder state
 machine, the upload and the transcript streaming for every pane that mounts it.
 How a pane wires the module is covered where the pane is
-(``test_stt_coordinator_js``; the interactive pane in ``test_interactive_pane_js``).
+(``test_stt_coordinator_js``); the interactive pane's teardown, which has no
+test file of its own, is run here against the real controller.
 """
 
 from __future__ import annotations
@@ -14,7 +15,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tests._js_harness_helpers import demodulize, node_skip, run_node_source
+from tests._js_harness_helpers import (
+    demodulize,
+    extract_braced,
+    node_skip,
+    run_node_source,
+    strip_js_comments,
+)
 from tests._stt_js_stubs import MIC_DOM, MIC_STUBS
 from tests._tts_js_stubs import TREE_DOM
 
@@ -22,6 +29,7 @@ pytestmark = node_skip
 
 _STATIC = Path(__file__).resolve().parents[1] / "turnstone"
 _MODULE = demodulize(_STATIC / "shared_static/stt_mic.js")
+_INTERACTIVE = (_STATIC / "shared_static/interactive.js").read_text(encoding="utf-8")
 _PRELUDE = "\n".join((TREE_DOM, MIC_DOM, MIC_STUBS, _MODULE))
 
 
@@ -355,6 +363,46 @@ console.log(JSON.stringify({ fetches: log.fetches.length, tracksStopped: log.tra
 """
     )
     assert out == {"fetches": 0, "tracksStopped": [True]}
+
+
+def test_a_destroyed_interactive_pane_aborts_its_transcription() -> None:
+    """destroy() is a closure in createInteractivePane, so its real source runs
+    against the pane's real voice teardown and a real controller.  Stopping the
+    recorder is not enough: a transcription still streaming would write into the
+    detached composer and toast when it failed."""
+    methods = ",\n".join(
+        extract_braced(_INTERACTIVE, sig)
+        for sig in ("_stopTurnActivity() {", "_stopRecording(discard) {")
+    )
+    destroy = strip_js_comments(extract_braced(_INTERACTIVE, "    destroy() {"))
+    out = _run(
+        """
+fake.stt = "hang";
+const composer = makeComposer();
+const pane = {
+"""
+        + methods
+        + """,
+  _mic: createMicController({ composer, base: "", wsId: "w" }),
+  _reasoningActivity: { finish() {} }, _stopTTS() {},
+  sync: { destroy() {} }, _clearAgentTracking() {}, _scrollFollow: { destroy() {} },
+  _unregisterTranscriptScroller: null, el: null,
+};
+pane._mic.setAvailable(true);
+pane._mic.button.click(); await tick(); pane._mic.button.click(); await tick();
+const before = log.fetches.length === 1 && !log.fetches[0].signal.aborted;
+let active = true, connected = true;
+const ctl = {
+"""
+        + destroy
+        + """
+};
+ctl.destroy(); await tick();
+console.log(JSON.stringify({ before, aborted: log.fetches[0].signal.aborted, toasts: log.toasts,
+  row: composer.actionsRowEl.children.map((c) => c.className.split(" ")[0]) }));
+"""
+    )
+    assert out == {"before": True, "aborted": True, "toasts": [], "row": ["composer-send"]}
 
 
 def test_destroy_releases_the_microphone_aborts_a_transcription_and_removes_the_button() -> None:
