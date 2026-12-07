@@ -140,6 +140,42 @@ console.log(JSON.stringify(clips));
     ]
 
 
+def test_a_numbered_list_item_keeps_its_number_out_of_the_speech() -> None:
+    # "1." at the start of a line is a list marker.  Cut after its period, the
+    # marker became a clip of its own ("one.") ahead of every item: an extra
+    # request and an audible pause per item.  It rides with its item instead,
+    # where the Markdown strip removes it, as the rendered reply's list does.
+    out = _run(
+        """
+const whole = [], split = [];
+const a = createStreamFeeder({ onClip: (clip) => whole.push(clip.text) });
+a.push("Steps:\\n1. Open the valve\\n12. Close it\\n");
+a.end();
+const b = createStreamFeeder({ onClip: (clip) => split.push(clip.text) });
+for (const delta of ["Steps:\\n1", ".", " Open the valve\\n  2.", " Close it", "\\n"]) b.push(delta);
+b.end();
+console.log(JSON.stringify({ whole, split }));
+"""
+    )
+    assert out["whole"] == ["Steps:", "Open the valve.", "Close it."]
+    assert out["split"] == ["Steps:", "Open the valve.", "Close it."]
+
+
+def test_a_number_that_ends_a_sentence_mid_line_is_still_spoken() -> None:
+    # Only the start of a line makes a number a list marker.  Mid-line it is
+    # an answer, and keeping it with the next sentence would strip it.
+    out = _run(
+        """
+const clips = [];
+const feeder = createStreamFeeder({ onClip: (clip) => clips.push(clip.text) });
+feeder.push("How many are left? 3. That is all of them.");
+feeder.end();
+console.log(JSON.stringify(clips));
+"""
+    )
+    assert out == ["How many are left?", "3.", "That is all of them."]
+
+
 def test_stream_end_flushes_a_reply_that_trails_off() -> None:
     out = _run(
         """
@@ -309,6 +345,70 @@ console.log(JSON.stringify({{ posts: {_posts_js()}, audios: log.audios.length,
     assert out["audios"] == 1
     assert out["streamHeard"] == []
     assert out["playing"] is True
+
+
+def test_a_run_that_never_spoke_leaves_a_pressed_reply_playing() -> None:
+    # With streaming off (the default) every reply still opens a run, which
+    # holds its text and never plays.  Such a run owns no audio, so ending it,
+    # cancelling it or replacing it with the next reply's run must not stop
+    # the reply the user pressed the speaker on.
+    out = _run(
+        f"""
+stubStream = false;
+const player = createTtsPlayer({{ base: "" }});
+const btn = new El("button");
+player.play(reply("The reply the user explicitly chose, long enough to read."), btn);
+await tick();
+const playing = () => ({{ paused: log.audios[0].paused, on: player.isPlaying(),
+  pressed: btn.classList.contains("is-playing") }});
+const before = playing();
+
+const first = player.stream();                  // the next reply starts streaming
+first.push("A sentence that streaming is off for.");
+first.end();
+await tick();
+const afterSilentRun = playing();
+
+const second = player.stream();                 // and the one after replaces it
+await tick();
+const afterReplaced = playing();
+
+second.cancel();                                // the pane cancels a run that never spoke
+await tick();
+console.log(JSON.stringify({{ before, afterSilentRun, afterReplaced, afterCancel: playing(),
+  posts: {_posts_js()} }}));
+"""
+    )
+    still_playing = {"paused": False, "on": True, "pressed": True}
+    assert out["before"] == still_playing
+    assert out["afterSilentRun"] == still_playing
+    assert out["afterReplaced"] == still_playing
+    assert out["afterCancel"] == still_playing
+    assert out["posts"] == ["The reply the user explicitly chose, long enough to read."]
+
+
+def test_a_run_waiting_on_its_first_clip_is_dropped_without_stopping_the_player() -> None:
+    # Streaming on, but the run is cancelled before the config probe answers:
+    # it has no clip and no audio, so only its own text is dropped.
+    out = _run(
+        f"""
+stubStream = true;
+const player = createTtsPlayer({{ base: "" }});
+const btn = new El("button");
+player.play(reply("The reply the user explicitly chose, long enough to read."), btn);
+await tick();
+const run = player.stream();
+run.push("A streamed sentence that is cancelled first. Another one follows.");
+run.cancel();
+await tick();
+console.log(JSON.stringify({{ paused: log.audios[0].paused, on: player.isPlaying(),
+  posts: {_posts_js()}, heard: [...run.heard] }}));
+"""
+    )
+    assert out["paused"] is False
+    assert out["on"] is True
+    assert out["posts"] == ["The reply the user explicitly chose, long enough to read."]
+    assert out["heard"] == []
 
 
 def test_with_the_setting_off_a_stream_fetches_and_plays_nothing() -> None:

@@ -329,6 +329,8 @@ def test_voice_roles_come_from_the_console_and_the_player_uses_its_base() -> Non
 def _run_watch(body: str, player_decl: str) -> Any:
     """Run ``_watchVoiceRun`` with the handful of pane bindings it reads."""
     watch = extract_braced(_COORD, "  function _watchVoiceRun(run, replyEl) {")
+    report_sig = "  function _voiceReportDone(result, run) {"
+    report = extract_braced(_COORD, report_sig) if report_sig in _COORD else ""
     prelude = "\n".join(
         (
             "const calls = [];",
@@ -339,6 +341,7 @@ def _run_watch(body: str, player_decl: str) -> Any:
             "function _voiceNoDone() { calls.push('nodone'); }",
             "function _voiceSpeakAwaiting() { calls.push('await'); return true; }",
             player_decl,
+            report,
             watch,
         )
     )
@@ -395,3 +398,23 @@ console.log(JSON.stringify(calls));
         "const ttsPlayer = { idle() { return new Promise(() => {}); } };",
     )
     assert out == ["await"]
+
+
+def test_a_run_with_nothing_to_say_and_no_bubble_waits_for_the_queue_too() -> None:
+    """Nothing of this run will play, but an earlier reply may still be
+    speaking: its empty report must not reopen the mic under that audio."""
+    out = _run_watch(
+        """
+const run = { done: Promise.resolve({ reason: "finished", heard: [] }) };
+_watchVoiceRun(run, null);
+await tick();
+const whileSpeaking = [...calls];
+idleResolve();
+await tick();
+console.log(JSON.stringify({ whileSpeaking, afterIdle: calls }));
+""",
+        "let idleResolve = null;\n"
+        "const ttsPlayer = { idle() { return new Promise((r) => { idleResolve = r; }); } };",
+    )
+    assert out["whileSpeaking"] == []
+    assert out["afterIdle"] == [["done", {"reason": "finished", "heard": []}]]

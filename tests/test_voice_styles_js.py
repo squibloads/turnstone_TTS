@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tests._js_harness_helpers import node_skip, run_node_source
+from tests._js_harness_helpers import extract_braced, node_skip, run_node_source
 
 pytestmark = node_skip
 
@@ -223,6 +223,89 @@ def test_save_plan_carries_the_whole_list_then_the_default_choice() -> None:
         "'Professional', false)"
     )
     assert cleared["defaultStyle"] == ""
+
+
+# -- the save wiring: what the editor remembers after a write ----------------
+
+# Stand-ins for the DOM and the settings API, so the shipped _submit,
+# _deleteStyle and _confirmReset can run sliced out of the script's closure.
+_WIRING_STUBS = r"""
+const { parseStyles, serializeStyles, validateDraft, savePlan, deleteUpdate } = VS;
+const STYLES_KEY = "audio.tts_styles", DEFAULT_KEY = "audio.tts_style";
+const log = { puts: [], toasts: [], confirms: [], refuse: false };
+const _putSetting = (key, value) => {
+  log.puts.push(key);
+  return log.refuse ? Promise.reject(new Error("refused")) : Promise.resolve({ value });
+};
+const _storedValue = (data, fallback) => (data && typeof data.value === "string" ? data.value : fallback);
+const _canEdit = () => true;
+const _render = () => {}, _refreshSettings = () => {}, _clearError = () => {}, _showError = () => {};
+const _resetStyles = () => {};
+const showToast = (text) => log.toasts.push(text);
+const _confirm = (root, title) => log.confirms.push(title);
+window.TurnstoneHatch = { setBusy() {}, closeShelf() {} };
+const drain = async () => { for (let i = 0; i < 4; i++) await new Promise(setImmediate); };
+const mkRoot = (styles) => ({ _vs: {
+  styles, defaultName: "", stylesSource: "default", editingIndex: null,
+  els: { shelf: { hasAttribute: () => false }, name: { value: "Calm" }, instruction: { value: "Be calm." },
+         inMenu: { checked: true }, default: { checked: false } },
+} });
+"""
+
+
+def _run_wiring(body: str) -> Any:
+    script = _JS.read_text(encoding="utf-8")
+    wiring = "".join(
+        extract_braced(script, signature)
+        for signature in (
+            "  function _submit(root) {",
+            "  function _deleteStyle(root, index) {",
+            "  function _confirmReset(root) {",
+        )
+    )
+    src = (
+        "global.window = global;\n"
+        + script
+        + "\nconst VS = global.TurnstoneVoiceStyles;\n"
+        + _WIRING_STUBS
+        + wiring
+        + f"\n(async () => {{\n{body}\n}})().catch((e) => {{ console.error(e); process.exit(1); }});"
+    )
+    result = run_node_source(src)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def test_reset_is_offered_once_a_save_has_stored_the_styles() -> None:
+    """The list starts on the built-in defaults, where Reset has nothing to remove
+    and says so.  The first create or delete stores an override, so Reset has to
+    ask from then on.  It used to keep refusing until the tab was reopened."""
+    out = _run_wiring(
+        """
+const created = mkRoot([]);
+_confirmReset(created);                       // still the defaults: nothing to reset
+_submit(created); await drain();
+_confirmReset(created);
+const one = JSON.stringify([{ name: "Plain", instruction: "", in_menu: true }]);
+const deleted = mkRoot(parseStyles(one));
+_deleteStyle(deleted, 0); await drain();
+_confirmReset(deleted);
+log.refuse = true;
+const refused = mkRoot(parseStyles(one));
+_deleteStyle(refused, 0); await drain();
+console.log(JSON.stringify({ puts: log.puts, toasts: log.toasts, confirms: log.confirms,
+  sources: [created._vs.stylesSource, deleted._vs.stylesSource, refused._vs.stylesSource] }));
+"""
+    )
+    assert out["puts"] == ["audio.tts_styles"] * 3
+    assert out["toasts"] == [
+        "Speaking styles are already the defaults",
+        "Speaking style created",
+        "Speaking style deleted",
+        "Error: refused",
+    ]
+    assert out["confirms"] == ["Reset speaking styles", "Reset speaking styles"]
+    assert out["sources"] == ["storage", "storage", "default"]
 
 
 # -- the contract the Voice page (voice.js) loads ---------------------------

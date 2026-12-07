@@ -595,11 +595,17 @@ function createCoordinatorPane(root, wsId, opts) {
     },
     onState: (state) => {
       if (voiceLoop) voiceLoop.onMicState(state);
+      // The mic repaints its own button on every recording edge, with
+      // dictation's labels, and reports the state after.  While the button is
+      // voice mode's mic switch, put the switch's state back.
+      if (voiceModeOn && voiceAutoStop) _voicePaintMute();
     },
     // The strip analyses the live mic as the user's voice.  A null release is
-    // the mic closing, which leaves the strip with no source to draw.
+    // the mic closing, which leaves the strip with no source to draw.  Only
+    // voice mode shows the strip, so plain dictation attaches nothing: an
+    // attach builds the page's audio graph.
     onStream: (s) => {
-      if (s) voiceViz.attachStream(s, "user");
+      if (s && voiceModeOn) voiceViz.attachStream(s, "user");
       else voiceViz.detach("user");
     },
     onToggle: () => _voiceMicToggle(),
@@ -2710,8 +2716,12 @@ function createCoordinatorPane(root, wsId, opts) {
     // The mic produces composer input the user can only send when idle.
     mic.syncBusy();
     // In voice mode the button is the mute switch, which matters most while
-    // a turn runs, so it stays pressable (the press never records then).
-    if (voiceModeOn && voiceAutoStop && mic.button) mic.button.disabled = false;
+    // a turn runs, so it stays pressable (the press never records then).  A
+    // microphone the browser blocked is not a switch: its button stays
+    // disabled, with the guidance the mic controller put on it.
+    if (voiceModeOn && voiceAutoStop && mic.button && !mic.isDenied()) {
+      mic.button.disabled = false;
+    }
     // Voice mode follows the turn: a busy edge closes the mic (half-duplex)
     // and a quiet edge is one of the two conditions for listening again.
     if (voiceLoop) voiceLoop.onBusy(next);
@@ -5692,9 +5702,11 @@ function createCoordinatorPane(root, wsId, opts) {
   const ttsPlayer = createTtsPlayer({ base: "" });
   // The strip reads the element of the reply that is speaking, so it hears each
   // run's element as the player makes it.  Attached after construction to leave
-  // the player's constructor call untouched.
+  // the player's constructor call untouched.  Outside voice mode the element
+  // is left alone: tapping it would route a text session's read-aloud through
+  // the strip's audio graph.
   ttsPlayer.setAudioListener((a) => {
-    if (a) voiceViz.attachAudio(a, "ai");
+    if (a && voiceModeOn) voiceViz.attachAudio(a, "ai");
     else voiceViz.detach("ai");
   });
   // The live streaming-read-aloud run for the reply being written, if any
@@ -5719,7 +5731,7 @@ function createCoordinatorPane(root, wsId, opts) {
     if (!ttsStream) {
       ttsStream = ttsPlayer.stream({ voice: true });
       _watchVoiceRun(ttsStream, currentAssistantEl);
-      if (voiceLoop) voiceLoop.onReplyStarted();
+      if (voiceLoop) voiceLoop.onReplyStarted(ttsStream);
     }
     ttsStream.push(text);
   }
@@ -5736,11 +5748,28 @@ function createCoordinatorPane(root, wsId, opts) {
     ttsStream = null;
   }
 
+  // Tell the loop a reply's speech is over.  The loop reopens the mic on this,
+  // so it waits for the player to have nothing left to say: a run's `done`
+  // settles at its own last clip (or with nothing to say at all) while an
+  // earlier segment is still speaking or a queued reply is about to start.  A
+  // player that predates idle() keeps the immediate report instead of
+  // stranding the loop.  Naming the run lets the loop tell its end from the
+  // end of a run a later segment has already replaced.
+  function _voiceReportDone(result, run) {
+    const report = () => {
+      if (voiceModeOn && voiceLoop) voiceLoop.onPlaybackDone(result, run);
+    };
+    if (typeof ttsPlayer.idle === "function") {
+      ttsPlayer.idle().then(report);
+      return;
+    }
+    report();
+  }
+
   // The loop ends a spoken turn on the player's `done`; the run is created
   // before the reply has finished, so the bubble reference travels with it
-  // (currentAssistantEl is cleared at stream_end, before playback ends).  A
-  // voice run's own done can settle while a later reply is still queued, so
-  // the loop is told only once the player reports idle.
+  // (currentAssistantEl is cleared at stream_end, before playback ends).  The
+  // loop is told through _voiceReportDone, once the player reports idle.
   function _watchVoiceRun(run, replyEl) {
     if (!run || !run.done || typeof run.done.then !== "function") {
       // A run without `done` cannot say when it stops speaking.  Reopening the
@@ -5762,24 +5791,14 @@ function createCoordinatorPane(root, wsId, opts) {
         // No bubble reference means the run started before the reply had
         // anywhere to render; there is nothing to play, so end the turn.
         if (!replyEl) {
-          voiceLoop.onPlaybackDone(r);
+          _voiceReportDone(r, run);
           return;
         }
         voiceAwaitingReply = replyEl;
         _voiceSpeakAwaiting();
         return;
       }
-      // The loop reopens the mic on onPlaybackDone, so wait for the player's
-      // queue too: this run's `done` settles at its own last clip, but a
-      // queued reply may be about to start.  A player that predates idle()
-      // keeps the immediate behaviour instead of stranding the loop.
-      if (typeof ttsPlayer.idle === "function") {
-        ttsPlayer.idle().then(() => {
-          if (voiceModeOn && voiceLoop) voiceLoop.onPlaybackDone(r);
-        });
-        return;
-      }
-      voiceLoop.onPlaybackDone(r);
+      _voiceReportDone(r, run);
     };
     run.done.then(finish, () => finish({ reason: "cancelled", heard: [] }));
   }
@@ -5799,10 +5818,9 @@ function createCoordinatorPane(root, wsId, opts) {
     if (_voicePlayFinished(replyEl)) return true;
     // Nothing playable (a tool-only turn, a reply cancelled before it
     // rendered): report the empty run so the mic reopens instead of waiting
-    // for audio nobody will hear.
-    if (voiceModeOn && voiceLoop) {
-      voiceLoop.onPlaybackDone({ reason: "finished", heard: [] });
-    }
+    // for audio nobody will hear.  An earlier segment of the turn may still be
+    // speaking, which is why this report waits for the player as well.
+    _voiceReportDone({ reason: "finished", heard: [] });
     return false;
   }
 
@@ -5827,14 +5845,12 @@ function createCoordinatorPane(root, wsId, opts) {
       _voiceNoDone();
       return true;
     }
-    if (voiceLoop) voiceLoop.onReplyStarted();
+    if (voiceLoop) voiceLoop.onReplyStarted(run);
     let settled = false;
     const finish = (result) => {
       if (settled) return;
       settled = true;
-      if (voiceModeOn && voiceLoop) {
-        voiceLoop.onPlaybackDone(result || { reason: "finished", heard: [] });
-      }
+      _voiceReportDone(result || { reason: "finished", heard: [] }, run);
     };
     run.done.then(finish, () => finish({ reason: "cancelled", heard: [] }));
     return true;
@@ -6088,6 +6104,9 @@ function createCoordinatorPane(root, wsId, opts) {
   function _voicePaintMute() {
     const b = mic && mic.button;
     if (!b) return;
+    // A blocked microphone keeps the browser guidance on its button; a mute
+    // label there would describe a switch that cannot work.
+    if (mic.isDenied()) return;
     const on = !!(voiceModeOn && voiceLoop && voiceLoop.muted);
     if (on) b.classList.add("is-muted");
     else b.classList.remove("is-muted");

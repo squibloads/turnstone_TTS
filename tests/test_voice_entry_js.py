@@ -301,6 +301,44 @@ console.log(JSON.stringify({
     assert out["err"] == ""
 
 
+def test_voice_tab_submit_sends_the_options_the_tab_shows() -> None:
+    """The Voice tab hides only the persona picker.  Name, skill, model, judge
+    model and project stay on screen, so what the user sets there has to reach
+    the create; the persona is still forced."""
+    out = _run_app(
+        _PAGE
+        + """
+_launcherKind = "voice";
+_homeCoordComposer = {
+  value: "hello",
+  sendBtn: { disabled: false },
+  getOptionValues: function () {
+    return { name: " standup ", skill: "s1", persona: "other", model: "m1",
+             judge_model: "j1", project: "p1" };
+  },
+  setBusy: function () {},
+  getOptionValue: function () { return ""; },
+  setOptionValue: function () {},
+};
+submitHomeCoord();
+await new Promise(setImmediate);
+console.log(JSON.stringify({ sent: sent, err: els["home-coord-error"].textContent }));
+""",
+        extra=_launcher_kinds_source(),
+    )
+    assert len(out["sent"]) == 1
+    assert json.loads(out["sent"][0]["opts"]["body"]) == {
+        "name": "standup",
+        "skill": "s1",
+        "persona": "voice",
+        "model": "m1",
+        "judge_model": "j1",
+        "project_id": "p1",
+        "initial_message": "hello",
+    }
+    assert out["err"] == ""
+
+
 def test_voice_tab_submit_without_text_keeps_the_one_click_behaviour() -> None:
     out = _run_app(
         _PAGE

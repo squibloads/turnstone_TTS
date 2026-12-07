@@ -57,6 +57,9 @@
   // out the Built in section, never the operator's entries.
   let _builtinTerms = [];
   let _termsOff = [];
+  // True while a built-in switch's PUT is out.  render() reads it, so a load
+  // that lands mid-save cannot hand the switches back early.
+  let _builtinSaving = false;
   let _builtinError = "";
   let _container = null;
   // Our own block inside the tab container: the Voice shell may render a
@@ -929,20 +932,25 @@
         saveBuiltinTerm(this);
       });
     }
+    if (_builtinSaving) setBuiltinSwitchesDisabled(true);
   }
 
   /** Flip one built-in term: PUT the whole list, then re-read both the
    *  settings and the meta list so the switch reflects what was stored.
    *  Every switch is disabled for the round trip, so a second flip cannot
-   *  build its list from a stale `_termsOff` and drop the first change. */
+   *  build its list from a stale `_termsOff` and drop the first change.  The
+   *  tab loader runs on every show; a redraw it causes mid-save keeps them
+   *  disabled (render checks `_builtinSaving`). */
   function saveBuiltinTerm(input) {
     const term = input.getAttribute("data-vd-term") || "";
     if (!term) return;
     const on = input.checked;
     const next = nextTermsOff(_termsOff, term, on);
+    _builtinSaving = true;
     setBuiltinSwitchesDisabled(true);
     putSetting(TERMS_OFF_KEY, termsOffJson(next))
       .then(function () {
+        _builtinSaving = false;
         _termsOff = next;
         showToast(term + (on ? " switched on" : " switched off"));
         loadVoiceDictionary(_container);
@@ -950,6 +958,7 @@
       .catch(function (e) {
         // The stored list did not change; put the switch back where it was.
         input.checked = !on;
+        _builtinSaving = false;
         setBuiltinSwitchesDisabled(false);
         showToast("Error: " + (e.message || "Save failed"), "error");
       });

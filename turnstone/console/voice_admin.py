@@ -25,8 +25,10 @@ if TYPE_CHECKING:
     from starlette.requests import Request
 
 # The preview box is a test line, not a document.  The cap bounds the work one
-# request can ask for (every cleanup rule is linear in the text, and the
-# preview runs all of them); it is fixed by the HTTP contract.
+# request can ask of the built-in rules (each is linear in the text, and the
+# preview runs all of them); it does not bound a custom regex rule, which can
+# backtrack (see the notes above compile_rewrite_rule).  It is fixed by the
+# HTTP contract.
 MAX_PREVIEW_CHARS = 5000
 
 
