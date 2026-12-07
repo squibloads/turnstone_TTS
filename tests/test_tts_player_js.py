@@ -1014,6 +1014,37 @@ console.log(JSON.stringify({
     assert [s["text"] for s in out["cells"]] == ["Totals. alpha first.", "beta second."]
 
 
+def test_a_short_item_or_cell_is_a_clip_of_its_own() -> None:
+    """The other half of the same docs sentence: only ordinary text is folded.
+    A list item or a table cell that starts a clip of its own stays one however
+    short it is, so the pause the profile asked for after it is kept."""
+    out = _run(
+        """
+const add = (parent, tag, text) => {
+  const n = new El(tag); n.appendChild(new Text_(text)); parent.appendChild(n); return n;
+};
+const list = new El("div");
+const ul = add(list, "ul", "");
+add(ul, "li", "Red"); add(ul, "li", "Blue"); add(ul, "li", "Green");
+const cells = new El("div");
+const table = add(cells, "table", "");
+const tr = add(table, "tr", "");
+add(tr, "td", "Yes"); add(tr, "td", "No");
+const para = new El("div");
+add(para, "p", "Red"); add(para, "p", "Blue"); add(para, "p", "Green");
+console.log(JSON.stringify({
+  items: extractSpeechSegments(list, { pause_list_item_ms: 300 }),
+  cells: extractSpeechSegments(cells, { table_cell_joiner: "pause", pause_table_row_ms: 120 }),
+  para: extractSpeechSegments(para, {}),
+}));
+"""
+    )
+    assert [s["text"] for s in out["items"]] == ["Red.", "Blue.", "Green."]
+    assert [s["text"] for s in out["cells"]] == ["Yes.", "No."]
+    # The control: the same three words as ordinary paragraphs are folded.
+    assert [s["text"] for s in out["para"]] == ["Red. Blue. Green."]
+
+
 def test_table_cell_joiner_semicolon_and_pause() -> None:
     out = _run(
         """
