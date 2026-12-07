@@ -18986,6 +18986,10 @@ class ChatSession:
                 principal,
                 origin_generation=origin_generation,
                 allow_rerank=allow_rerank,
+                # A flush is planned after every tool round and on every Stop,
+                # nearly always with nothing to send, and an empty plan is
+                # never admitted: skip the storage read it could not use.
+                voice_reports=bool(content),
             ),
         )
 
@@ -21572,8 +21576,14 @@ class ChatSession:
         *,
         origin_generation: int = 0,
         allow_rerank: bool = True,
+        voice_reports: bool = True,
     ) -> _GenuineUserTurnPlan:
-        """Plan all metadata derived from an admitted human turn."""
+        """Plan all metadata derived from an admitted human turn.
+
+        *voice_reports* is False only for a plan that cannot be admitted (an
+        empty queued flush).  It is not derived from *content* here: a send
+        that carries only attachments has none and is still a turn.
+        """
         principal = principal_id.strip()
         return _GenuineUserTurnPlan(
             content=content,
@@ -21584,7 +21594,7 @@ class ChatSession:
                 origin_generation=origin_generation,
                 allow_rerank=allow_rerank,
             ),
-            voice_reports=self._plan_voice_reports(),
+            voice_reports=self._plan_voice_reports() if voice_reports else (),
         )
 
     def _plan_voice_reports(self) -> tuple[dict[str, Any], ...]:

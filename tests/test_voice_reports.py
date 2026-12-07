@@ -445,6 +445,29 @@ class TestOffer:
         assert real_list(_COORD, ("offered",))[0]["report_id"] == report["report_id"]
         assert isinstance(plan, _GenuineUserTurnPlan)
 
+    def test_an_empty_queued_flush_reads_no_reports(self, storage: Any, monkeypatch: Any) -> None:
+        """A queued flush is planned after every tool round and on every Stop,
+        nearly always with nothing to send.  An empty plan is never admitted,
+        so it must not cost a storage read; one with text reads as a send does."""
+        report = _report(storage)
+        session = _voice_session()
+        reads: list[int] = []
+        real_list = storage.list_voice_reports
+
+        def _list(*args: Any, **kwargs: Any) -> Any:
+            reads.append(1)
+            return real_list(*args, **kwargs)
+
+        monkeypatch.setattr(storage, "list_voice_reports", _list)
+
+        empty = session._prepare_queued_flush("", include_queue=False)
+        assert empty.turn.content == "" and empty.turn.voice_reports == ()
+        assert reads == []
+
+        plan = session._prepare_queued_flush("go on", include_queue=False)
+        assert [row["report_id"] for row in plan.turn.voice_reports] == [report["report_id"]]
+        assert len(reads) == 1
+
     def test_a_failed_mark_does_not_fail_the_turn(self, storage: Any, monkeypatch: Any) -> None:
         _report(storage)
         session = _voice_session()
