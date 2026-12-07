@@ -87,8 +87,16 @@ export function createVoiceLoop(opts) {
   let micPending = false;
   // The mic reported a recording and has not yet said where it went.  Only a
   // recording that then ends with no upload is restarted (see onMicState), so
-  // a microphone that cannot open is never retried in a loop.
+  // a microphone that cannot open is never retried in a loop.  disable()
+  // leaves it set: a recording still closing when the mode goes off and
+  // straight back on reports its end late, and that end is what opens the mic
+  // the new entry was refused.
   let micRecorded = false;
+  // An empty recording was restarted and no clip has gone up since.  The next
+  // empty one is not restarted: a microphone whose recordings keep ending
+  // empty would be opened and closed for as long as voice mode is on.  Every
+  // other listening entry clears it.
+  let emptyRestarted = false;
   // The user's mic switch; see the header.  Independent of `state`.
   let muted = false;
   // The quiet-minute countdown, armed only while the mic is open.  `idleSeq`
@@ -132,9 +140,10 @@ export function createVoiceLoop(opts) {
   // startListening returns false when it could not open the mic; that refusal
   // is remembered, not retried in a loop, so a busy coordinator costs one
   // delayed start instead of a microphone fighting the turn.
-  function enterListening() {
+  function enterListening(afterEmptyClip) {
     state = "listening";
     resetTurn();
+    emptyRestarted = afterEmptyClip === true;
     if (muted) {
       micPending = false;
       setStatus("muted");
@@ -356,8 +365,11 @@ export function createVoiceLoop(opts) {
     }
     // A recording that ended with nothing to upload (an empty clip) reports
     // idle straight from recording: the mic is closed while the loop still
-    // says listening, and no transcript will come to move it on.
-    if (state === "listening" && recorded) enterListening();
+    // says listening, and no transcript will come to move it on.  One such
+    // restart per listening entry (see emptyRestarted).
+    if (state === "listening" && recorded && !emptyRestarted) {
+      enterListening(true);
+    }
   }
 
   return {
