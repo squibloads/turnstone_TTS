@@ -138,3 +138,14 @@ def test_a_text_orchestrator_reads_a_voice_memory_only_through_a_project() -> No
         assert "orchestrator" in text, f"positive control: {label} names the orchestrator"
         assert "orchestrator or interactive session" not in text, label
         assert re.search(r"orchestrator[^.]*\bonly through a project\b", text), label
+
+
+def test_voice_doc_says_who_reads_a_global_row_and_what_the_migration_published() -> None:
+    """An unattached voice save lands in ``global``, which every user reads.
+    The retired ``voice`` scope was private to its user, so the docs have to
+    say the migration published those rows and kept one row per name."""
+    section = _voice_memories_section()
+    assert "retired `voice` scope" in section, "positive control: the migration is mentioned"
+    assert "visible to every user" in section
+    assert "private to the user who saved them" in section
+    assert "only the newest" in section

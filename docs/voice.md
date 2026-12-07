@@ -801,13 +801,14 @@ A voice session does not have a memory scope of its own. It uses the same
 scopes as an interactive session: `global`, its own `workstream`, `user`, and
 the attached `project`. A voice conversation is for spitballing and setting
 work up for an orchestrator, so the point is that what you say is visible where
-the work continues. An interactive session reads the `global` rows a voice
-session saved, and every voice session that user opens sees the same
-`global`/`user` rows. A text orchestrator is different: it reads its own
-`coordinator` scope and the attached `project`, never `global` or `user`, so it
-reads a voice memory only through a project both sessions are attached to. An
-unscoped save follows the interactive rule too: it lands in the attached
-`project` when there is one, otherwise in `global`.
+the work continues. A `global` row is visible to every user and workstream on
+the deployment, so any interactive or voice session reads the `global` rows a
+voice session saved. A `user` row follows you into your other interactive and
+voice sessions and no other user reads it. A text orchestrator is different: it
+reads its own `coordinator` scope and the attached `project`, never `global` or
+`user`, so it reads a voice memory only through a project both sessions are
+attached to. An unscoped save follows the interactive rule too: it lands in the
+attached `project` when there is one, otherwise in `global`.
 
 A voice coordinator is still a coordinator by kind, but it can never read or
 write the `coordinator` scope. That private namespace accumulates working
@@ -822,7 +823,9 @@ Voice memories use the same body-free metadata index and
 lists exactly the rows an interactive session for the same user would see. See
 [Structured Memory](memory.md#memory-scopes) for the mechanics. Rows written
 under the retired `voice` scope during earlier releases were migrated into the
-`global` scope.
+`global` scope. Those rows were private to the user who saved them and are now
+visible to every user. Where a voice row shared its name with a `global` row or
+with another user's voice row, only the newest was kept.
 
 ### Starting agents
 
