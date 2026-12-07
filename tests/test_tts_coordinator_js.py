@@ -114,7 +114,11 @@ _PRELUDE = "\n".join(
 
 
 def _run(body: str, extra: str = "") -> Any:
-    src = _PRELUDE + extra + f"\n(async () => {{\n{body}\n}})().catch((e) => {{ console.error(e); process.exit(1); }});"
+    src = (
+        _PRELUDE
+        + extra
+        + f"\n(async () => {{\n{body}\n}})().catch((e) => {{ console.error(e); process.exit(1); }});"
+    )
     r = run_node_source(src)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout.strip().splitlines()[-1])

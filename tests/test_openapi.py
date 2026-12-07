@@ -587,3 +587,12 @@ class TestCheckedInArtifactFreshness:
             "openapi-console.json is stale; regenerate with "
             "`uv run python scripts/generate-types.py` in sdk/typescript/"
         )
+
+
+def test_console_tts_documents_its_busy_answer():
+    """The console's read-aloud route answers 429 with Retry-After when both of its
+    synthesis threads are taken, as the node's does; the spec has to say so."""
+    from turnstone.api.console_spec import build_console_spec
+
+    responses = build_console_spec()["paths"]["/v1/api/tts"]["post"]["responses"]
+    assert "429" in responses

@@ -280,3 +280,16 @@ def test_models_role_aliases_blank_without_config_store(storage: Any) -> None:
     body = client.get("/v1/api/models").json()
     assert body["tts_default_alias"] == ""
     assert body["stt_default_alias"] == ""
+
+
+def test_teardown_shuts_the_speech_threads_down_off_the_event_loop() -> None:
+    # The pool's shutdown waits for a synthesis thread that can sit in a backend
+    # read for over a minute.  The console lifespan offloads its other blocking
+    # teardown steps so the loop keeps moving; this one belongs with them.
+    import inspect
+
+    from turnstone.console import server as console_server
+
+    teardown = inspect.getsource(console_server._lifespan)
+    assert "await asyncio.to_thread(app.state.tts.shutdown)" in teardown
+    assert "app.state.tts.shutdown()" not in teardown
