@@ -222,6 +222,15 @@ def test_the_idle_mute_defaults_to_a_minute() -> None:
     assert stt_config_payload(config_store=_store({}))["voice_idle_mute_seconds"] == 60
 
 
+def test_the_idle_mute_help_says_it_needs_auto_stop() -> None:
+    """The pane arms the idle mute only with audio.stt_auto_stop on; without it
+    the mic button is not a mute switch.  The help text did not say so, so an
+    operator with auto-stop off could set this and believe the mic was guarded."""
+    from turnstone.core.settings_registry import SETTINGS
+
+    assert "audio.stt_auto_stop" in SETTINGS["audio.voice_idle_mute_seconds"].help
+
+
 def test_zero_turns_the_idle_mute_off() -> None:
     body = stt_config_payload(config_store=_store({"audio.voice_idle_mute_seconds": 0}))
     assert body["voice_idle_mute_seconds"] == 0

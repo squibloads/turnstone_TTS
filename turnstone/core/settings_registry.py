@@ -820,7 +820,9 @@ def _build_registry() -> dict[str, SettingDef]:
             "instruction. After this many seconds with the mic open and no speech heard, "
             "voice mode turns its own microphone off. Voice mode stays on and replies still "
             "play; press the mic to listen again. Time spent waiting for or playing a reply "
-            "does not count. The default is 60 seconds; 0 never turns it off.",
+            "does not count. The default is 60 seconds; 0 never turns it off. It has no "
+            "effect while audio.stt_auto_stop is off: the mic button then ends a spoken "
+            "turn and is not a mic switch.",
             reference_url=VOICE_DOCS_URL + "#idle-microphone",
         ),
         SettingDef(

@@ -1191,9 +1191,9 @@ A voice session left open is a live microphone. Talking to someone in the room
 ("yeah, go ahead and delete that") or to another model in another tab would be
 heard and sent as an instruction. So after this many seconds with the mic open
 and no speech heard, voice mode turns its own mic off. It is the same switch as
-the mic button: the status line reads **Mic off — replies still play**, voice
-mode stays on, and anything still coming is read aloud. Press the mic button to
-listen again.
+the mic button, and the status line reads **Mic off after a quiet stretch —
+press the mic to listen**. Voice mode stays on, and anything still coming is
+read aloud. Press the mic button to listen again.
 
 Only open-mic time counts. Speech restarts the clock, and the time spent
 waiting for a reply or playing one does not count, so a long job never mutes
