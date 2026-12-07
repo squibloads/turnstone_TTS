@@ -1100,6 +1100,22 @@ console.log(JSON.stringify({ armed, muted: voiceLoop.muted, mode: voiceModeOn,
     assert "press the mic" in out["status"].lower()
 
 
+def test_the_idle_mute_is_not_armed_without_auto_stop() -> None:
+    """Without auto-stop there is no voice detector and no mute switch: the
+    recording runs until the user presses the mic.  A countdown from mic-open
+    would discard that clip mid-sentence and leave the mode muted, with a mic
+    button that only starts plain dictation."""
+    out = _run(
+        "autoStop = false;\n"
+        + _voice_on()
+        + """
+console.log(JSON.stringify({ armed: loopTimers.filter((t) => !t.cleared).length,
+  mode: voiceModeOn, started: mic.started }));
+"""
+    )
+    assert out == {"armed": 0, "mode": True, "started": 1}
+
+
 def test_an_idle_mute_of_zero_never_arms() -> None:
     out = _run(
         """

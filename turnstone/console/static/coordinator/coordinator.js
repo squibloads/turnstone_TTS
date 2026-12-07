@@ -6027,8 +6027,12 @@ function createCoordinatorPane(root, wsId, opts) {
       send: (text) => _sendVoiceText(text),
       setStatus: _voiceSetStatus,
       // A forgotten session must not stay a live microphone: after this long
-      // with the mic open and nothing heard, the loop mutes itself.
-      idleMuteMs: voiceIdleMuteSeconds * 1000,
+      // with the mic open and nothing heard, the loop mutes itself.  Only with
+      // auto-stop: without it nothing hears speech and the mic button is not a
+      // mute switch, so the count would discard the recording the user is
+      // still making and leave a mute the button cannot undo.  A recording
+      // nobody ends is never sent, so there is nothing to guard there.
+      idleMuteMs: voiceAutoStop ? voiceIdleMuteSeconds * 1000 : 0,
       onIdleMute: () => {
         _voicePaintMute();
         _voiceSetStatus("idle-muted");
