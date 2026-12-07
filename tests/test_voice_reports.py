@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tests._session_helpers import make_session
+from tests._session_helpers import make_registered_session, make_session
 from turnstone.console.coordinator_adapter import CoordinatorAdapter
 from turnstone.core.personas import PersonaSnapshot
 from turnstone.core.storage._registry import init_storage, is_storage_initialized, reset_storage
@@ -291,7 +291,9 @@ class TestCapture:
 # ---------------------------------------------------------------------------
 
 
-def _voice_session(*, ws_id: str = _COORD) -> Any:
+def _voice_session(*, ws_id: str = _COORD, registered: bool = False) -> Any:
+    """*registered* gives the session a durable workstream row, which a test
+    needs before it can read back what the session stored."""
     kwargs: dict[str, Any] = dict(
         ws_id=ws_id,
         user_id="u1",
@@ -300,7 +302,7 @@ def _voice_session(*, ws_id: str = _COORD) -> Any:
             name="voice", prompt="", tools=None, mcp=True, memory=True
         ),
     )
-    session = make_session(**kwargs)
+    session = (make_registered_session if registered else make_session)(**kwargs)
     return session
 
 
@@ -409,7 +411,7 @@ class TestOffer:
         from turnstone.core.session import _GenuineUserTurnPlan
 
         report = _report(storage)
-        session = _voice_session()
+        session = _voice_session(registered=True)
         calls: list[str] = []
         real_list = storage.list_voice_reports
         real_update = storage.update_voice_report_state
@@ -440,6 +442,9 @@ class TestOffer:
         for write in deferred[:-1]:
             write()
         assert calls == []
+        # ... and the note's row really is stored by then, not just queued.
+        stored = [row.get("_source") for row in storage.load_messages(_COORD)]
+        assert "voice_reports" in stored, stored
         deferred[-1]()
         assert calls == ["update"]
         assert real_list(_COORD, ("offered",))[0]["report_id"] == report["report_id"]
