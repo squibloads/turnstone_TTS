@@ -329,9 +329,17 @@ class TestUnicodeCaseFolds:
 
 
 def _elapsed(text: str) -> float:
-    start = time.perf_counter()
-    normalize_for_speech(text)
-    return time.perf_counter() - start
+    """Best of three runs, so one slow run on a busy machine is not a failure.
+
+    These tests guard against a rule that backtracks: on 50,000 characters
+    that costs seconds, where every rule here takes well under half a second.
+    """
+    best = float("inf")
+    for _ in range(3):
+        start = time.perf_counter()
+        normalize_for_speech(text)
+        best = min(best, time.perf_counter() - start)
+    return best
 
 
 def test_timing_long_whitespace_run() -> None:
@@ -339,7 +347,9 @@ def test_timing_long_whitespace_run() -> None:
 
 
 def test_timing_repeated_dotted_thousands() -> None:
-    assert _elapsed("1.000." * 8_334) < 0.1
+    # Linear, and 0.1 s on a 2020 workstation core, so the old 0.1 s limit
+    # failed whenever the machine was doing anything else.
+    assert _elapsed("1.000." * 8_334) < 0.5
 
 
 def test_timing_long_dotted_chain() -> None:
