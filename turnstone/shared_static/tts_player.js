@@ -34,13 +34,25 @@ const _voiceRolesPromises = {};
 export function getVoiceRoles(base) {
   base = base || "";
   if (!_voiceRolesPromises[base]) {
-    _voiceRolesPromises[base] = authFetch(base + "/v1/api/models")
-      .then((r) => (r.ok ? r.json() : {}))
-      .then((d) => ({
-        stt: !!(d && d.stt_default_alias),
-        tts: !!(d && d.tts_default_alias),
-      }))
-      .catch(() => ({ stt: false, tts: false }));
+    // Only a good answer is kept.  A probe that failed (signed out, the
+    // server down, an error answer) says "no roles" to the callers waiting on
+    // it and is then forgotten, so the next pane to ask probes again: without
+    // this the speaker and the mic stayed hidden after the user signed back
+    // in, until the page was reloaded.
+    const forget = () => {
+      if (_voiceRolesPromises[base] === probe) delete _voiceRolesPromises[base];
+      return { stt: false, tts: false };
+    };
+    const probe = authFetch(base + "/v1/api/models")
+      .then((r) => {
+        if (!r.ok) return forget();
+        return r.json().then((d) => ({
+          stt: !!(d && d.stt_default_alias),
+          tts: !!(d && d.tts_default_alias),
+        }));
+      })
+      .catch(forget);
+    _voiceRolesPromises[base] = probe;
   }
   return _voiceRolesPromises[base];
 }
@@ -688,6 +700,9 @@ export function extractSpeechSegments(bodyEl, profile) {
       if (child.nodeType !== 1) continue;
       const cls = child.classList;
       if (cls.contains("katex") || cls.contains("katex-display")) continue;
+      // A Markdown image is a click-to-load placeholder (renderer.js) until
+      // the user loads it: silent, like the <img> that replaces it.
+      if (cls.contains("img-placeholder")) continue;
       if (child.tagName === "CODE" && child.textContent.length >= p.inline_code_max_chars) {
         // Adjacent markers collapse, except across a cell boundary: each
         // long-code cell of a row keeps its own.  An empty marker skips the
