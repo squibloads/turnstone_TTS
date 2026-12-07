@@ -305,6 +305,31 @@ console.log(JSON.stringify({ shown: shown(), state: voiceLoop && voiceLoop.state
     assert out["state"] is None  # the mode never started
 
 
+def test_an_open_pane_reads_the_setting_once() -> None:
+    """docs/voice.md: a pane reads audio.voice_mode_enabled when it opens.
+    Turning the setting off afterwards reaches panes opened later, not this
+    one, even when the roles resolve again."""
+    out = _run(
+        _show()
+        + """
+voiceSetting = true;
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+const before = shown();
+voiceSetting = false;                                // the operator turns it off
+_applyVoiceRoles({ stt: true, tts: true });          // the roles resolve again
+"""
+        + _settle()
+        + """
+console.log(JSON.stringify({ before, after: shown() }));
+"""
+    )
+    assert out["before"] == ["", "false"]
+    assert out["after"] == ["", "false"]
+
+
 def test_a_failed_settings_probe_defaults_to_offering_the_button() -> None:
     """Missing field or a dead probe = the registry default, which is on."""
     out = _run(
@@ -498,6 +523,45 @@ console.log(JSON.stringify({
     assert out["shown"] == "none"
     assert out["stopped"] >= 1  # the mic was closed with the mode
     assert out["state"] == "off"
+
+
+def test_the_delta_that_starts_a_run_without_done_is_dropped_not_thrown() -> None:
+    """The stand-down for a run with no `done` cancels the stream it was just
+    handed.  The content delta that started the run has to stop there: fed into
+    the cleared handle it threw in the middle of rendering the reply."""
+    out = _run(
+        """
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+if (!voiceModeOn) _voiceToggle();                    // the user's click
+const made = [];
+ttsPlayer.stream = () => {
+  const r = {                                        // no done
+    pushed: [], cancelled: false,
+    push(text) { this.pushed.push(text); }, end() {}, cancel() { this.cancelled = true; },
+  };
+  made.push(r);
+  return r;
+};
+const wasOn = voiceModeOn;
+let threw = null;
+try { _feedTtsStream("Hello there."); } catch (e) { threw = String(e); }
+console.log(JSON.stringify({
+  wasOn, threw, mode: voiceModeOn, cleared: ttsStream === null,
+  runs: made.length, pushed: made.length ? made[0].pushed.length : -1,
+  cancelled: made.length ? made[0].cancelled : null,
+}));
+"""
+    )
+    assert out["wasOn"] is True
+    assert out["threw"] is None
+    assert out["mode"] is False  # stood down, as for any run that cannot report its end
+    assert out["cleared"] is True
+    assert out["runs"] == 1
+    assert out["pushed"] == 0
+    assert out["cancelled"] is True
 
 
 def test_a_stream_run_with_empty_heard_plays_the_finished_reply() -> None:
