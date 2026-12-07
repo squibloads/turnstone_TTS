@@ -1558,6 +1558,10 @@ class Pane {
             doneBodyEl.textContent = doneBuffer;
           }
         }
+        // The segment that just ended is a finished reply even when the turn
+        // goes on (text, a tool call, more text), so it gets its speaker now.
+        // Retry still moves only when the turn goes idle.
+        this._addTtsActionsToFinished();
         this.scrollToBottom();
         break;
       }
@@ -2280,8 +2284,9 @@ class Pane {
   // its speaker: replies are only ever added at the tail, so everything
   // before it was handled by an earlier pass (the full walk happens once per
   // replay or role resolution, when no reply has one yet).  The bubble still
-  // streaming is skipped so half a reply is never read; the settle edge
-  // (_attachRetryToLastAssistant) picks it up.
+  // streaming is skipped so half a reply is never read; it gets its speaker
+  // when its stream ends (stream_end), and the settle edge
+  // (_attachRetryToLastAssistant) covers replies built without a stream.
   _addTtsActionsToFinished() {
     if (!(this._voiceRoles && this._voiceRoles.tts) || !this.messagesEl) return;
     for (

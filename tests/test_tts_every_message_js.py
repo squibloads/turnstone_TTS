@@ -45,6 +45,12 @@ _PANE_METHODS = "\n".join(
         "_stopTTS() {",
     )
 )
+# The stream_end branch of the event handler, as a method: the segment-end edge.
+_STREAM_END = (
+    " _streamEnd() { switch (1) { case 1: "
+    + extract_braced(_SRC, 'case "stream_end": {')[len('case "stream_end": ') :]
+    + " } }"
+)
 _COPY_FNS = "\n".join(
     extract_braced(_COPY, sig)
     for sig in (
@@ -127,7 +133,7 @@ const names = (el) => el.children.filter((c) => c.className.includes("msg-action
   .flatMap((bar) => bar.children.map((b) => b.className.split(" ").find((c) => /^msg-(retry|tts|copy)-btn$/.test(c)).slice(4, -4)));
 """
 
-_PRELUDE = _DOM + _COPY_FNS + _HELPERS.replace("METHODS", _PANE_METHODS)
+_PRELUDE = _DOM + _COPY_FNS + _HELPERS.replace("METHODS", _PANE_METHODS + _STREAM_END)
 
 
 def _run(body: str) -> Any:
@@ -219,3 +225,25 @@ console.log(JSON.stringify(names(a)));
 """
     )
     assert out == ["tts", "copy"]
+
+
+def test_a_finished_segment_gets_its_speaker_while_the_turn_goes_on() -> None:
+    """A turn can be text, a tool call, then more text.  The first segment is a
+    finished reply as soon as its stream ends, so it gets its speaker then, not
+    when the whole turn goes idle.  Retry still waits for idle."""
+    out = _run(
+        """
+const T = mkPane(true);
+globalThis.resetCompactionHolder = () => {};
+globalThis.streamingRenderFinalize = () => {};
+T._reasoningActivity = { finish() {} };
+T.scrollToBottom = () => {};
+const live = bubble(T);
+T.currentAssistantEl = live; T.currentAssistantBodyEl = live.children[0]; T.contentBuffer = "hi";
+T.busy = true;
+const during = names(live);
+T._streamEnd();                         // segment ends; the turn is still running
+console.log(JSON.stringify([during, names(live), T.currentAssistantEl]));
+"""
+    )
+    assert out == [["copy"], ["tts", "copy"], None]
