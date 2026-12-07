@@ -727,7 +727,8 @@ CONSOLE_ENDPOINTS: list[EndpointSpec] = [
         "Stream the transcript of a short audio clip as plain-text deltas "
         "(multipart/form-data, field 'audio') for lower perceived latency than "
         "the JSON route.  Setup failures surface as 429/502/503 before any "
-        "bytes are sent.",
+        "bytes are sent.  Once the 200 has started, a backend failure ends the "
+        "body early: the client gets the transcript so far and no error status.",
         error_codes=[400, 403, 404, 413, 429, 502, 503],
         tags=["Coordinator"],
     ),
