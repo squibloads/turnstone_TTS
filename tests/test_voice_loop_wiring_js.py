@@ -881,3 +881,67 @@ console.log(JSON.stringify({ opened, idle, after: { state: voiceLoop.state, star
     assert out["idle"] == {"state": "speaking", "started": 0}
     assert out["after"] == {"state": "listening", "started": 1}
 
+
+def test_turning_voice_mode_off_stops_what_is_playing() -> None:
+    """The stream handle is dropped at stream_end while its run keeps speaking,
+    so cancelling the handle alone left the reply playing in a pane whose voice
+    mode was off."""
+    out = _run(
+        _VOICE_ON
+        + """
+composer.value = "hello";
+mic.opts.onTranscript("hello");
+_feedTtsStream("The reply. ");
+_endTtsStream();                                // stream_end: the run keeps draining
+const before = ttsLog.stops;
+_voiceTurnOff();
+console.log(JSON.stringify({ before, stops: ttsLog.stops, mode: voiceModeOn }));
+"""
+    )
+    assert out == {"before": 0, "stops": 1, "mode": False}
+
+
+def test_turning_voice_mode_off_stops_the_finished_reply_fallback() -> None:
+    """With audio.tts_stream off every voice reply is spoken through play(),
+    whose run the pane never held, so turning the mode off could not stop it."""
+    out = _run(
+        _VOICE_ON
+        + """
+const el = bubble();
+currentAssistantEl = el;
+composer.value = "hello";
+mic.opts.onTranscript("hello");
+_feedTtsStream("the reply ");
+ttsLog.streams[0].resolve({ reason: "finished", heard: [] });   // the gate was off
+await tick();
+finishAssistantStream();                        // the settled reply is played instead
+const played = ttsLog.plays.length;
+_voiceTurnOff();
+console.log(JSON.stringify({ played, stops: ttsLog.stops }));
+""",
+        extra=_BUBBLE,
+    )
+    assert out == {"played": 1, "stops": 1}
+
+
+def test_a_reply_still_waiting_for_its_speaker_is_not_spoken_after_voice_mode_goes_off() -> None:
+    """The reply whose stream run made no audio waits for its bubble to settle.
+    Turning the mode off in between has to forget it, or the settle edge reads
+    the reply aloud into a pane that is no longer in voice mode."""
+    out = _run(
+        _VOICE_ON
+        + """
+const el = bubble();
+currentAssistantEl = el;
+composer.value = "hello";
+mic.opts.onTranscript("hello");
+_feedTtsStream("the reply ");
+ttsLog.streams[0].resolve({ reason: "finished", heard: [] });
+await tick();                                   // waiting: the bubble is still streaming
+_voiceTurnOff();
+finishAssistantStream();                        // the reply settles with the mode off
+console.log(JSON.stringify({ plays: ttsLog.plays.length }));
+""",
+        extra=_BUBBLE,
+    )
+    assert out == {"plays": 0}
