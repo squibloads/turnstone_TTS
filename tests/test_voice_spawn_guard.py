@@ -9,7 +9,9 @@ the tests build the session the same way the console factory does.
 
 from __future__ import annotations
 
+import itertools
 import json
+import re
 import threading
 from typing import Any
 from unittest.mock import MagicMock
@@ -203,11 +205,13 @@ def test_voice_second_spawn_in_same_turn_is_denied(monkeypatch):
     assert coord.spawn.call_count == 1
 
 
-def test_voice_unbacked_flag_keeps_the_confirmation_denial(
+def test_voice_unbacked_flag_is_told_how_a_count_has_to_be_said(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The flag was set, but the user's words did not name the count, so the
-    refusal still asks for that confirmation."""
+    """The flag was set, but the user's words did not name a count.  The
+    user's go-ahead is enough for one more agent, because their next message
+    opens a new turn; the refusal adds what a wider turn needs, since the
+    model thought it already had one."""
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.return_value = _spawn_result()
     _append_user_turn(sess, "go ahead")
@@ -220,9 +224,17 @@ def test_voice_unbacked_flag_keeps_the_confirmation_denial(
         _tc("spawn_workstream", {"initial_message": "two", "user_requested_count": True})
     )
     assert "error" in second
-    assert "Ask the user to confirm the number" in second["error"]
+    assert "has already started 1" in second["error"]
+    assert "Ask the user before starting another." in second["error"]
+    assert "with the word agents" in second["error"]
+    assert '"2 agents"' in second["error"]
     assert "user_requested_count" in second["error"]
+    assert "confirm the number" not in second["error"]
     assert coord.spawn.call_count == 1
+
+    _append_user_turn(sess, "yes")
+    third = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "two"}, "call-3"))
+    assert "error" not in third
 
 
 def test_voice_budget_resets_on_a_genuine_user_turn(monkeypatch):
@@ -668,12 +680,17 @@ def test_voice_four_agent_batch_without_the_flag_is_refused(monkeypatch):
     batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(4)))
 
     assert "error" in batch
-    assert "at most 1 agent" in batch["error"]
+    assert "at most 4 agents" in batch["error"]
     assert "whole batch" in batch["error"]
-    # No flag on the call, so the base wording applies here too.
-    assert "Ask the user before starting another." in batch["error"]
-    assert "user_requested_count" not in batch["error"]
+    # The user did name four, so there is nothing to ask them: the refusal
+    # says the same batch starts once the call carries the flag.
+    assert "At most 4 can start now, in a call that sets user_requested_count." in batch["error"]
+    assert "sk the user" not in batch["error"]
+    assert "with the word agents" not in batch["error"]
     assert coord.spawn.call_count == 0
+
+    retry = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), "call-2"))
+    assert "error" not in retry
 
 
 def test_voice_spawn_four_agents_batch_is_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -759,25 +776,49 @@ def test_voice_flag_without_a_count_in_the_user_message_is_refused(monkeypatch):
 
     assert "error" in batch
     assert "at most 1 agent" in batch["error"]
-    assert "Ask the user to confirm the number" in batch["error"]
+    assert "At most 1 can start now." in batch["error"]
+    assert "with the word agents" in batch["error"]
+    assert '"4 agents"' in batch["error"]
     assert "user_requested_count" in batch["error"]
     assert coord.spawn.call_count == 0
 
 
-def test_the_confirmation_refusal_says_how_the_count_must_be_said() -> None:
-    """A spoken "yes" or "four" names no count the guard can find, so a retry
-    after that reply is refused again.  The refusal tells the model what the
-    user has to say."""
-    single = ChatSession._voice_spawn_denial(1, flagged=True)
-    batch = ChatSession._voice_batch_spawn_denial(4, 1, flagged=True)
+def _refusal(count: int, *, batch: bool, flagged: bool = False, **state: int) -> str:
+    """The refusal for one state, with the defaults of a fresh turn."""
+    base = state.get("base", 1)
+    ceiling = state.get("ceiling", 4)
+    named = state.get("named", 0)
+    turn_cap = max(base, min(named, ceiling)) if base > 0 else 0
+    reach = max(base, min(ceiling, 10)) if base > 0 else 0
+    return ChatSession._voice_spawn_refusal(
+        count,
+        batch=batch,
+        flagged=flagged,
+        base=base,
+        turn_cap=turn_cap,
+        reach=reach,
+        started=state.get("started", 0),
+    )
+
+
+def test_the_refusal_says_how_the_count_must_be_said() -> None:
+    """A spoken "yes" or "four" names no count the guard can find, so a batch
+    sent again after that reply is refused again.  The refusal tells the model
+    what the user has to say."""
+    single = _refusal(1, batch=False, flagged=True, started=1)
+    batch = _refusal(4, batch=True, flagged=True)
     for text in (single, batch):
         assert "with the word agents" in text
         assert "user_requested_count" in text
     assert '"2 agents"' in single
     assert '"4 agents"' in batch
-    # Without the flag there is no number to confirm, so none is asked for.
-    assert "with the word agents" not in ChatSession._voice_spawn_denial(1)
-    assert "with the word agents" not in ChatSession._voice_batch_spawn_denial(4, 1)
+    # A batch names its number by its size, flag or no flag.
+    assert '"4 agents"' in _refusal(4, batch=True)
+    # One more agent without the flag has no number: the go-ahead is enough.
+    plain = _refusal(1, batch=False, started=1)
+    assert "with the word agents" not in plain
+    assert "user_requested_count" not in plain
+    assert plain.endswith("Ask the user before starting another.")
 
 
 @pytest.mark.parametrize(
@@ -814,7 +855,8 @@ def test_a_batch_over_the_ceiling_is_not_asked_for_again(monkeypatch):
     assert '"6 agents"' not in refused["error"]
     assert "confirm the number" not in refused["error"]
     assert "at most 4 agents" in refused["error"]
-    assert "the most is 4" in refused["error"]
+    assert "The most one turn can start is 4." in refused["error"]
+    assert "At most 4 can start now, in a call that sets user_requested_count." in refused["error"]
     assert "whole batch" in refused["error"]
     # What the refusal allows does start, in the same turn.
     retry = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), call_id="c2"))
@@ -828,7 +870,9 @@ def test_an_unbacked_batch_over_the_ceiling_is_told_the_count_that_works(monkeyp
     refused = sess._prepare_tool(_tc("spawn_batch", _batch_args(6, requested=True)))
 
     assert "error" in refused
-    assert "at most 1 agent per turn, or 4 when the user names that many" in refused["error"]
+    assert "at most 1 agent this turn" in refused["error"]
+    assert "At most 1 can start now." in refused["error"]
+    assert "The most one turn can start is 4." in refused["error"]
     assert '"6 agents"' not in refused["error"]
     assert '"4 agents"' in refused["error"]
 
@@ -862,21 +906,30 @@ def test_a_single_spawn_at_the_ceiling_is_not_told_to_ask_for_one_more(monkeypat
 
     assert "error" in fifth
     assert "at most 4 agents" in fifth["error"]
+    assert "has already started 4" in fifth["error"]
     assert '"5 agents"' not in fifth["error"]
     assert "Ask the user before starting another" in fifth["error"]
+    assert "Naming a larger number does not raise that." in fifth["error"]
 
 
 @pytest.mark.parametrize(
-    ("cap", "reach", "example"),
-    [(1, 4, '"2 agents"'), (3, 4, '"4 agents"'), (4, 4, None), (10, 10, None), (1, 1, None)],
+    ("state", "example"),
+    [
+        ({"started": 1}, '"2 agents"'),
+        ({"named": 3, "started": 3}, '"4 agents"'),
+        ({"named": 4, "started": 4}, None),
+        ({"base": 10, "ceiling": 10, "started": 10}, None),
+        ({"ceiling": 0, "started": 1}, None),
+    ],
 )
 def test_the_single_refusal_only_names_a_count_that_can_pass(
-    cap: int, reach: int, example: str | None
+    state: dict[str, int], example: str | None
 ) -> None:
-    text = ChatSession._voice_spawn_denial(cap, flagged=True, reach=reach)
+    text = _refusal(1, batch=False, flagged=True, **state)
     if example is None:
         assert "with the word agents" not in text
-        assert f'"{cap + 1} agents"' not in text
+        assert ' agents"' not in text
+        assert "Naming a larger number does not raise that." in text
     else:
         assert example in text
 
@@ -913,8 +966,15 @@ def test_voice_flag_count_below_the_batch_size_is_refused(monkeypatch):
     batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
 
     assert "error" in batch
-    assert "at most 1 agent" in batch["error"]
+    # The two the user named are the turn's budget; four need the user to say
+    # four.
+    assert "at most 2 agents" in batch["error"]
+    assert "At most 2 can start now, in a call that sets user_requested_count." in batch["error"]
+    assert '"4 agents"' in batch["error"]
     assert coord.spawn.call_count == 0
+
+    two = sess._prepare_tool(_tc("spawn_batch", _batch_args(2, requested=True), "call-2"))
+    assert "error" not in two
 
 
 def test_voice_batch_above_the_requested_ceiling_is_refused(monkeypatch):
@@ -1214,3 +1274,237 @@ def test_voice_skill_refused_at_exec_costs_no_slot(monkeypatch):
 
     assert coord.spawn.call_count == 0
     assert sess._voice_spawns_this_turn == 0
+
+
+# ---------------------------------------------------------------------------
+# What a refusal says
+# ---------------------------------------------------------------------------
+
+
+def test_a_batch_over_the_cap_is_told_what_can_start_now(monkeypatch):
+    """ "Start one researcher and one engineer" names no count, so at the
+    default cap the batch of two is refused.  "Ask the user before starting
+    another" led nowhere from there: the user says yes and the same batch is
+    refused again.  The refusal says what does start, and what the user has to
+    say for both at once."""
+    sess, coord, _ui = _make_session(monkeypatch, voice=True)
+    coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
+    _append_user_turn(sess, "start one researcher and one engineer")
+
+    refused = sess._prepare_tool(_tc("spawn_batch", _batch_args(2)))
+
+    assert "error" in refused
+    assert "At most 1 can start now." in refused["error"]
+    assert '"2 agents"' in refused["error"]
+    assert "Ask the user before starting another" not in refused["error"]
+
+    one = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "research"}, "call-2"))
+    assert "error" not in one
+    sess._exec_spawn_workstream(one)
+
+    _append_user_turn(sess, "yes, two agents")
+    both = sess._prepare_tool(_tc("spawn_batch", _batch_args(2, requested=True), "call-3"))
+    assert "error" not in both
+
+
+def test_a_refusal_counts_the_agents_the_turn_already_started(monkeypatch):
+    """One of the four the user named is running, so a batch of four more is
+    over the budget.  The refusal used to state the cap and ask the user to
+    confirm "4 agents", which they had just said; it says how many are left."""
+    sess, coord, _ui = _make_session(monkeypatch, voice=True)
+    coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
+    _append_user_turn(sess, "start four agents")
+    first = sess._prepare_tool(
+        _tc("spawn_workstream", {"initial_message": "one", "user_requested_count": True})
+    )
+    sess._exec_spawn_workstream(first)
+
+    refused = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), "call-2"))
+
+    assert "error" in refused
+    assert "at most 4 agents this turn and has already started 1" in refused["error"]
+    assert "At most 3 can start now, in a call that sets user_requested_count." in refused["error"]
+    assert '"4 agents"' not in refused["error"]
+
+    rest = sess._prepare_tool(_tc("spawn_batch", _batch_args(3, requested=True), "call-3"))
+    assert "error" not in rest
+
+
+def test_a_batch_past_the_named_count_is_told_what_that_count_starts(monkeypatch):
+    """The user named two, which is also the ceiling, and the batch holds
+    three.  Two start now; the refusal must not send the model back to the
+    user for the "2 agents" they already said."""
+    sess, _coord, _ui = _make_session(
+        monkeypatch, voice=True, settings={"coordinator.voice_max_requested_agents": 2}
+    )
+    _append_user_turn(sess, "use two agents")
+
+    refused = sess._prepare_tool(_tc("spawn_batch", _batch_args(3, requested=True)))
+
+    assert "error" in refused
+    assert "At most 2 can start now, in a call that sets user_requested_count." in refused["error"]
+    assert "The most one turn can start is 2." in refused["error"]
+    assert "with the word agents" not in refused["error"]
+
+    two = sess._prepare_tool(_tc("spawn_batch", _batch_args(2, requested=True), "call-2"))
+    assert "error" not in two
+
+
+def test_a_used_up_turn_tells_a_batch_what_the_next_turn_needs(monkeypatch):
+    """Four started, and the model wants four more.  The user's "yes" opens a
+    new turn with the normal cap, so the refusal says now what that turn needs
+    for four."""
+    sess, coord, _ui = _make_session(monkeypatch, voice=True)
+    coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
+    _append_user_turn(sess, "start four agents")
+    first = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+    sess._exec_spawn_batch(first)
+
+    refused = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), "call-2"))
+
+    assert "error" in refused
+    assert (
+        "Nothing more can start this turn; ask the user before starting more." in (refused["error"])
+    )
+    assert '"4 agents"' in refused["error"]
+
+
+_NOW = re.compile("At most ([0-9]+) can start now(, in a call that sets user_requested_count)?[.]")
+_TURN = re.compile("Voice mode can start at most ([0-9]+) agents? this turn")
+_STARTED = re.compile(" and has already started ([0-9]+)")
+_MOST = re.compile("The most one turn can start is ([0-9]+)[.]")
+_EXAMPLE = re.compile('"([0-9]+) agents"')
+_NOTHING_SINGLE = "Ask the user before starting another."
+_NOTHING_BATCH = "Nothing more can start this turn; ask the user before starting more."
+_NO_HIGHER = "Naming a larger number does not raise that."
+_SIZES = range(1, 12)
+
+
+def _guard_allows(sess: ChatSession, count: int, *, batch: bool, flagged: bool) -> bool:
+    """Ask the guard the way both spawn tools do at prepare time."""
+    requested = sess._voice_requested_count_honoured(flagged, count)
+    return not sess._voice_spawn_peek(count, batch=batch, requested=requested, flagged=flagged)
+
+
+def _most_that_starts(sess: ChatSession) -> tuple[int, bool]:
+    """Largest call the guard lets through now, and whether only a flagged
+    call of that size gets through."""
+    for size in reversed(_SIZES):
+        plain = _guard_allows(sess, size, batch=True, flagged=False)
+        if plain or _guard_allows(sess, size, batch=True, flagged=True):
+            return size, not plain
+    return 0, False
+
+
+def test_every_refusal_is_true_of_the_guard(monkeypatch):
+    """A refusal is the model's only account of the budget, and each sentence
+    is an instruction it will follow.  So every number a refusal gives is
+    checked against the guard itself, over every state the settings allow:
+    what the turn can start, what it has started, what still starts now and
+    whether that needs the flag, the most any turn starts, and that a count
+    the user is asked to say does start when they say it."""
+    sess, _coord, _ui = _make_session(monkeypatch, voice=True)
+    store = sess._config_store._values  # type: ignore[union-attr]
+
+    def state(base: int, ceiling: int, named: int, started: int) -> None:
+        store["coordinator.voice_max_agents_per_turn"] = base
+        store["coordinator.voice_max_requested_agents"] = ceiling
+        sess._voice_named_agent_count = named
+        sess._voice_spawns_this_turn = started
+
+    refusals = 0
+    grid = itertools.product(
+        (0, 1, 2, 3, 10),  # coordinator.voice_max_agents_per_turn
+        (0, 1, 2, 4, 10),  # coordinator.voice_max_requested_agents
+        (0, 1, 2, 3, 4, 6, 10),  # the count the user named, 0 for none
+        (0, 1, 2, 3, 4, 5, 10),  # agents this turn already started
+        (1, 2, 3, 4, 5, 6, 10),  # size of the call
+        (False, True),  # user_requested_count
+        (False, True),  # spawn_batch or spawn_workstream
+    )
+    for base, ceiling, named, started, count, flagged, batch in grid:
+        if not batch and count != 1:
+            continue
+        state(base, ceiling, named, started)
+        where = f"{base=} {ceiling=} {named=} {started=} {count=} {flagged=} {batch=}"
+        requested = sess._voice_requested_count_honoured(flagged, count)
+        text = sess._voice_spawn_peek(count, batch=batch, requested=requested, flagged=flagged)
+        if not text:
+            continue
+        refusals += 1
+        assert len(text) < 480 and "  " not in text and text.endswith("."), where
+        if base == 0:
+            assert text.startswith("Voice mode is set to start no agents"), where
+            assert _most_that_starts(sess) == (0, False), where
+            continue
+        if batch:
+            assert f"this batch would start {count}, so the whole batch was not started" in text, (
+                where
+            )
+
+        # What still starts now, and whether it takes the flag.
+        room, needs_flag = _most_that_starts(sess)
+        now = _NOW.search(text)
+        nothing = _NOTHING_BATCH if batch else _NOTHING_SINGLE
+        if room:
+            assert now is not None, f"{where}: {text}"
+            assert (int(now[1]), bool(now[2])) == (room, needs_flag), f"{where}: {text}"
+            assert nothing not in text, where
+            if room == 1:
+                assert _guard_allows(sess, 1, batch=False, flagged=needs_flag), where
+        else:
+            assert now is None and nothing in text, f"{where}: {text}"
+
+        # What the turn has started.
+        said_started = _STARTED.search(text)
+        assert (int(said_started[1]) if said_started else 0) == started, f"{where}: {text}"
+
+        # What the turn can start in all.
+        state(base, ceiling, named, 0)
+        turn_cap = _most_that_starts(sess)[0]
+        said_turn = _TURN.search(text)
+        assert said_turn is not None and int(said_turn[1]) == turn_cap, f"{where}: {text}"
+
+        # The most any turn starts, whatever number the user says.
+        reach = 0
+        for other in range(11):
+            state(base, ceiling, other, 0)
+            reach = max(reach, _most_that_starts(sess)[0])
+        assert reach == sess._voice_spawn_reach(), where
+        most = _MOST.search(text)
+        if most is not None:
+            assert int(most[1]) == reach, f"{where}: {text}"
+        if batch:
+            assert (most is not None) == (count > reach), f"{where}: {text}"
+        if _NO_HIGHER in text:
+            assert turn_cap == reach, f"{where}: {text}"
+
+        # A count the user is asked to say is one the parser reads, is more
+        # than a turn starts without it, and does start in the turn they say
+        # it in.
+        examples = [int(found) for found in _EXAMPLE.findall(text)]
+        assert len(examples) <= 1, f"{where}: {text}"
+        for example in examples:
+            assert base < example <= min(reach, 10), f"{where}: {text}"
+            assert "with the word agents" in text and "user_requested_count" in text, where
+            assert _voice_explicit_agent_count(f"{example} agents") == example
+            state(base, ceiling, example, 0)
+            assert _guard_allows(sess, example, batch=True, flagged=True), f"{where}: {text}"
+            state(base, ceiling, 0, 0)
+            assert not _guard_allows(sess, example, batch=True, flagged=True), f"{where}: {text}"
+        if batch:
+            # A batch the turn cannot hold names the count that would hold
+            # it, unless the flag alone or the room left settles it this turn.
+            want = min(count, reach)
+            named_count_helps = count > room and (want > turn_cap or (room == 0 and want > base))
+            assert examples == ([want] if named_count_helps else []), f"{where}: {text}"
+            assert _NO_HIGHER not in text, where
+        else:
+            # One more agent needs only the go-ahead.  A call that set the
+            # flag is also told what a wider turn takes, or that none exists.
+            told = flagged and room == 0
+            wider = [turn_cap + 1] if told and turn_cap < reach else []
+            assert examples == wider, f"{where}: {text}"
+            assert (_NO_HIGHER in text) == (told and turn_cap == reach), f"{where}: {text}"
+
+    assert refusals > 2000

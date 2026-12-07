@@ -1130,8 +1130,10 @@ function _showVoiceProfileError(message) {
 // re-reads the settings, and that answer can be older than a profile edit
 // still waiting to be written.  A queued write reads the map when its turn
 // comes, so taking the loaded one would send the old map over the edit.  The
-// page's map is kept while a write is waiting or in flight; the re-read after
-// the last write brings the stored map back.
+// page's map is kept while a write is waiting or in flight.  When the last
+// write succeeds the settings are read again, which brings the stored map
+// back; a refused write leaves the page's map as edited, with the error beside
+// it, until the next load.
 function _voiceProfilesLoaded(stored) {
   if (_voiceProfilePending > 0) return;
   _voiceProfiles = stored;

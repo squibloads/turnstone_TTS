@@ -835,7 +835,7 @@ them.
 
 | Setting | Default | Range | Effect |
 |---------|---------|-------|--------|
-| `coordinator.voice_max_agents_per_turn` | `1` | 0–10 | Child agents one spoken turn may start. A further spawn call is refused with a note telling the model to ask you first. `0` stops voice sessions starting agents at all. |
+| `coordinator.voice_max_agents_per_turn` | `1` | 0–10 | Child agents one spoken turn may start. A spawn call past the cap is refused with a note telling the model what the turn can still start. `0` stops voice sessions starting agents at all. |
 | `coordinator.voice_max_requested_agents` | `4` | 0–10 | Ceiling on the budget a turn may take from a count you name; the budget is that count, never more than this and never less than `coordinator.voice_max_agents_per_turn`. |
 | `coordinator.voice_child_model` | `deepseek-flash-high` | any model alias; empty means the normal default | Model an agent starts on when the voice coordinator names none. |
 
@@ -858,12 +858,16 @@ spoken number up to ten directly before "agent" or "agents" (one adjective,
 as in "four different agents", is allowed). A number elsewhere in the
 sentence, a standalone "each" and two different counts in one message all
 fall back to the normal cap, so "one agent is enough" cannot be stretched into
-a larger fan-out. A refusal that follows the flag tells the model to ask you
-to confirm the number and then retry once with the flag; without the flag it
-just asks whether to start another. Say the number with the word agents when
-you confirm ("four agents"): a bare "yes" or "four" names no count, so the
-retry is refused again. Set this ceiling to `0` to refuse explicitly requested
+a larger fan-out. Set this ceiling to `0` to refuse explicitly requested
 wider turns; a normal cap of `0` is still a hard stop.
+
+A refusal tells the model how many agents the turn can start, how many it has
+started and how many can still start now, so the model starts what fits and
+tells you what it left out. A batch is refused whole. When a batch is larger
+than the turn allows, the refusal also says what a turn needs to hold it: the
+number, said with the word agents ("four agents"). A bare "yes" or "four"
+names no count, so the same batch is refused again after it. One more agent
+needs no number, because your go-ahead opens a new turn.
 
 `coordinator.voice_child_model` keeps a spoken spawn from waiting on a model
 that is not loaded. The default is a fast model suited to background work.
