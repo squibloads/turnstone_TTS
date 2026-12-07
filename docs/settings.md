@@ -118,17 +118,20 @@ pending approval cycles remain in memory.
 ## Environment notes
 
 `session.environment_notes` is operator-authored free text that every new
-session on a server node appends to its system message under an
-**Environment** heading. The default is empty, which leaves the prompt
-byte-identical. The CLI does not read it, and it has no `config.toml`
-equivalent.
+session the deployment hosts appends to its system message under an
+**Environment** heading: the sessions and agents on a server node, and the
+coordinator sessions the console hosts, voice sessions included. The default is
+empty, which leaves the prompt byte-identical. The CLI does not read it, and it
+has no `config.toml` equivalent.
 
 Use it for facts about the host that an agent cannot infer from the code — for
 example that the host filesystem is mounted read-only at `/host`, that a host
 path `/x` is `/host/x` inside the process, or which directories are developers'
-scratch copies rather than the deployed tree. It applies to every agent on the
-node, including children started by a coordinator, so state deployment facts
-rather than task-specific instructions.
+scratch copies rather than the deployed tree. It applies to every one of those
+sessions, including children started by a coordinator, so state deployment
+facts rather than task-specific instructions. The console and each node read
+the same text, and they are often different hosts: a fact that holds on only
+one of them should say which one it describes.
 
 The notes state facts; they do not tell an agent what to do when a path is
 missing. That rule is in the prompts: the default engineer prompt tells an

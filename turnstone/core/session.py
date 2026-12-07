@@ -2120,6 +2120,9 @@ _VOICE_COUNT_WORDS: dict[str, int] = {
     "nine": 9,
     "ten": 10,
 }
+# The largest count the parser reads, in words or digits.  A refusal must not
+# ask the user for a number above it: that reply would name no count at all.
+_VOICE_MAX_NAMED_AGENTS: int = 10
 _VOICE_AGENT_NOUNS: frozenset[str] = frozenset({"agent", "agents"})
 _VOICE_AGENT_COUNT_ADJECTIVES: frozenset[str] = frozenset(
     {
@@ -2165,7 +2168,7 @@ def _voice_explicit_agent_count(message: str) -> int:
             value = int(token) if len(token) <= 2 else 0
         else:
             value = _VOICE_COUNT_WORDS.get(token, 0)
-        if not 1 <= value <= 10:
+        if not 1 <= value <= _VOICE_MAX_NAMED_AGENTS:
             continue
         following = tokens[idx + 1 : idx + 3]
         if not following:
@@ -22467,6 +22470,19 @@ class ChatSession:
             cap = max(cap, min(self._voice_named_agent_count, self._voice_max_requested_agents()))
         return cap
 
+    def _voice_spawn_reach(self) -> int:
+        """Most agents one turn can start when the user names a count.
+
+        A named count buys no more than the operator's ceiling, the parser
+        reads no count above :data:`_VOICE_MAX_NAMED_AGENTS`, and the normal
+        cap is the floor.  The refusals use it so that they never ask the user
+        for a number that would be refused again.
+        """
+        cap = self._voice_max_agents_per_turn()
+        if cap <= 0:
+            return 0
+        return max(cap, min(self._voice_max_requested_agents(), _VOICE_MAX_NAMED_AGENTS))
+
     def _voice_child_model_alias(self) -> str:
         """Model alias an unnamed child of a voice coordinator gets.
 
@@ -22484,7 +22500,7 @@ class ChatSession:
         return value.strip() if isinstance(value, str) else ""
 
     @staticmethod
-    def _voice_spawn_denial(cap: int, *, flagged: bool = False) -> str:
+    def _voice_spawn_denial(cap: int, *, flagged: bool = False, reach: int | None = None) -> str:
         """Model-readable refusal for a voice spawn over the turn budget.
 
         Only a call that set ``user_requested_count`` is told to ask for a
@@ -22495,6 +22511,11 @@ class ChatSession:
         "agents" (:func:`_voice_explicit_agent_count`), and a spoken "yes" or
         "four" has none.  The flagged refusal says so, or the retry after such
         a reply is refused again with the same text.
+
+        *reach* is the most a named count can buy
+        (:meth:`_voice_spawn_reach`).  At that point one more agent is not
+        something the user can ask for by number, so the flagged refusal does
+        not suggest it: the reply would be refused with these same words.
         """
         if cap <= 0:
             return "Voice mode is set to start no agents."
@@ -22504,6 +22525,11 @@ class ChatSession:
                 f"Voice mode starts at most {cap} {noun} per turn. "
                 "Ask the user before starting another."
             )
+        if reach is not None and cap + 1 > reach:
+            return (
+                f"Voice mode starts at most {cap} {noun} per turn, even when the "
+                "user names a larger number. Ask the user before starting another."
+            )
         return (
             f"Voice mode starts at most {cap} {noun} per turn. "
             "Ask the user to confirm the number. It only counts when they say "
@@ -22512,9 +22538,16 @@ class ChatSession:
         )
 
     @staticmethod
-    def _voice_batch_spawn_denial(count: int, cap: int, *, flagged: bool = False) -> str:
+    def _voice_batch_spawn_denial(
+        count: int, cap: int, *, flagged: bool = False, reach: int | None = None
+    ) -> str:
         """Refusal for a whole batch — partial spawns would split one request
-        into children the user never got to approve as a set."""
+        into children the user never got to approve as a set.
+
+        A batch larger than *reach* (:meth:`_voice_spawn_reach`) cannot start
+        whatever the user says, so its refusal names the most a turn can start
+        instead of asking them to repeat the number.
+        """
         if cap <= 0:
             return "Voice mode is set to start no agents; this batch was not started."
         noun = "agent" if cap == 1 else "agents"
@@ -22523,6 +22556,22 @@ class ChatSession:
                 f"Voice mode starts at most {cap} {noun} per turn; this batch would "
                 f"start {count}, so the whole batch was not started. Ask the user "
                 "before starting another."
+            )
+        if reach is not None and count > reach:
+            if cap < reach:
+                return (
+                    f"Voice mode starts at most {cap} {noun} per turn, or {reach} when "
+                    f"the user names that many; this batch would start {count}, so the "
+                    f"whole batch was not started. Tell the user the most is {reach}. A "
+                    "number only counts when they say it with the word agents, for "
+                    f'example "{reach} agents"; when they do, call spawn_batch once with '
+                    f"user_requested_count and at most {reach} children."
+                )
+            return (
+                f"Voice mode starts at most {cap} {noun} per turn, even when the user "
+                f"names a larger number; this batch would start {count}, so the whole "
+                f"batch was not started. Tell the user the most is {reach}, and start "
+                "no more than that."
             )
         return (
             f"Voice mode starts at most {cap} {noun} per turn; this batch would "
@@ -22544,9 +22593,10 @@ class ChatSession:
         cap = self._voice_spawn_cap(requested=requested)
         if self._voice_spawns_this_turn + count <= cap:
             return ""
+        reach = self._voice_spawn_reach()
         if batch:
-            return self._voice_batch_spawn_denial(count, cap, flagged=flagged)
-        return self._voice_spawn_denial(cap, flagged=flagged)
+            return self._voice_batch_spawn_denial(count, cap, flagged=flagged, reach=reach)
+        return self._voice_spawn_denial(cap, flagged=flagged, reach=reach)
 
     def _voice_spawn_peek(
         self,
