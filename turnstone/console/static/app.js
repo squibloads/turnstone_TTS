@@ -1260,8 +1260,10 @@ function _refreshVoiceLauncher(readSetting) {
 // open-time pane hint is passed: the coordinator pane factory does not accept
 // one (shell.js drops openPane's `extra`), so the persona IS the handshake —
 // a voice-persona coordinator starts in voice mode inside the pane.  `opts`
-// carries the Voice tab's optional opening line plus the composer's busy/error
-// hooks; the one-click empty submit stays valid.
+// carries the Voice tab's optional opening line, the options the tab shows
+// (name, skill, model, judge model, project) and the composer's busy/error
+// hooks; the one-click empty submit stays valid.  The persona is never taken
+// from `opts`.
 function startVoiceSession(opts) {
   opts = opts || {};
   // The tab is hidden when the persona is gone, but a shelf refresh can land
@@ -1273,6 +1275,11 @@ function startVoiceSession(opts) {
   }
   _homeShowError("");
   _createCoordinator({
+    name: opts.name,
+    skill: opts.skill,
+    model: opts.model,
+    judge_model: opts.judge_model,
+    project_id: opts.project_id,
     persona: _VOICE_PERSONA,
     task: (opts.task || "").trim(),
     errEl: opts.errEl || document.getElementById("home-coord-error"),
@@ -2388,9 +2395,15 @@ function submitHomeCoord(textFromComposer) {
   };
   if (kind === "voice") {
     // Voice IS the persona, so use the same create the one-click action this
-    // tab replaced: force `voice` and carry only the optional opening line.
-    // Anything the hidden persona picker still holds is deliberately not sent.
+    // tab replaced: force `voice`.  The options the tab still shows go with
+    // it; anything the hidden persona picker still holds is deliberately not
+    // sent.
     startVoiceSession({
+      name: shared.name,
+      skill: shared.skill,
+      model: shared.model,
+      judge_model: shared.judge_model,
+      project_id: shared.project_id,
       task: task,
       errEl: shared.errEl,
       setBusy: shared.setBusy,
