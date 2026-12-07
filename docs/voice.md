@@ -480,8 +480,16 @@ A regex rule runs on the server for every clip, and Python's `re` has no time
 limit. Nothing checks how long a pattern takes. A pattern that nests one
 repeat inside another, such as `(\w+\s?)+:`, doubles its work with each extra
 character: one ordinary sentence can keep it busy for minutes, and the server
-answers nothing else while it runs. Keep each repeat outside any other repeat,
-and try a new regex rule on a line of a few words before saving it.
+answers nothing else while it runs. Keeping each repeat outside any other
+repeat avoids the commonest case and is not enough on its own: alternatives
+that overlap, such as `(a|a)+`, double the work the same way, and repeats
+side by side, such as `\w*\w*\w*x`, take seconds on one long clip.
+
+The rule's test line runs the pattern on this server as well. It shows what a
+rule does, not that the rule is fast: a line of a few words passes a pattern
+that hangs on a full clip, and a long test line with a slow pattern stalls the
+console itself. Time a pattern you are unsure of somewhere else first, on text
+as long as a clip (600 characters by default) that almost matches.
 
 #### What the rules see
 
