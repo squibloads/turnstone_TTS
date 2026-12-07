@@ -305,21 +305,37 @@ def test_a_huge_list_extracts_in_linear_time() -> None:
     """Model output can degenerate into tens of thousands of list items, and
     extraction runs synchronously inside the click.  Each item used to re-scan
     the whole accumulated list (1.5 s at 20,000 items); the time is taken
-    inside node, around the extractor alone."""
-    n = 20_000
+    inside node, around the extractor alone.
+
+    A fixed time limit fails on a busy machine, so the check is how the time
+    grows: four times the items cost about four times as long, where the
+    re-scan cost sixteen times."""
+    small, n = 5_000, 20_000
     out = _run(
         _DOM + _T_PRELUDE,
         f"""
-const root = parse("<ul>" + "<li>a</li>".repeat({n}) + "</ul>");
-const t0 = performance.now();
-const segs = T._extractSpeechSegments(root);
-const ms = performance.now() - t0;
-console.log(JSON.stringify({{ ms, count: segs.length, longest: Math.max(...segs.map((s) => s.text.length)),
-  words: segs.map((s) => s.text).join(" ").split(" ").length }}));
+function best(count) {{
+  const root = parse("<ul>" + "<li>a</li>".repeat(count) + "</ul>");
+  let ms = Infinity;
+  let segs = null;
+  for (let i = 0; i < 3; i++) {{
+    const t0 = performance.now();
+    segs = T._extractSpeechSegments(root);
+    ms = Math.min(ms, performance.now() - t0);
+  }}
+  return {{ ms, segs }};
+}}
+best({small}); // warm-up, so neither size pays for compiling the extractor
+const a = best({small});
+const b = best({n});
+console.log(JSON.stringify({{ small: a.ms, ms: b.ms, count: b.segs.length,
+  longest: Math.max(...b.segs.map((s) => s.text.length)),
+  words: b.segs.map((s) => s.text).join(" ").split(" ").length }}));
 """,
     )
-    print(f"extract of {n} list items: {out['ms']:.1f} ms")
-    assert out["ms"] < 200
+    print(f"extract of {small} list items: {out['small']:.1f} ms, of {n}: {out['ms']:.1f} ms")
+    # The 10 ms allowance covers timer noise when the small run takes a millisecond or two.
+    assert out["ms"] < 8 * out["small"] + 10
     assert out["words"] == n and out["longest"] <= 600
 
 
