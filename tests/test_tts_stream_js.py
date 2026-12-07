@@ -176,6 +176,29 @@ console.log(JSON.stringify(clips));
     assert out == ["How many are left?", "3.", "That is all of them."]
 
 
+def test_a_number_alone_on_its_line_is_spoken() -> None:
+    # A list marker has its item's text after it on the same line.  Alone on a
+    # line the number is the answer.  Kept with its line break it looked like a
+    # bullet to the Markdown strip and was never spoken.
+    out = _run(
+        """
+const whole = [], split = [], spaced = [];
+const a = createStreamFeeder({ onClip: (clip) => whole.push(clip.text) });
+a.push("How many are left?\\n3.\\nThat is all.\\n");
+a.end();
+const b = createStreamFeeder({ onClip: (clip) => split.push(clip.text) });
+for (const delta of ["How many are left?\\n3", ".", "\\nThat is all.\\n"]) b.push(delta);
+b.end();
+const c = createStreamFeeder({ onClip: (clip) => spaced.push(clip.text) });
+for (const delta of ["How many are left?\\n3. ", " \\r\\nThat is all.\\n"]) c.push(delta);
+c.end();
+console.log(JSON.stringify({ whole, split, spaced }));
+"""
+    )
+    want = ["How many are left?", "3.", "That is all."]
+    assert out == {"whole": want, "split": want, "spaced": want}
+
+
 def test_stream_end_flushes_a_reply_that_trails_off() -> None:
     out = _run(
         """
