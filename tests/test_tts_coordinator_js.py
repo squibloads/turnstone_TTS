@@ -329,8 +329,7 @@ def test_voice_roles_come_from_the_console_and_the_player_uses_its_base() -> Non
 def _run_watch(body: str, player_decl: str) -> Any:
     """Run ``_watchVoiceRun`` with the handful of pane bindings it reads."""
     watch = extract_braced(_COORD, "  function _watchVoiceRun(run, replyEl) {")
-    report_sig = "  function _voiceReportDone(result, run) {"
-    report = extract_braced(_COORD, report_sig) if report_sig in _COORD else ""
+    report = extract_braced(_COORD, "  function _voiceReportDone(result, run) {")
     prelude = "\n".join(
         (
             "const calls = [];",

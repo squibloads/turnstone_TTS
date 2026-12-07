@@ -149,11 +149,12 @@ def test_voice_open_preview_steers_away_from_url_targets() -> None:
 
 
 def test_voice_open_preview_does_not_send_the_model_after_a_childs_file() -> None:
-    """The preview runs in the voice session's own process.  A path is read
-    from that host and an attachment must belong to this conversation, so a
-    file an agent wrote on its node is reachable by neither.  The wording must
-    not tell the model to start an agent and preview what it produces: that
-    spends an agent and ends in "file not found"."""
+    """The preview runs in the voice session's own process.  An attachment
+    must belong to this conversation, and a path is read from this session's
+    host, which need not be the host the agent wrote on.  The wording must not
+    tell the model to start an agent and preview what it produces: that spends
+    an agent and, unless the two share a filesystem, ends in "file not
+    found"."""
     voice = next(t for t in VOICE_COORDINATOR_TOOLS if t["function"]["name"] == "open_preview")
     desc = " ".join(voice["function"]["description"].lower().split())
     target = " ".join(
@@ -165,6 +166,22 @@ def test_voice_open_preview_does_not_send_the_model_after_a_childs_file() -> Non
         assert "to fetch" not in text, label
     assert "cannot be opened from here" in desc
     assert "preview the file" not in desc
+    # Only the attachment is certain.  A path can work where the console and
+    # the node share a filesystem, so the text says the host may differ rather
+    # than that the file is always out of reach.
+    assert "may not share" in desc
+
+
+def test_voice_open_preview_states_the_web_rule_as_a_rule() -> None:
+    """A URL target is not blocked for a voice session: it goes through the
+    same approval gate as anywhere else.  Leaving web pages alone is the voice
+    persona's rule, so the model must not tell the user the session is unable
+    to show one."""
+    voice = next(t for t in VOICE_COORDINATOR_TOOLS if t["function"]["name"] == "open_preview")
+    desc = " ".join(voice["function"]["description"].lower().split())
+    assert "do not open http(s) urls" in desc, "positive control: the rule is still stated"
+    assert "voice sessions do not open web pages" in desc
+    assert "cannot show" not in desc
 
 
 # ---------------------------------------------------------------------------
