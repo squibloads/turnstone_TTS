@@ -118,16 +118,24 @@ pending approval cycles remain in memory.
 ## Environment notes
 
 `session.environment_notes` is operator-authored free text that every new
-session appends to its system message under an **Environment** heading. The
-default is empty, which leaves the prompt byte-identical.
+session on a server node appends to its system message under an
+**Environment** heading. The default is empty, which leaves the prompt
+byte-identical. The CLI does not read it, and it has no `config.toml`
+equivalent.
 
 Use it for facts about the host that an agent cannot infer from the code — for
 example that the host filesystem is mounted read-only at `/host`, that a host
 path `/x` is `/host/x` inside the process, or which directories are developers'
-scratch copies rather than the deployed tree. It applies to every agent,
-including children started by a coordinator, so state deployment facts rather
-than task-specific instructions. Agents are told separately to report a missing
-path and stop rather than read a different directory as a substitute.
+scratch copies rather than the deployed tree. It applies to every agent on the
+node, including children started by a coordinator, so state deployment facts
+rather than task-specific instructions.
+
+The notes state facts; they do not tell an agent what to do when a path is
+missing. That rule is in the prompts: the default engineer prompt tells an
+agent to report a missing path and stop rather than read a different directory
+as a substitute, and the voice persona puts the same rule into the briefs it
+writes. A persona with its own base prompt replaces the engineer prompt and
+does not inherit the rule.
 
 The value is read when a session composes its system prompt, so a saved change
 reaches sessions created afterwards. An existing workstream keeps the prefix it

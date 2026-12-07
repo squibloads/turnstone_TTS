@@ -122,6 +122,20 @@ def test_a_sequence_gap_is_refused_with_the_expected_offset() -> None:
     assert "expected 2" in str(exc.value)
 
 
+def test_a_late_batch_for_an_unknown_capture_does_not_evict_a_live_one() -> None:
+    """A batch past sequence zero cannot start a capture.  It is refused before
+    the store makes room for it, so it costs no live recording its buffer and
+    leaves no empty capture holding a slot."""
+    store = FrameCaptureStore(max_captures=1)
+    _append(store, capture_id="live", frames=2)
+    with pytest.raises(FrameCaptureError) as exc:
+        _append(store, capture_id="lost", seq=5, frames=1)
+    assert exc.value.status_code == 409
+    assert "expected 0" in str(exc.value)
+    assert len(store.frames_for(_WS, "live")) == 2
+    assert store.info_for(_WS, "lost") is None
+
+
 def test_a_batch_that_straddles_the_buffer_is_refused() -> None:
     """Overlap means the sender's view and the buffer's disagree; a retry is
     all-or-nothing, so silently merging the new tail would hide the bug."""
@@ -262,6 +276,34 @@ def test_the_route_requires_octet_stream_and_numeric_query_values() -> None:
     )
     assert response.status_code == 400
     assert "seq" in response.json()["error"]
+
+
+@pytest.mark.parametrize("name", ["seq", "t0_ms"])
+def test_the_route_answers_400_to_a_number_too_long_to_parse(name: str) -> None:
+    """int() refuses a decimal string past 4,300 digits with ValueError, which
+    is not the error this route turns into a response."""
+    client = _client({"audio.stt_frame_capture": True})
+    values = {"seq": "0", "t0_ms": "0"}
+    values[name] = "9" * 5000
+    response = client.post(
+        f"/v1/api/workstreams/{_WS}/speech-to-text/frames"
+        f"?capture_id={_CAPTURE}&seq={values['seq']}&t0_ms={values['t0_ms']}",
+        content=_frame(),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert response.status_code == 400
+    assert name in response.json()["error"]
+
+
+def test_the_route_still_accepts_the_largest_number_a_client_can_mean() -> None:
+    client = _client({"audio.stt_frame_capture": True})
+    response = client.post(
+        f"/v1/api/workstreams/{_WS}/speech-to-text/frames"
+        f"?capture_id={_CAPTURE}&seq=0&t0_ms={'9' * 18}",
+        content=_frame(),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert response.status_code == 200, response.text
 
 
 def test_the_route_rejects_a_batch_larger_than_a_capture_may_hold() -> None:

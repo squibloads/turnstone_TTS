@@ -449,6 +449,37 @@ console.log(JSON.stringify({ results, audios: log.audios.length,
     assert out["idle"] == "idle"
 
 
+def test_a_run_handed_the_slot_while_streaming_is_off_still_settles() -> None:
+    # Two replies arrive before the page's first styles probe answers.  The
+    # first ends silent and hands the voice slot to the second, which then has
+    # a play loop waiting for clips and, with audio.tts_stream off, no feeder to
+    # wake it.  Its end() must settle it: the pane speaks the reply through the
+    # finished-reply path only once this run reports, and the mic reopens only
+    # once the player is idle.
+    out = _run(
+        """
+stubStream = false;
+const player = createTtsPlayer({ base: "" });
+const first = player.stream({ voice: true });
+first.push("First reply is not streamed.");
+first.end();
+const second = player.stream({ voice: true });    // queued: the probe is still out
+second.push("Second reply is not streamed.");
+await tick();                                      // the probe answers
+const firstResult = await settled(first.done);
+second.end();
+await tick();
+console.log(JSON.stringify({ firstResult, secondResult: await settled(second.done),
+  posts: log.fetches.filter((f) => f.method === "POST").length,
+  idle: await settled(player.idle().then(() => "idle")) }));
+"""
+    )
+    assert out["firstResult"] == {"reason": "finished", "heard": []}
+    assert out["secondResult"] == {"reason": "finished", "heard": []}
+    assert out["posts"] == 0
+    assert out["idle"] == "idle"
+
+
 def test_a_non_voice_stream_still_supersedes_voice_runs() -> None:
     # The interactive pane's "read every message" stream did not become a
     # queue: it still owns the one voice slot immediately.

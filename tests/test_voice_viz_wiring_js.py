@@ -179,6 +179,47 @@ def test_the_mic_stream_and_the_reply_element_reach_the_strip_with_their_speaker
     )
 
 
+def _arrow(pattern: str) -> str:
+    """One of the pane's inline handlers, as shipped (comments removed)."""
+    found = re.search(pattern, _COORD_CODE)
+    assert found, f"positive control: the pane still has {pattern}"
+    return found.group(1)
+
+
+def test_the_strip_gets_no_source_while_voice_mode_is_off() -> None:
+    """Dictation and a manual read-aloud run in every coordinator pane.  Handing
+    them to the strip builds the page's AudioContext and routes the reply's
+    element through it, for a strip that is not on screen."""
+    on_stream = _arrow(r"onStream:\s*(\(s\)\s*=>\s*\{[^}]*\})")
+    on_audio = _arrow(r"setAudioListener\((\(a\)\s*=>\s*\{[^}]*\})\)")
+    out = _run(
+        f"""
+vizLog.detached = [];
+voiceViz.detach = (key) => vizLog.detached.push(key);
+const onStream = {on_stream};
+const onAudio = {on_audio};
+onStream({{}});
+onAudio({{}});
+const off = {{ streams: [...vizLog.streamsIn], audios: [...vizLog.audiosIn] }};
+voiceModeOn = true;
+onStream({{}});
+onAudio({{}});
+const on = {{ streams: [...vizLog.streamsIn], audios: [...vizLog.audiosIn] }};
+vizLog.detached = [];
+onStream(null);
+onAudio(null);
+voiceModeOn = false;
+onStream(null);
+onAudio(null);
+console.log(JSON.stringify({{ off, on, released: vizLog.detached }}));
+"""
+    )
+    assert out["off"] == {"streams": [], "audios": []}
+    assert out["on"] == {"streams": ["user"], "audios": ["ai"]}
+    # A release always reaches the strip: the mode can end while a source is live.
+    assert out["released"] == ["user", "ai", "user", "ai"]
+
+
 def test_the_strip_is_built_once_and_mounted_above_the_children_list() -> None:
     # The strip sits in the right panel, before the CHILDREN section, and is
     # created once per pane: a second pane must not reuse this pane's strip.

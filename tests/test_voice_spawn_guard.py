@@ -10,6 +10,7 @@ the tests build the session the same way the console factory does.
 from __future__ import annotations
 
 import json
+import threading
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -335,6 +336,70 @@ def test_voice_failed_child_releases_its_slot(monkeypatch):
     assert "error" in denied
 
 
+def _spawn_that_fails_when_told(coord: MagicMock) -> tuple[threading.Event, threading.Event]:
+    """Make ``coord.spawn`` wait for the second event, then fail; the first
+    event says the request is out."""
+    sent = threading.Event()
+    answer = threading.Event()
+
+    def _spawn(**_kwargs):
+        sent.set()
+        assert answer.wait(5)
+        return {"error": "upstream unavailable", "status": 502}
+
+    coord.spawn.side_effect = _spawn
+    return sent, answer
+
+
+def _start_one_agent_in_a_new_turn(sess: ChatSession, coord: MagicMock) -> None:
+    _append_user_turn(sess)
+    coord.spawn.side_effect = None
+    coord.spawn.return_value = _spawn_result("child-new")
+    new = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "new turn"}, "call-2"))
+    assert "error" not in new
+    sess._exec_spawn_workstream(new)
+    assert sess._voice_spawns_this_turn == 1
+
+
+def test_voice_spawn_from_an_abandoned_turn_cannot_free_the_next_turns_slot(monkeypatch):
+    """A force-cancel abandons a tool thread whose spawn is still out, and the
+    next user turn reopens the budget.  When the old spawn then fails, its
+    release belongs to a turn that is over: it must not free the slot the new
+    turn has taken, or that turn could start one agent more than the cap."""
+    sess, coord, _ui = _make_session(monkeypatch, voice=True)
+    sent, answer = _spawn_that_fails_when_told(coord)
+    old = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "old turn"}))
+    worker = threading.Thread(target=sess._exec_spawn_workstream, args=(old,))
+    worker.start()
+    assert sent.wait(5)
+
+    _start_one_agent_in_a_new_turn(sess, coord)
+
+    answer.set()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert sess._voice_spawns_this_turn == 1
+    denied = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "extra"}, "call-3"))
+    assert "error" in denied
+
+
+def test_voice_batch_from_an_abandoned_turn_cannot_free_the_next_turns_slot(monkeypatch):
+    sess, coord, _ui = _make_session(monkeypatch, voice=True)
+    sent, answer = _spawn_that_fails_when_told(coord)
+    old = sess._prepare_tool(_tc("spawn_batch", {"children": [{"initial_message": "old turn"}]}))
+    assert "error" not in old
+    worker = threading.Thread(target=sess._exec_spawn_batch, args=(old,))
+    worker.start()
+    assert sent.wait(5)
+
+    _start_one_agent_in_a_new_turn(sess, coord)
+
+    answer.set()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert sess._voice_spawns_this_turn == 1
+
+
 def test_voice_batch_releases_slots_for_children_that_never_start(monkeypatch):
     """Per-row denials inside an approved batch hand their slots back, so the
     count matches the children that actually exist."""
@@ -562,6 +627,27 @@ def test_voice_explicit_agent_count(message: str, expected: int) -> None:
     assert _voice_explicit_agent_count(message) == expected
 
 
+@pytest.mark.parametrize("digits", [3, 20, 4300, 4301, 50_000])
+def test_a_long_digit_run_is_not_a_count_and_cannot_raise(digits: int) -> None:
+    """``int()`` refuses a decimal string past the interpreter's digit limit
+    (4300 by default), and the message is the user's own text: a pasted
+    number must read as "no count", never as an exception."""
+    assert _voice_explicit_agent_count("9" * digits + " agents") == 0
+    assert _voice_explicit_agent_count("start " + "0" * digits + "4 agents") == 0
+
+
+def test_a_pasted_number_does_not_break_a_flagged_spawn(monkeypatch):
+    """The guard reads the latest user turn when a spawn carries the flag.  A
+    huge number in that turn falls back to the normal cap."""
+    sess, coord, _ui = _make_session(monkeypatch, voice=True)
+    _append_user_turn(sess, "what is " + "7" * 5000 + " agents")
+
+    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+
+    assert "at most 1 agent" in batch["error"]
+    assert coord.spawn.call_count == 0
+
+
 def test_voice_explicit_four_agent_batch_is_allowed(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
@@ -678,6 +764,43 @@ def test_voice_flag_without_a_count_in_the_user_message_is_refused(monkeypatch):
     assert coord.spawn.call_count == 0
 
 
+def test_the_confirmation_refusal_says_how_the_count_must_be_said() -> None:
+    """A spoken "yes" or "four" names no count the guard can find, so a retry
+    after that reply is refused again.  The refusal tells the model what the
+    user has to say."""
+    single = ChatSession._voice_spawn_denial(1, flagged=True)
+    batch = ChatSession._voice_batch_spawn_denial(4, 1, flagged=True)
+    for text in (single, batch):
+        assert "with the word agents" in text
+        assert "user_requested_count" in text
+    assert '"2 agents"' in single
+    assert '"4 agents"' in batch
+    # Without the flag there is no number to confirm, so none is asked for.
+    assert "with the word agents" not in ChatSession._voice_spawn_denial(1)
+    assert "with the word agents" not in ChatSession._voice_batch_spawn_denial(4, 1)
+
+
+@pytest.mark.parametrize(
+    ("reply", "allowed"),
+    [("yes", False), ("four", False), ("yeah, do four", False), ("yes, four agents", True)],
+)
+def test_only_a_reply_that_says_the_count_with_agents_passes_the_retry(
+    monkeypatch, reply: str, allowed: bool
+) -> None:
+    """The contract the refusal describes: the count is taken from the user's
+    own words, and only next to "agents"."""
+    sess, coord, _ui = _make_session(monkeypatch, voice=True)
+    coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
+    _append_user_turn(sess, "go ahead and chunk it up")
+    first = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+    assert "error" in first
+
+    _append_user_turn(sess, reply)
+    retry = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), call_id="c2"))
+
+    assert ("error" not in retry) is allowed
+
+
 def test_voice_flag_count_below_the_batch_size_is_refused(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     _append_user_turn(sess, "start two agents")
@@ -786,6 +909,26 @@ def test_voice_requested_ceiling_zero_refuses_a_wider_batch(monkeypatch):
     assert "error" in batch
     assert "at most 1 agent" in batch["error"]
     assert coord.spawn.call_count == 0
+
+
+def test_voice_requested_ceiling_zero_still_runs_a_flagged_spawn_within_the_cap(monkeypatch):
+    """Zero only stops the widening: a flagged spawn that fits the normal cap
+    is an ordinary spawn."""
+    sess, coord, _ui = _make_session(
+        monkeypatch,
+        voice=True,
+        settings={"coordinator.voice_max_requested_agents": 0},
+    )
+    coord.spawn.return_value = _spawn_result()
+    _append_user_turn(sess, "start one agent")
+
+    single = sess._prepare_tool(
+        _tc("spawn_workstream", {"initial_message": "look", "user_requested_count": True})
+    )
+
+    assert "error" not in single
+    sess._exec_spawn_workstream(single)
+    assert coord.spawn.call_count == 1
 
 
 def test_voice_explicit_budget_resets_on_the_next_user_turn(monkeypatch):
