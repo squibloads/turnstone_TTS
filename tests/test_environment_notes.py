@@ -88,6 +88,20 @@ def test_spawned_child_prompt_carries_the_operator_notes(
     assert _system_text(child).count(_NOTES) == 1
 
 
+def test_coordinator_prompt_carries_the_operator_notes(
+    tmp_db: str, make_config_store: Callable[..., Any]
+) -> None:
+    """The console builds its coordinator sessions, voice included, with the
+    same ConfigStore, so the notes reach them as well as the sessions on a
+    node."""
+    coordinator = make_session(
+        config_store=make_config_store(**{"session.environment_notes": _NOTES}),
+        kind=WorkstreamKind.COORDINATOR,
+        user_id="user-1",
+    )
+    assert _system_text(coordinator).count(_NOTES) == 1
+
+
 def test_empty_stored_value_adds_nothing(
     tmp_db: str, make_config_store: Callable[..., Any]
 ) -> None:
@@ -126,8 +140,17 @@ def test_the_docs_say_the_cli_does_not_read_the_notes() -> None:
     """Only a session with a settings store gets the notes.  The CLI has none
     and no config.toml key for them, so a line written there is ignored."""
     section = _environment_notes_section()
-    assert "on a server node" in section
     assert "The CLI does not read it" in section
+
+
+def test_the_docs_say_console_coordinators_get_the_notes_too() -> None:
+    """The console builds its coordinator sessions with the settings store, so
+    they read the notes as well as the sessions on a node.  The console is
+    often a different host: a note about one host's paths has to say so."""
+    section = _environment_notes_section()
+    assert "every new session on a server node" not in section
+    assert "coordinator sessions the console hosts" in section
+    assert "say which one it describes" in section
 
 
 def test_the_docs_name_where_the_missing_path_rule_lives() -> None:
