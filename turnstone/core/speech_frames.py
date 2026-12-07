@@ -138,6 +138,16 @@ class FrameCaptureStore:
         key = (ws_id, capture_id)
         capture = self._captures.get(key)
         if capture is None:
+            # Only sequence zero can start a capture.  A later batch for a
+            # capture this store no longer holds (it was evicted, or it
+            # expired) is refused here, before room is made for it: otherwise
+            # every such batch would evict a live recording and leave an empty
+            # capture in its slot.
+            if first_seq != 0:
+                raise FrameCaptureError(
+                    f"frame sequence gap: expected 0, got {first_seq}",
+                    status_code=409,
+                )
             capture = _Capture(
                 capture_id=capture_id,
                 ws_id=ws_id,

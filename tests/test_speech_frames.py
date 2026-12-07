@@ -122,6 +122,20 @@ def test_a_sequence_gap_is_refused_with_the_expected_offset() -> None:
     assert "expected 2" in str(exc.value)
 
 
+def test_a_late_batch_for_an_unknown_capture_does_not_evict_a_live_one() -> None:
+    """A batch past sequence zero cannot start a capture.  It is refused before
+    the store makes room for it, so it costs no live recording its buffer and
+    leaves no empty capture holding a slot."""
+    store = FrameCaptureStore(max_captures=1)
+    _append(store, capture_id="live", frames=2)
+    with pytest.raises(FrameCaptureError) as exc:
+        _append(store, capture_id="lost", seq=5, frames=1)
+    assert exc.value.status_code == 409
+    assert "expected 0" in str(exc.value)
+    assert len(store.frames_for(_WS, "live")) == 2
+    assert store.info_for(_WS, "lost") is None
+
+
 def test_a_batch_that_straddles_the_buffer_is_refused() -> None:
     """Overlap means the sender's view and the buffer's disagree; a retry is
     all-or-nothing, so silently merging the new tail would hide the bug."""
