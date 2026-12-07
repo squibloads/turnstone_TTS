@@ -6612,7 +6612,9 @@ async def _lifespan(app: Starlette) -> AsyncGenerator[None]:
         log.debug("console.coord_ui_refs_reset_failed", exc_info=True)
     await app.state.proxy_sse_client.aclose()
     await app.state.proxy_client.aclose()
-    app.state.tts.shutdown()
+    # Waits for a synthesis thread still in a backend read, so it runs off the
+    # loop like the other blocking teardown steps here.
+    await asyncio.to_thread(app.state.tts.shutdown)
     # Console-hosted MCP manager: coordinator sessions stay LOADED at
     # console shutdown (there is no session-close loop here, unlike the
     # node), so their MCP listeners are intentionally still registered
