@@ -466,6 +466,45 @@ assert.deepEqual(errors, []);
     )
 
 
+def test_a_load_that_lands_between_queued_saves_does_not_replace_the_map() -> None:
+    """A queued write reads the map when its turn comes.  Another control's
+    save re-reads the settings meanwhile, and that answer can carry the map
+    from before the edits: taking it would send the old map over the new."""
+    _run(
+        _source("function _saveVoiceProfiles() {", "function _voiceProfilesLoaded(stored) {"),
+        _QUEUED_SAVES
+        + """
+_saveVoiceProfiles();
+await drain();
+_voiceProfiles = {a: {pause_heading_ms: 300, pause_paragraph_ms: 200}};
+_saveVoiceProfiles();
+_voiceProfilesLoaded({a: {pause_heading_ms: 100}});   // the server's map from before both edits
+assert.deepEqual(_voiceProfiles, {a: {pause_heading_ms: 300, pause_paragraph_ms: 200}});
+
+answers[0](ok);
+await drain();
+assert.deepEqual(
+  sent[1],
+  {a: {pause_heading_ms: 300, pause_paragraph_ms: 200}},
+  "the queued write still carries the edit",
+);
+
+answers[1](ok);
+await drain();
+assert.equal(reloads, 1);
+_voiceProfilesLoaded({a: {pause_heading_ms: 300, pause_paragraph_ms: 200}});
+_voiceProfilesLoaded({b: {pause_heading_ms: 50}});
+assert.deepEqual(_voiceProfiles, {b: {pause_heading_ms: 50}}, "with nothing waiting, a load is taken");
+""",
+    )
+
+
+def test_the_settings_load_takes_the_profile_map_through_the_guard() -> None:
+    body = extract_braced(_VOICE.read_text(encoding="utf-8"), "function loadVoiceSettings() {")
+    assert "_voiceProfilesLoaded(" in body
+    assert "_voiceProfiles =" not in body
+
+
 def test_a_refused_profile_save_does_not_hold_up_the_next_one() -> None:
     _run(
         _source("function _saveVoiceProfiles() {"),
