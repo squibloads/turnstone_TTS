@@ -1400,8 +1400,9 @@ def _build_registry() -> dict[str, SettingDef]:
             min_value=0,
             max_value=10,
             help="Applies only to coordinators created with the voice persona. Each "
-            "spoken turn may start at most this many child agents; further spawn calls "
-            "are refused with a note telling the model to ask you first. Spoken asides "
+            "spoken turn may start at most this many child agents; a spawn call past "
+            "that is refused with a note telling the model what the turn can still "
+            "start. Spoken asides "
             "are easy to mistake for requests, so the default is 1. Set 0 to stop voice "
             "sessions starting agents at all.",
             reference_url=VOICE_DOCS_URL + "#voice-persona",
