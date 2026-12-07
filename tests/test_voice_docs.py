@@ -153,12 +153,16 @@ def test_the_voice_mode_setting_is_not_described_as_per_session() -> None:
     assert "When to turn the setting off" in headings
 
 
-def test_the_idle_microphone_section_quotes_the_status_line_the_pane_shows() -> None:
+def test_the_idle_microphone_section_quotes_the_status_lines_the_pane_shows() -> None:
     """An idle mute has its own status line.  The docs quoted the mic switch's
-    line instead, so the text a reader was told to look for never appeared."""
+    line instead, so the text a reader was told to look for never appeared.
+    A reply read aloud while the mic is off ends on the switch's line, so the
+    section has to name that one as well."""
     pane = _ROOT / "turnstone" / "console" / "static" / "coordinator" / "coordinator.js"
-    match = re.search(r'"idle-muted":\s*("[^"\n]+")', pane.read_text(encoding="utf-8"))
-    assert match, "the pane no longer labels an idle mute"
-    label = json.loads(match.group(1))
+    source = pane.read_text(encoding="utf-8")
     section = _doc_text().split("### Idle microphone", 1)[1].split("\n### ", 1)[0]
-    assert f"**{label}**" in " ".join(section.split())
+    section = " ".join(section.split())
+    for key in ('"idle-muted"', r"\bmuted"):
+        match = re.search(key + r':\s*("[^"\n]+")', source)
+        assert match, f"the pane no longer has a status label for {key}"
+        assert f"**{json.loads(match.group(1))}**" in section
