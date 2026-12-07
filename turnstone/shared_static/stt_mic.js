@@ -54,6 +54,10 @@ const _MIME_CANDIDATES = [
 // around the threshold during speech from starting the silence clock, and it
 // is the same 0.15 the setting's help text names.
 const _VAD_FLOOR_GAP = 0.15;
+// How often continuing speech is reported to onSpeech.  The detector hands
+// over about thirty frames a second; a listener only needs to know that the
+// speech has not stopped, and once a second tells it that.
+const _SPEECH_REPORT_MS = 1000;
 
 // The settings route always sends all three fields.  These are the last-resort
 // fallbacks for a degraded page (an older server, a failed probe) and match
@@ -84,8 +88,9 @@ function _defaultSttConfig() {
 }
 
 // One frame's decision.  `state` is the previous { speaking, silentSince }
-// (null before the first frame); the return is { state, action } with action
-// "start" when speech begins, "stop" when the mic should stop, else null.
+// (null before the first frame); the return is { state, action, speech } with
+// action "start" when speech begins, "stop" when the mic should stop, else
+// null, and speech true for a frame at or above `threshold`.
 //
 // Speech starts at `threshold` and never before, so a recording that opens in
 // silence cannot stop itself.  Silence is audio below threshold - 0.15, and a
@@ -109,19 +114,36 @@ export function vadDecision(state, prob, nowMs, cfg) {
     return {
       state: { speaking: true, silentSince: null },
       action: speaking ? null : "start",
+      speech: true,
     };
   }
   if (!speaking) {
-    return { state: { speaking: false, silentSince: null }, action: null };
+    return {
+      state: { speaking: false, silentSince: null },
+      action: null,
+      speech: false,
+    };
   }
   if (!(prob < threshold - _VAD_FLOOR_GAP)) {
-    return { state: { speaking: true, silentSince: null }, action: null };
+    return {
+      state: { speaking: true, silentSince: null },
+      action: null,
+      speech: false,
+    };
   }
   const since = prev.silentSince == null ? nowMs : prev.silentSince;
   if (nowMs - since >= silenceMs) {
-    return { state: { speaking: false, silentSince: null }, action: "stop" };
+    return {
+      state: { speaking: false, silentSince: null },
+      action: "stop",
+      speech: false,
+    };
   }
-  return { state: { speaking: true, silentSince: since }, action: null };
+  return {
+    state: { speaking: true, silentSince: since },
+    action: null,
+    speech: false,
+  };
 }
 
 // Dictation settings ride their own probe, memoized per transport base like the
@@ -196,11 +218,14 @@ export function loadVad() {
 //   onState    optional (state) => void; "recording" | "transcribing" |
 //              "idle" on every change; a repeated state is not re-announced
 //              and construction is not a change (the controller starts idle).
-//   onSpeech   optional () => void; the voice detector heard speech start in
-//              the live recording.  Once per utterance, and only with
-//              auto-stop on (there is no detector otherwise).  The clip itself
-//              ends later, after the speech and a run of silence, so this is
-//              the only early sign that someone is talking.
+//   onSpeech   optional () => void; the voice detector hears speech in the
+//              live recording.  Called when speech starts and then about once
+//              a second while it goes on, and only with auto-stop on (there is
+//              no detector otherwise).  Sound under the detector's speech
+//              threshold is never reported, even where it keeps the clip from
+//              ending.  The clip itself ends later, after the speech and a run
+//              of silence, so this is the only early sign that someone is
+//              talking.
 //   onStream   optional (stream | null) => void; the live microphone stream
 //              once capture has started, and null when it is released.  Only
 //              the page's analyser reads it, never the destination, so the
@@ -393,15 +418,30 @@ export function createMicController(opts) {
             return null;
           }
           vadState = null;
+          let reportedAt = null; // when opts.onSpeech was last called
           return vad.watch(s, (prob) => {
             if (vadToken !== token) return;
-            const step = vadDecision(vadState, prob, Date.now(), {
+            const now = Date.now();
+            const step = vadDecision(vadState, prob, now, {
               threshold: cfg.vad_threshold,
               silenceMs: cfg.silence_ms,
             });
             vadState = step.state;
-            if (step.action === "start" && recording) {
-              if (typeof opts.onSpeech === "function") opts.onSpeech();
+            // Reported at the start of speech and then on a slow beat while
+            // frames keep reaching the threshold, so a listener can tell
+            // speech that is still going on from one sound followed by noise
+            // the detector does not call speech: that reports once and then
+            // nothing, however long it keeps the clip open.
+            if (
+              step.speech &&
+              recording &&
+              typeof opts.onSpeech === "function" &&
+              (step.action === "start" ||
+                reportedAt === null ||
+                now - reportedAt >= _SPEECH_REPORT_MS)
+            ) {
+              reportedAt = now;
+              opts.onSpeech();
             }
             if (step.action === "stop" && recording) stop();
           });

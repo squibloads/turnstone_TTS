@@ -243,10 +243,27 @@ console.log(JSON.stringify({
     assert out["announce"][-1] == "Transcript added to message."
 
 
-def test_the_detector_reports_the_start_of_speech_once_per_utterance() -> None:
-    """Voice mode holds its idle countdown while someone is speaking, and the
-    clip itself ends only after the speech and a run of silence.  So the mic
-    reports the detector's onset, once, not every loud frame."""
+def test_the_decision_marks_only_frames_at_or_above_the_threshold_as_speech() -> None:
+    out = _run(
+        """
+const cfg = { threshold: 0.5, silenceMs: 900 };
+const start = vadDecision(null, 0.5, 0, cfg);            // the threshold itself
+const more = vadDecision(start.state, 0.9, 100, cfg);
+const band = vadDecision(more.state, 0.4, 200, cfg);     // neither speech nor silence
+const quiet = vadDecision(band.state, 0.1, 300, cfg);    // the silence clock runs
+const before = vadDecision(null, 0.4, 0, cfg);           // nobody has spoken yet
+console.log(JSON.stringify([start, more, band, quiet, before].map((r) => r.speech)));
+"""
+    )
+    assert out == [True, True, False, False, False]
+
+
+def test_the_detector_reports_speech_when_it_starts_and_while_it_goes_on() -> None:
+    """Voice mode restarts its idle countdown on speech, and the clip itself
+    ends only after the speech and a run of silence.  So the mic reports the
+    detector's onset at once and then about once a second while frames keep
+    reaching the threshold: often enough to carry a long sentence past the
+    countdown, without a call for every frame."""
     out = _run(
         _VAD_FAKE
         + """
@@ -264,14 +281,46 @@ m.setAvailable(true);
 m.button.click(); await tick();
 frames[0](0.05);                        // quiet: nothing to report
 const quiet = heard.length;
-now = 1200; frames[0](0.90);            // speech starts
-now = 1300; frames[0](0.95);            // still the same utterance
+now = 1200; frames[0](0.90);            // speech starts: reported at once
+now = 1300; frames[0](0.95);            // still talking, well inside the second
 now = 1400; frames[0](0.05);            // a short dip inside it
 now = 1500; frames[0](0.90);
+now = 2199; frames[0](0.90);            // 999 ms since the report
+now = 2200; frames[0](0.90);            // a full second: reported again
+now = 2300; frames[0](0.90);
+now = 3300; frames[0](0.90);            // and again
 console.log(JSON.stringify({ quiet, heard, recording: m.isRecording() }));
 """
     )
-    assert out == {"quiet": 0, "heard": [1200], "recording": True}
+    assert out == {"quiet": 0, "heard": [1200, 2200, 3300], "recording": True}
+
+
+def test_noise_under_the_speech_threshold_is_never_reported_as_speech() -> None:
+    """Sound between the two thresholds keeps a clip from ending and is not
+    speech.  After one sound that crossed the threshold, a room that sits in
+    that band must report nothing more, or a listener that restarts a
+    countdown on speech would never see it run out."""
+    out = _run(
+        _VAD_FAKE
+        + """
+let now = 1000;
+Date.now = () => now;
+const heard = [];
+const composer = makeComposer();
+const m = createMicController({
+  composer, base: "", wsId: "w",
+  sttConfig: { auto_stop: true, silence_ms: 900, vad_threshold: 0.5 },
+  loadVad: async () => vad,
+  onSpeech: () => heard.push(now),
+});
+m.setAvailable(true);
+m.button.click(); await tick();
+now = 1200; frames[0](0.90);            // one sound crosses the threshold
+for (now = 1300; now <= 9000; now += 100) frames[0](0.40);   // then the band
+console.log(JSON.stringify({ heard, recording: m.isRecording() }));
+"""
+    )
+    assert out == {"heard": [1200], "recording": True}
 
 
 def test_the_setting_off_leaves_click_to_stop_untouched_and_never_loads_the_detector() -> None:

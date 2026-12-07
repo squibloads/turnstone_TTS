@@ -1182,18 +1182,28 @@ console.log(JSON.stringify({ armed, muted: voiceLoop.muted, mode: voiceModeOn,
     assert "press the mic" in out["status"].lower()
 
 
-def test_the_start_of_speech_reaches_the_loop_and_holds_the_idle_mute() -> None:
+def test_speech_reaches_the_loop_and_restarts_the_idle_mute() -> None:
     out = _run(
         _voice_on()
         + """
-const before = loopTimers.filter((t) => !t.cleared).length;
+const armed = loopTimers.filter((t) => !t.cleared);
 const hook = typeof mic.opts.onSpeech;
 if (hook === "function") mic.opts.onSpeech();
-console.log(JSON.stringify({ before, hook,
-  after: loopTimers.filter((t) => !t.cleared).length, muted: voiceLoop.muted }));
+const after = loopTimers.filter((t) => !t.cleared);
+console.log(JSON.stringify({ before: armed.length, hook,
+  firstCleared: armed.length === 1 && armed[0].cleared,
+  after: after.length, sameTime: after.length === 1 && after[0].ms === armed[0].ms,
+  muted: voiceLoop.muted }));
 """
     )
-    assert out == {"before": 1, "hook": "function", "after": 0, "muted": False}
+    assert out == {
+        "before": 1,
+        "hook": "function",
+        "firstCleared": True,
+        "after": 1,
+        "sameTime": True,
+        "muted": False,
+    }
 
 
 def test_the_idle_mute_is_not_armed_without_auto_stop() -> None:

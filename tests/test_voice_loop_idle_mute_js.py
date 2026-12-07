@@ -76,31 +76,60 @@ console.log(JSON.stringify({ armed, muted: loop.muted, state: loop.state,
     assert out["live"] == 0
 
 
-def test_speech_in_progress_holds_the_count() -> None:
-    """The detector reports the start of speech well before the clip ends (the
-    clip ends only after the speech and a run of silence).  Someone who starts
-    talking near the deadline must not have the sentence discarded."""
+def test_speech_restarts_the_count() -> None:
+    """The detector reports speech well before the clip ends (the clip ends
+    only after the speech and a run of silence).  Someone who starts talking
+    near the deadline must not have the sentence discarded, so each report
+    starts the count again from the full time."""
     out = _run(
         """
 const loop = makeLoop(60000);
 loop.enable();
 const first = live()[0];
 loop.onSpeech();                          // the detector heard speech start
-const held = live().length;
+const second = live()[0];
+const afterSpeech = live().map((t) => t.ms);
 first.fn();                               // a callback that was already queued
 const stale = { muted: loop.muted, stops: calls.filter((c) => c === "stop").length };
-loop.onMicState("transcribing");          // the utterance ended: the clip uploads
-loop.onMicState("idle");                  // discarded clip: back to listening
-console.log(JSON.stringify({ firstCleared: first.cleared, held, stale,
-  rearmed: live().length, muted: loop.muted }));
+loop.onSpeech();                          // still talking a second later
+console.log(JSON.stringify({ firstCleared: first.cleared, afterSpeech, stale,
+  secondCleared: second.cleared, live: live().map((t) => t.ms), muted: loop.muted }));
 """
     )
     assert out == {
         "firstCleared": True,
-        "held": 0,
+        "afterSpeech": [60000],
         "stale": {"muted": False, "stops": 0},
-        "rearmed": 1,
+        "secondCleared": True,
+        "live": [60000],
         "muted": False,
+    }
+
+
+def test_one_sound_with_no_speech_after_it_still_runs_out() -> None:
+    """The count is restarted by speech, never suspended by it.  A door slam
+    the detector takes for the start of speech opens a clip, and room noise the
+    detector calls neither speech nor silence can keep that clip from ever
+    ending.  Nothing more is reported, so the count that restarted at the slam
+    runs out and the mic is muted; suspended, the mic would stay open with no
+    limit and send the whole recording when the room finally went quiet."""
+    out = _run(
+        """
+const loop = makeLoop(60000);
+loop.enable();
+loop.onSpeech();                          // one sound; the clip never ends
+const armed = live().map((t) => t.ms);
+fire();
+console.log(JSON.stringify({ armed, muted: loop.muted, state: loop.state,
+  tail: calls.slice(-3), live: live().length }));
+"""
+    )
+    assert out == {
+        "armed": [60000],
+        "muted": True,
+        "state": "listening",
+        "tail": ["stop", ["status", "muted"], "idle-mute"],
+        "live": 0,
     }
 
 

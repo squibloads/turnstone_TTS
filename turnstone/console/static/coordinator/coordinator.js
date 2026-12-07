@@ -604,7 +604,7 @@ function createCoordinatorPane(root, wsId, opts) {
       // voice mode's mic switch, put the switch's state back.
       if (voiceModeOn && voiceAutoStop) _voicePaintMute();
     },
-    // Someone started talking: the loop holds its idle-mute countdown so the
+    // Someone is talking: the loop restarts its idle-mute countdown so the
     // sentence is not discarded at the deadline.
     onSpeech: () => {
       if (voiceLoop) voiceLoop.onSpeech();

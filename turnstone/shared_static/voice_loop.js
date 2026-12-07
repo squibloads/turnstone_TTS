@@ -45,8 +45,10 @@
 //  will hear the next thing said in the room and send it as an instruction.
 //  Only time the mic is actually open counts, and thinking, speaking or a mic
 //  still waiting on a busy turn do not.  Speech restarts it: onSpeech() (the
-//  mic's detector heard someone start talking) holds the count, and the
-//  listening entry after that clip starts it again.
+//  mic's detector hears someone talking, at the start and while it goes on)
+//  starts the count again, so the mute comes that long after the last speech
+//  heard.  The count is never suspended: a sound that opened a clip which then
+//  never ends would otherwise leave the mic open with no limit.
 //  setTimer/clearTimer default to setTimeout/clearTimeout (injected in tests).
 // ===========================================================================
 
@@ -309,14 +311,16 @@ export function createVoiceLoop(opts) {
     enterListening();
   }
 
-  // The detector heard speech start in the open mic.  The clip ends only after
-  // the speech and a run of silence, so without this the countdown would run
-  // through the sentence and discard it at the deadline.  The count is held,
-  // not restarted: the clip's own end is what leads back to a listening entry,
-  // and that entry arms it again.
+  // The detector hears speech in the open mic.  The clip ends only after the
+  // speech and a run of silence, so without this the countdown would run
+  // through the sentence and discard it at the deadline.  Each report starts
+  // the count again from the full time; the mic reports while the speech goes
+  // on, so a long sentence is never cut.  The count is restarted, not held:
+  // room noise the detector calls neither speech nor silence can keep a clip
+  // from ever ending, and a held count would then never run out.
   function onSpeech() {
     if (state !== "listening" || muted || micPending) return;
-    clearIdle();
+    armIdle();
   }
 
   function onMicState(next) {
