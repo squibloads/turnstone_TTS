@@ -327,21 +327,37 @@ def test_a_huge_list_extracts_in_linear_time() -> None:
     """Model output can degenerate into tens of thousands of list items, and
     extraction runs synchronously inside the click.  Each item used to re-scan
     the whole accumulated list (1.5 s at 20,000 items); the time is taken
-    inside node, around the extractor alone."""
-    n = 20_000
+    inside node, around the extractor alone.
+
+    A fixed time limit fails on a busy machine, so the check is how the time
+    grows: four times the items cost about four times as long, where the
+    re-scan cost sixteen times."""
+    small, n = 5_000, 20_000
     out = _run(
         _DOM + _T_PRELUDE,
         f"""
-const root = parse("<ul>" + "<li>a</li>".repeat({n}) + "</ul>");
-const t0 = performance.now();
-const segs = T._extractSpeechSegments(root);
-const ms = performance.now() - t0;
-console.log(JSON.stringify({{ ms, count: segs.length, longest: Math.max(...segs.map((s) => s.text.length)),
-  words: segs.map((s) => s.text).join(" ").split(" ").length }}));
+function best(count) {{
+  const root = parse("<ul>" + "<li>a</li>".repeat(count) + "</ul>");
+  let ms = Infinity;
+  let segs = null;
+  for (let i = 0; i < 3; i++) {{
+    const t0 = performance.now();
+    segs = T._extractSpeechSegments(root);
+    ms = Math.min(ms, performance.now() - t0);
+  }}
+  return {{ ms, segs }};
+}}
+best({small}); // warm-up, so neither size pays for compiling the extractor
+const a = best({small});
+const b = best({n});
+console.log(JSON.stringify({{ small: a.ms, ms: b.ms, count: b.segs.length,
+  longest: Math.max(...b.segs.map((s) => s.text.length)),
+  words: b.segs.map((s) => s.text).join(" ").split(" ").length }}));
 """,
     )
-    print(f"extract of {n} list items: {out['ms']:.1f} ms")
-    assert out["ms"] < 200
+    print(f"extract of {small} list items: {out['small']:.1f} ms, of {n}: {out['ms']:.1f} ms")
+    # The 10 ms allowance covers timer noise when the small run takes a millisecond or two.
+    assert out["ms"] < 8 * out["small"] + 10
     assert out["words"] == n and out["longest"] <= 600
 
 
@@ -494,17 +510,31 @@ def test_consecutive_diagram_markers_merge_but_not_into_a_code_marker() -> None:
     ]
 
 
-def test_a_diagram_inside_a_list_item_keeps_the_list_one_clip() -> None:
+def test_a_diagram_inside_a_list_item_is_its_own_clip_and_the_list_resumes() -> None:
+    # A marker always stands alone, with the pause that follows code, so the
+    # list is three clips here; what the list keeps is its own pacing on both
+    # sides of the marker (no pause between items).
     segs = _segs(
         "<ul><li>Before the diagram comes here"
         f'<div class="mermaid-container mermaid-rendered">{_MERMAID_SVG}</div></li>'
         "<li>After the diagram comes here</li></ul>"
     )
     assert not any(label in t for t, _ in segs for label in _LABELS)
-    assert [t for t, _ in segs] == [
-        "Before the diagram comes here.",
-        "Diagram omitted.",
-        "After the diagram comes here.",
+    assert segs == [
+        ("Before the diagram comes here.", 0),
+        ("Diagram omitted.", 400),
+        ("After the diagram comes here.", 0),
+    ]
+
+
+def test_a_code_block_inside_a_list_item_is_its_own_clip_and_the_list_resumes() -> None:
+    assert _segs(
+        "<ul><li>Run this command first<pre><code>make install</code></pre></li>"
+        "<li>Then restart the service</li></ul>"
+    ) == [
+        ("Run this command first.", 0),
+        ("Code omitted.", 400),
+        ("Then restart the service.", 0),
     ]
 
 
@@ -516,6 +546,24 @@ def test_inline_svg_and_media_elements_are_skipped_silently() -> None:
     ) == [
         ("Click the button to open settings.", 500),
         ("See the picture and for details.", 0),
+    ]
+
+
+def test_an_unloaded_markdown_image_is_skipped_like_a_loaded_one() -> None:
+    # renderer.js shows a Markdown image as a click-to-load placeholder until
+    # the user loads it: an icon, the alt text and the host, the last two with
+    # nothing between them.  It used to be read out ("chart of
+    # resultsexample.com"), so a reply sounded different once its image loaded.
+    placeholder = (
+        '<span class="img-placeholder" tabindex="0" role="button" '
+        'aria-label="Load image: chart of results" data-src="https://example.com/a.png" '
+        'data-alt="chart of results">'
+        '<span class="img-placeholder-icon">\U0001f5bc</span> '
+        '<span class="img-placeholder-label">chart of results</span>'
+        '<span class="img-placeholder-domain">example.com</span></span>'
+    )
+    assert _segs(f"<p>See {placeholder} the picture for details.</p>") == [
+        ("See the picture for details.", 0),
     ]
 
 
