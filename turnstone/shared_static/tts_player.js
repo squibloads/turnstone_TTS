@@ -32,13 +32,25 @@ const _voiceRolesPromises = {};
 export function getVoiceRoles(base) {
   base = base || "";
   if (!_voiceRolesPromises[base]) {
-    _voiceRolesPromises[base] = authFetch(base + "/v1/api/models")
-      .then((r) => (r.ok ? r.json() : {}))
-      .then((d) => ({
-        stt: !!(d && d.stt_default_alias),
-        tts: !!(d && d.tts_default_alias),
-      }))
-      .catch(() => ({ stt: false, tts: false }));
+    // Only a good answer is kept.  A probe that failed (signed out, the
+    // server down, an error answer) says "no roles" to the callers waiting on
+    // it and is then forgotten, so the next pane to ask probes again: without
+    // this the speaker and the mic stayed hidden after the user signed back
+    // in, until the page was reloaded.
+    const forget = () => {
+      if (_voiceRolesPromises[base] === probe) delete _voiceRolesPromises[base];
+      return { stt: false, tts: false };
+    };
+    const probe = authFetch(base + "/v1/api/models")
+      .then((r) => {
+        if (!r.ok) return forget();
+        return r.json().then((d) => ({
+          stt: !!(d && d.stt_default_alias),
+          tts: !!(d && d.tts_default_alias),
+        }));
+      })
+      .catch(forget);
+    _voiceRolesPromises[base] = probe;
   }
   return _voiceRolesPromises[base];
 }

@@ -106,6 +106,9 @@ function authFetch(url, opts) {
   const f = { url, method: opts && opts.method, text: opts && opts.body ? JSON.parse(opts.body).text : null };
   log.fetches.push(f);
   if (fetchMode === "down") return Promise.reject(new Error("down"));
+  if (fetchMode === "refused" && url.endsWith("/v1/api/models")) {
+    return Promise.resolve({ ok: false, status: 503, json: async () => ({}) });
+  }
   if (url.endsWith("/v1/api/models")) {
     return Promise.resolve({ ok: true, json: async () => ({ tts_default_alias: fetchMode === "tts" ? "tts-1" : undefined, stt_default_alias: "stt-1" }) });
   }
