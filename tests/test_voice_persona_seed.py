@@ -127,7 +127,7 @@ class TestVoicePromptFile:
             "only when the user explicitly asks for work",
             '"I was wondering" are conversation, not a request',
             "one agent per turn by default",
-            "the server enforces the limit",
+            "server enforces the limit",
             "refused spawn",
             "Leave the model empty",
             "under 800 characters",
@@ -140,6 +140,17 @@ class TestVoicePromptFile:
         # so the prompt must not tell the model a fixed number it would then
         # obey over a raised cap.
         assert "at most one agent" not in text
+
+    def test_a_named_number_of_agents_is_started_together(self) -> None:
+        """A turn in which the user names a count may start that many agents
+        (coordinator.voice_max_requested_agents), but only when the spawn call
+        sets ``user_requested_count``.  A prompt that only says "one per turn"
+        makes the model split "four agents" over four turns."""
+        text = _VOICE_PROMPT.read_text(encoding="utf-8")
+        assert "user_requested_count" in text
+        assert "names how many agents" in text
+        # The one-step-at-a-time rule gives way to an explicit request.
+        assert "did not ask for several agents at once" in text
 
 
 class TestVoicePersonaMigration:
