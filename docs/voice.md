@@ -1025,7 +1025,10 @@ it opens listening; a coordinator you opened to read and type does not start
 recording at you. Either way the button is the override — press it to turn the
 mode on in a text session, or off in a voice one.
 
-### Turning the setting off for one session
+### When to turn the setting off
+
+The setting covers every coordinator session on the deployment. To stop the
+loop in one session, press **Voice**.
 
 Turn `audio.voice_mode_enabled` off for a conversation-only deployment, or
 where the microphone must not open without a deliberate click. Dictation is
