@@ -61,8 +61,10 @@ fields. Everything else is stored in `audio.*` settings and documented below.
 
 Read-aloud cleanup is server-side and model-agnostic. By the time it runs,
 the browser has already cut the reply into clips and planned the pauses from
-the active model's profile ([Pacing profiles](#pacing-profiles)). Pacing
-never changes the text sent to the model. For each clip, in this order:
+the active model's profile ([Pacing profiles](#pacing-profiles)). A pause
+never changes a clip's text. The profile's structure fields do decide what
+text reaches the speech model: code and diagrams become their markers, and
+the cells of a table row are joined. For each clip, in this order:
 
 1. **Built-in rule groups** ([Rule groups](#rule-groups)) rewrite symbols,
    units, dates, versions, file names and abbreviations. A group the operator
