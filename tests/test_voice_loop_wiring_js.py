@@ -902,6 +902,56 @@ console.log(JSON.stringify({ on: voiceModeOn, title: mic.button.title,
     }
 
 
+def test_the_mute_paint_survives_the_mics_own_repaint() -> None:
+    """Muting tells the recorder to stop; its stop event lands later, and the
+    mic controller then repaints its button for dictation before it reports
+    the new state.  The pane puts the switch's state back on that report, in
+    both directions."""
+    out = _run(
+        _voice_on()
+        + """
+const paint = (pressed, label) => {     // what stt_mic.js syncButton writes
+  mic.button.setAttribute("aria-pressed", pressed);
+  mic.button.setAttribute("aria-label", label);
+  mic.button.title = label;
+};
+const read = () => [mic.button.attrs["aria-pressed"], mic.button.attrs["aria-label"], mic.button.title];
+mic.opts.onToggle();                    // mute
+paint("false", "Record speech to text");
+mic.opts.onState("idle");
+const muted = read();
+mic.opts.onToggle();                    // unmute: the recording starts a moment later
+paint("true", "Stop recording and transcribe");
+mic.opts.onState("recording");
+console.log(JSON.stringify({ muted, listening: read(),
+  cls: mic.button.classList.contains("is-muted") }));
+"""
+    )
+    assert out["muted"][0] == "true"
+    assert out["muted"][1].startswith("Microphone off") and out["muted"][2] == out["muted"][1]
+    assert out["listening"][0] == "false"
+    assert out["listening"][1].startswith("Turn the microphone off")
+    assert out["listening"][2] == out["listening"][1]
+    assert out["cls"] is False
+
+
+def test_without_auto_stop_the_mic_keeps_its_own_labels_in_voice_mode() -> None:
+    """With auto-stop off the press still ends the spoken turn, so the button
+    is dictation's and the mic's own labels stand."""
+    out = _run(
+        "autoStop = false;\n"
+        + _voice_on()
+        + """
+mic.button.setAttribute("aria-pressed", "true");
+mic.button.setAttribute("aria-label", "Stop recording and transcribe");
+mic.opts.onState("recording");
+console.log(JSON.stringify({ pressed: mic.button.attrs["aria-pressed"],
+  label: mic.button.attrs["aria-label"] }));
+"""
+    )
+    assert out == {"pressed": "true", "label": "Stop recording and transcribe"}
+
+
 _VOICE_ON = """
 personaRows = [{ ws_id: "coord-1", persona: "voice" }];
 _applyVoiceRoles({ stt: true, tts: true });

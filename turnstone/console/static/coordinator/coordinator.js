@@ -591,6 +591,10 @@ function createCoordinatorPane(root, wsId, opts) {
     },
     onState: (state) => {
       if (voiceLoop) voiceLoop.onMicState(state);
+      // The mic repaints its own button on every recording edge, with
+      // dictation's labels, and reports the state after.  While the button is
+      // voice mode's mic switch, put the switch's state back.
+      if (voiceModeOn && voiceAutoStop) _voicePaintMute();
     },
     onToggle: () => _voiceMicToggle(),
   });

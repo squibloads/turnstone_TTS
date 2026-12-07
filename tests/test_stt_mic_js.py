@@ -357,3 +357,26 @@ console.log(JSON.stringify({ seen, claimed, recording: m.isRecording() }));
     assert out["seen"] == 2
     assert out["claimed"] == [False, 0]
     assert out["recording"] is True
+
+
+def test_the_state_report_follows_the_buttons_own_repaint() -> None:
+    """A pane that relabels the button (voice mode's mic switch) repaints it in
+    onState.  That holds only while the mic paints first on every recording
+    edge, including the recorder's late stop after a discard."""
+    out = _run(
+        """
+const composer = makeComposer();
+const seen = [];
+const m = createMicController({
+  composer, base: "", wsId: "w",
+  onState: (s) => seen.push([s, m.button.attrs["aria-pressed"], m.button.attrs["aria-label"]]),
+});
+m.button.click(); await tick();                  // recording
+m.stop(true); await tick();                      // discard: the recorder stops later
+console.log(JSON.stringify({ seen }));
+"""
+    )
+    assert out["seen"] == [
+        ["recording", "true", "Stop recording and transcribe"],
+        ["idle", "false", "Record speech to text"],
+    ]
