@@ -126,7 +126,8 @@ class TestVoicePromptFile:
             "Acknowledge what the user said first",
             "only when the user explicitly asks for work",
             '"I was wondering" are conversation, not a request',
-            "at most one agent per turn",
+            "one agent per turn by default",
+            "the server enforces the limit",
             "refused spawn",
             "Leave the model empty",
             "under 800 characters",
@@ -135,6 +136,10 @@ class TestVoicePromptFile:
             "Never claim that work is done",
         ):
             assert rule in text, f"voice prompt is missing: {rule!r}"
+        # The cap is the operator's setting (coordinator.voice_max_agents_per_turn),
+        # so the prompt must not tell the model a fixed number it would then
+        # obey over a raised cap.
+        assert "at most one agent" not in text
 
 
 class TestVoicePersonaMigration:
