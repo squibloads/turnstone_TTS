@@ -331,7 +331,7 @@ def test_a_refused_setting_shows_the_servers_message() -> None:
 const calls = [];
 const authFetch = (url, init) => {
   calls.push([url, init]);
-  return Promise.resolve({ok: false, json: () => Promise.resolve({error: "too long"})});
+  return Promise.resolve({ok: false, status: 400, json: () => Promise.resolve({error: "too long"})});
 };
 const toasts = [];
 const showToast = (text) => toasts.push(text);
@@ -356,7 +356,8 @@ def test_a_refused_toggle_goes_back_to_the_stored_value() -> None:
         _source("function _saveVoiceToggle(box) {", "function saveVoiceSetting(key, value) {"),
         """
 let ok = false;
-const authFetch = () => Promise.resolve({ok, json: () => Promise.resolve(ok ? {} : {error: "no"})});
+const authFetch = () =>
+  Promise.resolve({ok, status: ok ? 200 : 400, json: () => Promise.resolve(ok ? {} : {error: "no"})});
 const showToast = () => {};
 const loadVoiceSettings = () => {};
 const box = {checked: true, getAttribute: () => "audio.tts_normalize"};
@@ -366,6 +367,68 @@ ok = true;
 box.checked = true;
 await _saveVoiceToggle(box);
 assert.equal(box.checked, true, "saved: stays flipped");
+""",
+    )
+
+
+def test_a_toggle_whose_save_outcome_is_unknown_asks_the_server() -> None:
+    """A server error, an answer that cannot be read and a dropped connection do
+    not say the save was refused: the value may be stored (the route writes it
+    before it publishes the change).  The box is not flipped back on a guess;
+    the page loads what the server holds."""
+    _run(
+        _source("function _saveVoiceToggle(box) {", "function saveVoiceSetting(key, value) {"),
+        """
+let answer;
+const authFetch = () => answer();
+const toasts = [];
+const showToast = (text) => toasts.push(text);
+let reloads = 0;
+const loadVoiceSettings = () => { reloads++; };
+const box = {checked: true, getAttribute: () => "audio.tts_normalize"};
+
+answer = () => Promise.resolve({ok: false, status: 500, json: () => Promise.reject(new SyntaxError("not JSON"))});
+await _saveVoiceToggle(box);
+assert.equal(box.checked, true, "a server error with no readable body: not flipped back");
+assert.equal(reloads, 1, "the page asks the server what is stored");
+assert.deepEqual(toasts, ["Error: HTTP 500"]);
+
+answer = () => Promise.resolve({ok: false, status: 502, json: () => Promise.resolve({error: "bad gateway"})});
+await _saveVoiceToggle(box);
+assert.equal(box.checked, true, "a server error that names itself is still not a refusal");
+assert.equal(reloads, 2);
+
+answer = () => Promise.reject(new Error("network down"));
+await _saveVoiceToggle(box);
+assert.equal(box.checked, true, "no answer at all");
+assert.equal(reloads, 3);
+
+answer = () => Promise.resolve({ok: false, status: 400, json: () => Promise.resolve({error: "no"})});
+await _saveVoiceToggle(box);
+assert.equal(box.checked, false, "a refusal still goes back");
+assert.equal(reloads, 3, "and needs no reload");
+""",
+    )
+
+
+def test_an_unknown_save_outcome_keeps_a_typed_value() -> None:
+    """Only the toggle reloads on an unknown outcome.  A text editor keeps what
+    was typed: loading the stored value over it would drop the edit whenever the
+    save had not landed."""
+    _run(
+        _source("function saveVoiceSetting(key, value) {"),
+        """
+const authFetch = () =>
+  Promise.resolve({ok: false, status: 500, json: () => Promise.reject(new SyntaxError("not JSON"))});
+const toasts = [];
+const showToast = (text) => toasts.push(text);
+let reloads = 0;
+const loadVoiceSettings = () => { reloads++; };
+
+const saved = await saveVoiceSetting("audio.tts_pronunciations", "SQL = sequel");
+assert.equal(saved, null, "neither stored nor refused");
+assert.deepEqual(toasts, ["Error: HTTP 500"]);
+assert.equal(reloads, 0);
 """,
     )
 
