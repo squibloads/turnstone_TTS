@@ -137,10 +137,7 @@ const names = (el) => el.children.filter((c) => c.className.includes("msg-action
 _PLAYER_MODULE = demodulize(_ROOT / "tts_player.js")
 
 _PRELUDE = (
-    _DOM
-    + _COPY_FNS
-    + _PLAYER_MODULE
-    + _HELPERS.replace("METHODS", _PANE_METHODS + _STREAM_END)
+    _DOM + _COPY_FNS + _PLAYER_MODULE + _HELPERS.replace("METHODS", _PANE_METHODS + _STREAM_END)
 )
 
 

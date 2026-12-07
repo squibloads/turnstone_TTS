@@ -69,7 +69,9 @@ _PANE_SRC = "\n".join(
 
 # Just enough DOM for the walker: element/text nodes, classList.contains and
 # an HTML-subset parser so the cases below read as the markup they model.
-_DOM = _PLAYER_MODULE + r"""
+_DOM = (
+    _PLAYER_MODULE
+    + r"""
 // childNodes is NodeList-like as in browsers: iterable, length, item(), and NO
 // array methods (no reduce/map/filter), so code that treats it as an Array
 // fails here as it does in Chrome.  The parser appends through _kids.
@@ -118,6 +120,7 @@ function parse(html, cls) {
   return root;
 }
 """
+)
 
 _PLAYER = r"""
 const log = { announce: 0, toasts: [], created: [], revoked: [], timers: [], audios: [], srcs: [], fetches: [] };
