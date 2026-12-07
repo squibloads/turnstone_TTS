@@ -207,6 +207,10 @@ export function createMicController(opts) {
   // interrupts and start() refuses while one is waiting, so two grants are
   // never both adopted (the first would stay live with nothing left to stop it).
   let pending = null;
+  // The newest request start() made, kept after `pending` is cleared: a request
+  // that fails once a later one exists has nothing to report, whatever became
+  // of the later one.
+  let newest = null;
   let timer = null;
   let startMs = 0;
   let uploadAbort = null;
@@ -466,6 +470,7 @@ export function createMicController(opts) {
     // is still current.
     const request = {};
     pending = request;
+    newest = request;
     navigator.mediaDevices
       .getUserMedia({ audio: true })
       .then((s) => {
@@ -516,8 +521,10 @@ export function createMicController(opts) {
       })
       .catch(() => {
         // A request that was cancelled and then replaced says nothing here:
-        // the newer request reports its own outcome.
-        if (pending && pending !== request) return;
+        // the newer request reports its own outcome.  That holds once the
+        // newer one has been granted too, when `pending` is clear again and
+        // the teardown below would end its recording.
+        if (newest !== request) return;
         pending = null;
         // Denied / hardware unavailable: leave a persistent disabled state with
         // guidance — a hot button reads as dead once the browser blocks re-prompts.
