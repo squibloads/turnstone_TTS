@@ -69,12 +69,16 @@ const voiceViz = {
 };
 let voiceModeOn = false, voiceLoop = null, voiceAutoStop = false;
 const voiceBtn = new El("button");
-const voiceLoopStub = { enable() {}, disable() {}, muted: false, setMuted() {} };
+const voiceLoopStub = { enable() {}, disable() {}, onBusy() {}, muted: false, setMuted() {} };
 function _voicePaintMute() {}
 function _voiceRefreshShown() {}
 // The stream run the mode owns; turn-off cancels it.  Stubbed as the pane has it.
 let ttsStream = null;
 function _cancelTtsStream() { ttsStream = null; }
+// Turn-on reads the pane's turn state; turn-off stops the player and forgets
+// the reply still waiting for its speaker.
+let busy = false, voiceAwaitingReply = null;
+const ttsPlayer = { stop() {} };
 function _voiceSetStatus() {}
 """
 

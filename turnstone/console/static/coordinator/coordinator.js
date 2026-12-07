@@ -618,6 +618,9 @@ function createCoordinatorPane(root, wsId, opts) {
       else voiceViz.detach("user");
     },
     onToggle: () => _voiceMicToggle(),
+    // The same condition under which the press is the switch's, so the
+    // recording timer does not write "activate to stop" over the mute label.
+    ownsLabel: () => voiceModeOn && voiceAutoStop,
   });
   // The Voice button joins the mic in the composer action row; the status
   // line sits under the row.  Built once and reused for the pane's lifetime.
@@ -6075,6 +6078,10 @@ function createCoordinatorPane(root, wsId, opts) {
     voiceBtn.setAttribute("aria-label", "Disable hands-free voice mode");
     if (!voiceLoop) _voiceCreateLoop();
     voiceLoop.enable();
+    // A turn already running when the mode comes on is the loop's to wait
+    // out.  Without this edge it would sit in `listening`, ignore that reply's
+    // speech and open the mic at the idle edge, under the audio.
+    if (busy) voiceLoop.onBusy(true);
     _voicePaintMute();
     // Shown here, after the mode is live, so a strip never appears for a mode
     // that did not start.  The resume is a best-effort: a refused resume only
@@ -6094,10 +6101,15 @@ function createCoordinatorPane(root, wsId, opts) {
     // The handoff belongs to a turn; with the mode off there is no reply to
     // warm for, and the strip is about to leave.
     voiceViz.setPending(false);
-    // Drop any stream run the mode owned; with the mode off nothing should
-    // keep auto-playing into the pane.
+    // With the mode off nothing may keep playing into the pane.  The stream
+    // handle is dropped at stream_end while its run keeps speaking, and the
+    // finished-reply fallback is never held, so the player itself is stopped:
+    // that ends the run in flight and anything waiting behind it.  A reply
+    // still waiting for its speaker is forgotten for the same reason.
     _cancelTtsStream();
-    // The strip leaves with the mode: hidden after the stream is cancelled, so
+    voiceAwaitingReply = null;
+    ttsPlayer.stop();
+    // The strip leaves with the mode: hidden after the playback is stopped, so
     // no reply is still feeding a strip that has gone.
     voiceViz.hide();
     _voiceSetStatus("off");
@@ -6120,13 +6132,17 @@ function createCoordinatorPane(root, wsId, opts) {
     // A blocked microphone keeps the browser guidance on its button; a mute
     // label there would describe a switch that cannot work.
     if (mic.isDenied()) return;
+    // Without auto-stop the press still ends a spoken turn, so the button is
+    // never the switch.  It keeps the mic controller's own labels, which may
+    // say that a dictation is recording right now.
+    if (!voiceAutoStop) return;
     const on = !!(voiceModeOn && voiceLoop && voiceLoop.muted);
     if (on) b.classList.add("is-muted");
     else b.classList.remove("is-muted");
     b.setAttribute("aria-pressed", on ? "true" : "false");
     const label = on
       ? "Microphone off \u2014 press to listen again"
-      : voiceModeOn && voiceAutoStop
+      : voiceModeOn
         ? "Turn the microphone off (voice mode keeps playing replies)"
         : "Record speech to text";
     b.title = label;
