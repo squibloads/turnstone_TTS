@@ -5706,6 +5706,9 @@ function createCoordinatorPane(root, wsId, opts) {
     if (!ttsStream) {
       ttsStream = ttsPlayer.stream({ voice: true });
       _watchVoiceRun(ttsStream, currentAssistantEl);
+      // A run with no `done` stood voice mode down in the watch above, and
+      // that cancelled the stream: there is nothing left to feed.
+      if (!ttsStream) return;
       if (voiceLoop) voiceLoop.onReplyStarted(ttsStream);
     }
     ttsStream.push(text);
