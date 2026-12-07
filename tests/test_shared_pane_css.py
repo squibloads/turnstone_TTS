@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from tests._css_rules import class_names, css_declarations, css_selectors
+from tests._css_rules import class_names, css_declarations, css_rules, css_selectors
 
 _ROOT = Path(__file__).resolve().parent.parent
 _SHARED = _ROOT / "turnstone/shared_static"
@@ -113,3 +113,20 @@ def test_reduced_motion_block_stills_the_composer_buttons() -> None:
     assert css.rstrip().endswith(block.rstrip()), "the block is the last thing in the file"
     assert re.search(r"\.composer button\s*[,{]", block), block
     assert re.search(r"transition:\s*none", block)
+
+
+def test_busy_gate_leaves_the_read_aloud_button_clickable() -> None:
+    """A turn in flight blocks retry, edit and copy.  The speaker belongs to a
+    reply that is already finished, and it is the only control that stops a
+    clip that is playing, so the gate must not take its pointer events."""
+    gates = [
+        selector
+        for selectors, declarations in css_rules(_CHAT_CSS.read_text(encoding="utf-8"))
+        for selector in selectors
+        if '[data-busy="true"]' in selector
+        and ".msg-action-btn" in selector
+        and "pointer-events" in declarations
+    ]
+    assert gates, "the busy gate on message action buttons is gone"
+    for selector in gates:
+        assert ":not(.msg-tts-btn)" in selector, selector
