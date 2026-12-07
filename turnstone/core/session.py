@@ -18986,6 +18986,10 @@ class ChatSession:
                 principal,
                 origin_generation=origin_generation,
                 allow_rerank=allow_rerank,
+                # A flush is planned after every tool round and on every Stop,
+                # nearly always with nothing to send, and an empty plan is
+                # never admitted: skip the storage read it could not use.
+                voice_reports=bool(content),
             ),
         )
 
@@ -21572,8 +21576,14 @@ class ChatSession:
         *,
         origin_generation: int = 0,
         allow_rerank: bool = True,
+        voice_reports: bool = True,
     ) -> _GenuineUserTurnPlan:
-        """Plan all metadata derived from an admitted human turn."""
+        """Plan all metadata derived from an admitted human turn.
+
+        *voice_reports* is False only for a plan that cannot be admitted (an
+        empty queued flush).  It is not derived from *content* here: a send
+        that carries only attachments has none and is still a turn.
+        """
         principal = principal_id.strip()
         return _GenuineUserTurnPlan(
             content=content,
@@ -21584,7 +21594,7 @@ class ChatSession:
                 origin_generation=origin_generation,
                 allow_rerank=allow_rerank,
             ),
-            voice_reports=self._plan_voice_reports(),
+            voice_reports=self._plan_voice_reports() if voice_reports else (),
         )
 
     def _plan_voice_reports(self) -> tuple[dict[str, Any], ...]:
@@ -22387,6 +22397,8 @@ class ChatSession:
             "before starting another."
         )
 
+    _VOICE_SPAWN_TURN_OVER = "Nothing was started: the turn that asked for it is over."
+
     def _voice_spawn_denial_locked(self, count: int, *, batch: bool) -> str:
         """Denial text for *count* spawns; caller holds ``_voice_spawn_lock``."""
         cap = self._voice_max_agents_per_turn()
@@ -22396,18 +22408,24 @@ class ChatSession:
             return self._voice_batch_spawn_denial(count, cap)
         return self._voice_spawn_denial(cap)
 
-    def _voice_spawn_peek(self, count: int, *, batch: bool = False) -> str:
+    def _voice_spawn_peek(self, count: int, *, batch: bool = False) -> tuple[str, int]:
         """Prepare-time check: would *count* spawns exceed the budget now?
 
         Deliberately non-reserving.  A prepared call may still be denied at
         approval or cancelled, and a reservation taken here would then be
         spent on a child that never existed.  The binding check is
         :meth:`_voice_reserve_spawns` at exec time.
+
+        The second value is the budget epoch of the turn that is asking, read
+        under the same lock.  The prepared call carries it to the reserve, so
+        a call that outlives its turn cannot spend the next turn's budget.
         """
         with self._voice_spawn_lock:
-            return self._voice_spawn_denial_locked(count, batch=batch)
+            return self._voice_spawn_denial_locked(count, batch=batch), self._voice_spawn_epoch
 
-    def _voice_reserve_spawns(self, count: int, *, batch: bool = False) -> tuple[str, int]:
+    def _voice_reserve_spawns(
+        self, count: int, *, asked_in: int | None = None, batch: bool = False
+    ) -> tuple[str, int]:
         """Reserve *count* per-turn spawn slots, or return the denial text.
 
         The reservation happens before the spawn attempt so two sibling tool
@@ -22415,10 +22433,19 @@ class ChatSession:
         caller releases a slot when its child never starts, so the count ends
         up reflecting children that actually exist.
 
+        *asked_in* is the epoch the call was prepared in.  A force-cancel
+        abandons tool threads, and one of them can reach this point after the
+        next user turn has reopened the budget: the executor's own ownership
+        check ran before it.  That spawn belongs to a turn that is over, so it
+        is refused here, under the lock, instead of being charged to the new
+        turn, which would never get the slot back.
+
         The second value is the budget epoch the slots were taken in, read
         under the same lock; :meth:`_voice_release_spawns` wants it back.
         """
         with self._voice_spawn_lock:
+            if asked_in is not None and asked_in != self._voice_spawn_epoch:
+                return self._VOICE_SPAWN_TURN_OVER, asked_in
             denial = self._voice_spawn_denial_locked(count, batch=batch)
             if not denial:
                 self._voice_spawns_this_turn += count
@@ -22465,8 +22492,9 @@ class ChatSession:
         # A voice coordinator's budget is checked before any other gate runs a
         # storage lookup: a spawn over the cap must cost the model one clear
         # refusal, not a persona round trip and an approval card first.
+        asked_in: int | None = None
         if self._voice_spawn_guard_active():
-            denial = self._voice_spawn_peek(1)
+            denial, asked_in = self._voice_spawn_peek(1)
             if denial:
                 return self._coord_tool_error(call_id, "spawn_workstream", denial)
             if not model:
@@ -22523,6 +22551,7 @@ class ChatSession:
             "target_node": target_node,
             "project": project,
             "persona": persona,
+            "_voice_spawn_epoch": asked_in,
         }
         if skill:
             item["_batch_policy"] = _batch_policy("skills", "read", _SKILLS_MIXED_BATCH_ERROR)
@@ -22643,7 +22672,9 @@ class ChatSession:
         voice = self._voice_spawn_guard_active()
         spawn_epoch = 0
         if voice:
-            denial, spawn_epoch = self._voice_reserve_spawns(1)
+            denial, spawn_epoch = self._voice_reserve_spawns(
+                1, asked_in=item.get("_voice_spawn_epoch")
+            )
             if denial:
                 return self._voice_spawn_failure(call_id, "spawn_workstream", denial)
         stopped = self._tool_stop_check(item)
@@ -22854,8 +22885,9 @@ class ChatSession:
         # never approved.  Only rows that can actually start count — a row
         # already denied at normalisation is reported as such and never
         # reaches the spawn call.
+        asked_in: int | None = None
         if voice:
-            denial = self._voice_spawn_peek(valid_count, batch=True)
+            denial, asked_in = self._voice_spawn_peek(valid_count, batch=True)
             if denial:
                 return self._coord_tool_error(call_id, "spawn_batch", denial)
 
@@ -22870,6 +22902,7 @@ class ChatSession:
             "approval_label": "spawn_batch",
             "execute": self._exec_spawn_batch,
             "children": normalised,
+            "_voice_spawn_epoch": asked_in,
         }
         if any(spec.get("skill") for spec in normalised):
             item["_batch_policy"] = _batch_policy("skills", "read", _SKILLS_MIXED_BATCH_ERROR)
@@ -22889,7 +22922,9 @@ class ChatSession:
         planned = sum(1 for spec in children if "_error" not in spec)
         spawn_epoch = 0
         if voice:
-            denial, spawn_epoch = self._voice_reserve_spawns(planned, batch=True)
+            denial, spawn_epoch = self._voice_reserve_spawns(
+                planned, asked_in=item.get("_voice_spawn_epoch"), batch=True
+            )
             if denial:
                 return self._voice_spawn_failure(call_id, "spawn_batch", denial)
 
