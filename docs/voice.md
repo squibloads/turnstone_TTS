@@ -468,8 +468,12 @@ meaning in a plain-text rule. Symbols are literal, so `w/o` is a valid find.
 A **regex** rule uses Python's `re` syntax. It is case-sensitive unless the
 pattern starts with `(?i)`. Capture groups work in the replacement: `\1` (or
 `\g<1>`) inserts the first group and `\g<name>` inserts a named group. A
-pattern that can match empty text is rejected, because it would insert the
-replacement between every character. A malformed pattern, or a replacement
+pattern that matches the empty string, such as `x*`, is rejected, because it
+would insert the replacement between every character. A pattern that matches
+no characters only at certain places is allowed and inserts the replacement
+at each of them: `(?<=\d)(?=km)` with a space as the replacement turns `5km`
+into `5 km`. One that does so at every place, such as `(?<=.)`, is not caught;
+the test line shows what a rule does. A malformed pattern, or a replacement
 that references a group the pattern does not have, is rejected on save.
 
 A regex rule runs on the server for every clip, and Python's `re` has no time
