@@ -330,6 +330,41 @@ console.log(JSON.stringify({ before, after: shown() }));
     assert out["after"] == ["", "false"]
 
 
+def test_a_mode_that_is_on_outlives_the_setting_until_the_pane_is_rebuilt() -> None:
+    """docs/voice.md: turning the setting off does not reach an open pane, a
+    mode that is on included.  A controller built afresh (a reopened pane, or
+    one reconnected after its session dropped) has no setup behind it and
+    reads the setting again."""
+    out = _run(
+        _show()
+        + """
+voiceSetting = true;
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+_voiceToggle();                                      // the user turns Voice on
+voiceSetting = false;                                // the operator turns it off
+_applyVoiceRoles({ stt: true, tts: true });          // the roles resolve again
+"""
+        + _settle()
+        + """
+const open = { shown: shown(), mode: voiceModeOn };
+// Where a fresh controller starts: destroy() ended the mode, and the new
+// closure has no setup yet.
+_voiceTurnOff();
+voiceSetup = null;
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+console.log(JSON.stringify({ open, rebuilt: { shown: shown()[0], mode: voiceModeOn } }));
+"""
+    )
+    assert out["open"] == {"shown": ["", "true"], "mode": True}
+    assert out["rebuilt"] == {"shown": "none", "mode": False}
+
+
 def test_a_failed_settings_probe_defaults_to_offering_the_button() -> None:
     """Missing field or a dead probe = the registry default, which is on."""
     out = _run(
