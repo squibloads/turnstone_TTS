@@ -2944,7 +2944,7 @@
     },
     "/v1/api/workstreams/{ws_id}/speech-to-text": {
       "post": {
-        "summary": "Transcribe a short audio clip for a coordinator composer (multipart/form-data, field 'audio') using the configured STT model role.  Returns the transcript for the client to place into the composer; this endpoint never sends on the user's behalf.  Returns 503 when no STT role is configured or the coordinator subsystem is down.",
+        "summary": "Transcribe a short audio clip for a coordinator composer (multipart/form-data, field 'audio') using the configured STT model role.  Returns the transcript for the client to place into the composer; this endpoint never sends on the user's behalf.  Returns 429 with Retry-After when the console is already transcribing as many clips as it runs at once, and 503 when no STT role is configured or the coordinator subsystem is down.",
         "operationId": "v1_api_workstreams_{ws_id}_speech-to-text_post",
         "tags": [
           "Coordinator"
@@ -3020,6 +3020,16 @@
               }
             }
           },
+          "429": {
+            "description": "Error 429",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "502": {
             "description": "Error 502",
             "content": {
@@ -3045,7 +3055,7 @@
     },
     "/v1/api/workstreams/{ws_id}/speech-to-text/stream": {
       "post": {
-        "summary": "Stream the transcript of a short audio clip as plain-text deltas (multipart/form-data, field 'audio') for lower perceived latency than the JSON route.  Setup failures surface as 502/503 before any bytes are sent.",
+        "summary": "Stream the transcript of a short audio clip as plain-text deltas (multipart/form-data, field 'audio') for lower perceived latency than the JSON route.  Setup failures surface as 429/502/503 before any bytes are sent.",
         "operationId": "v1_api_workstreams_{ws_id}_speech-to-text_stream_post",
         "tags": [
           "Coordinator"
@@ -3096,6 +3106,16 @@
           },
           "413": {
             "description": "Error 413",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error 429",
             "content": {
               "application/json": {
                 "schema": {

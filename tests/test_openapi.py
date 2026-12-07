@@ -589,10 +589,16 @@ class TestCheckedInArtifactFreshness:
         )
 
 
-def test_console_tts_documents_its_busy_answer():
-    """The console's read-aloud route answers 429 with Retry-After when both of its
-    synthesis threads are taken, as the node's does; the spec has to say so."""
+def test_console_voice_routes_document_their_busy_answer():
+    """The console's read-aloud and transcription routes answer 429 with Retry-After
+    when the console is already running as many as it runs at once, as the node's
+    do; the spec has to say so."""
     from turnstone.api.console_spec import build_console_spec
 
-    responses = build_console_spec()["paths"]["/v1/api/tts"]["post"]["responses"]
-    assert "429" in responses
+    paths = build_console_spec()["paths"]
+    for path in (
+        "/v1/api/tts",
+        "/v1/api/workstreams/{ws_id}/speech-to-text",
+        "/v1/api/workstreams/{ws_id}/speech-to-text/stream",
+    ):
+        assert "429" in paths[path]["post"]["responses"], path

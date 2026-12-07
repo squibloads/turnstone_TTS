@@ -714,9 +714,11 @@ CONSOLE_ENDPOINTS: list[EndpointSpec] = [
         "(multipart/form-data, field 'audio') using the configured STT model "
         "role.  Returns the transcript for the client to place into the "
         "composer; this endpoint never sends on the user's behalf.  Returns "
-        "503 when no STT role is configured or the coordinator subsystem is down.",
+        "429 with Retry-After when the console is already transcribing as many "
+        "clips as it runs at once, and 503 when no STT role is configured or the "
+        "coordinator subsystem is down.",
         response_model=SpeechToTextResponse,
-        error_codes=[400, 403, 404, 413, 422, 502, 503],
+        error_codes=[400, 403, 404, 413, 422, 429, 502, 503],
         tags=["Coordinator"],
     ),
     EndpointSpec(
@@ -724,9 +726,9 @@ CONSOLE_ENDPOINTS: list[EndpointSpec] = [
         "POST",
         "Stream the transcript of a short audio clip as plain-text deltas "
         "(multipart/form-data, field 'audio') for lower perceived latency than "
-        "the JSON route.  Setup failures surface as 502/503 before any bytes "
-        "are sent.",
-        error_codes=[400, 403, 404, 413, 502, 503],
+        "the JSON route.  Setup failures surface as 429/502/503 before any "
+        "bytes are sent.",
+        error_codes=[400, 403, 404, 413, 429, 502, 503],
         tags=["Coordinator"],
     ),
     # --- Skills ---
