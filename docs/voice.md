@@ -74,7 +74,9 @@ with the first item, or only part of a long one. A short item or cell is not
 folded into the next: it stays a clip of its own. The profile's structure
 fields also decide what text reaches the speech model: code and diagrams
 become their markers, and the cells of a table row are joined with a comma or
-a semicolon unless the joiner is `pause`. For each clip, in this order:
+a semicolon unless the joiner is `pause`. A reply read aloud while it streams
+is cut from its text instead, and these clip rules do not apply to it: see
+[Streaming read-aloud](#streaming-read-aloud). For each clip, in this order:
 
 1. **Built-in rule groups** ([Rule groups](#rule-groups)) rewrite symbols,
    units, dates, versions, file names and abbreviations. A group the operator
@@ -960,12 +962,27 @@ At the end of the turn the remainder is flushed, so a reply that trails off is
 still spoken in full. A cancel, a stop, or a new reply drops every clip that
 was queued but not yet played.
 
-Streaming and finished-reply playback share the same voice, style, playback
-rate and pacing profile, and the same one-request-at-a-time rule: the next
+Streaming and finished-reply playback share the same voice, style and playback
+rate, and the same one-request-at-a-time rule: the next
 sentence is synthesized while the current one plays. Only one reading plays at
 a time on a page, so starting a new reply stops anything still speaking. The
 speaker button on finished replies is unchanged; it reads the whole reply again
 from the beginning.
+
+The two do not cut a reply the same way. Finished-reply playback reads the
+rendered reply, so it knows a heading from a list item from a table cell.
+Streaming reads the text as the model writes it: it cuts at every completed
+sentence and every line break, and shapes each piece by itself. Of the pacing
+profile it uses the clip sizes (`clip_min_chars` keeps a short lead-in such as
+"Note:" with the rest of its line, `clip_max_chars` splits a long sentence) and
+`max_clips`. The profile's pauses and structure fields do not apply to a
+streamed reply: no pause is planned between its clips, every line is a clip of
+its own, a short heading is not folded into the text after it, the text of a
+code block is spoken instead of its marker, and a Markdown table is not
+rebuilt, so its lines go to the cleanup as written, `|` marks included. What
+[Order of operations](#order-of-operations) and
+[Pacing profiles](#pacing-profiles) say about clips, pauses and structure
+describes finished-reply playback.
 
 `audio.tts_stream` · default off · on/off · Admin › Settings, section **Audio**
 
