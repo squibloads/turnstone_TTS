@@ -360,6 +360,31 @@ console.log(JSON.stringify({ neverRecorded, uploaded }));
     assert out == {"neverRecorded": 1, "uploaded": [1, "thinking"]}
 
 
+def test_a_second_empty_recording_in_a_row_is_not_restarted() -> None:
+    """One empty clip is restarted.  A recording that ends empty again, with
+    no clip in between, is a microphone that keeps dying: restarting that
+    would open and close it for as long as voice mode is on.  A clip that
+    goes up, like every other listening entry, allows the next restart."""
+    out = _run(
+        """
+const starts = () => calls.filter((c) => c === "start").length;
+loop.enable();                            // start 1
+loop.onMicState("recording");
+loop.onMicState("idle");                  // empty: start 2
+loop.onMicState("recording");
+loop.onMicState("idle");                  // empty again: left closed
+const second = [starts(), state()];
+loop.onMicState("recording");             // the mic is opened by hand
+loop.onMicState("transcribing");
+loop.onMicState("idle");                  // the upload failed: start 3
+loop.onMicState("recording");
+loop.onMicState("idle");                  // the first empty one since a clip: start 4
+console.log(JSON.stringify({ second, afterClip: starts() }));
+"""
+    )
+    assert out == {"second": [2, "listening"], "afterClip": 4}
+
+
 def test_every_transition_tells_the_status_line() -> None:
     out = _run(
         """
