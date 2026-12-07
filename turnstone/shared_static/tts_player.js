@@ -1209,6 +1209,9 @@ export function createTtsPlayer(opts) {
       } catch (e) {
         profile = DEFAULT_TTS_PROFILE; // a failed probe reads like the old constants
       }
+      // Superseded while the probes were out: leave before the empty-reply
+      // exit below, whose stop() would end the run that replaced this one.
+      if (token !== seq) return;
       // Inside the try: the walker is recursive and can throw on pathological
       // nesting, which must reach the toast rather than reject silently.
       const segments = extractSpeechSegments(
