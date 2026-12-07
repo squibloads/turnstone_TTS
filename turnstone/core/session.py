@@ -22472,14 +22472,21 @@ class ChatSession:
 
     @staticmethod
     def _voice_spawn_denial(cap: int) -> str:
-        """Model-readable refusal for a voice spawn over the turn budget."""
+        """Model-readable refusal for a voice spawn over the turn budget.
+
+        The count is only ever taken from the user's own words next to
+        "agents" (:func:`_voice_explicit_agent_count`), and a spoken "yes" or
+        "four" has none.  The refusal says so, or the retry after such a reply
+        is refused again with the same text.
+        """
         if cap <= 0:
             return "Voice mode is set to start no agents."
         noun = "agent" if cap == 1 else "agents"
         return (
             f"Voice mode starts at most {cap} {noun} per turn. "
-            "Ask the user to confirm the number; when they name it, call "
-            "spawn_workstream once with user_requested_count."
+            "Ask the user to confirm the number. It only counts when they say "
+            f'it with the word agents, for example "{cap + 1} agents"; when they '
+            "do, call spawn_workstream once with user_requested_count."
         )
 
     @staticmethod
@@ -22492,8 +22499,9 @@ class ChatSession:
         return (
             f"Voice mode starts at most {cap} {noun} per turn; this batch would "
             f"start {count}, so the whole batch was not started. Ask the user to "
-            "confirm the number; when they name it, call spawn_batch once with "
-            "user_requested_count."
+            "confirm the number. It only counts when they say it with the word "
+            f'agents, for example "{count} agents"; when they do, call spawn_batch '
+            "once with user_requested_count."
         )
 
     def _voice_spawn_denial_locked(

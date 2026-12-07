@@ -647,6 +647,40 @@ def test_voice_flag_without_a_count_in_the_user_message_is_refused(monkeypatch):
     assert coord.spawn.call_count == 0
 
 
+def test_the_confirmation_refusal_says_how_the_count_must_be_said() -> None:
+    """A spoken "yes" or "four" names no count the guard can find, so a retry
+    after that reply is refused again.  The refusal tells the model what the
+    user has to say."""
+    single = ChatSession._voice_spawn_denial(1)
+    batch = ChatSession._voice_batch_spawn_denial(4, 1)
+    for text in (single, batch):
+        assert "with the word agents" in text
+        assert "user_requested_count" in text
+    assert '"2 agents"' in single
+    assert '"4 agents"' in batch
+
+
+@pytest.mark.parametrize(
+    ("reply", "allowed"),
+    [("yes", False), ("four", False), ("yeah, do four", False), ("yes, four agents", True)],
+)
+def test_only_a_reply_that_says_the_count_with_agents_passes_the_retry(
+    monkeypatch, reply: str, allowed: bool
+) -> None:
+    """The contract the refusal describes: the count is taken from the user's
+    own words, and only next to "agents"."""
+    sess, coord, _ui = _make_session(monkeypatch, voice=True)
+    coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
+    _append_user_turn(sess, "go ahead and chunk it up")
+    first = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+    assert "error" in first
+
+    _append_user_turn(sess, reply)
+    retry = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), call_id="c2"))
+
+    assert ("error" not in retry) is allowed
+
+
 def test_voice_flag_count_below_the_batch_size_is_refused(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     _append_user_turn(sess, "start two agents")

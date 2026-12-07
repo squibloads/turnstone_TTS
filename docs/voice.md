@@ -809,7 +809,9 @@ word for it: the latest genuine user message must itself name the count — a
 digit or a spoken number up to ten, near "agents" or "each". A flag without
 that evidence falls back to the normal cap. A refusal tells the model to ask
 you to confirm the number and then retry once with the flag, so an ambiguous
-request costs one spoken sentence rather than a silent fan-out. Set this
+request costs one spoken sentence rather than a silent fan-out. Say the number
+with the word agents when you confirm ("four agents"): a bare "yes" or "four"
+names no count, so the retry is refused again. Set this
 ceiling to `0` to refuse explicitly requested wider turns; a normal cap of `0`
 is still a hard stop.
 
