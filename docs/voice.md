@@ -61,8 +61,10 @@ fields. Everything else is stored in `audio.*` settings and documented below.
 
 Read-aloud cleanup is server-side and model-agnostic. By the time it runs,
 the browser has already cut the reply into clips and planned the pauses from
-the active model's profile ([Pacing profiles](#pacing-profiles)). Pacing
-never changes the text sent to the model. For each clip, in this order:
+the active model's profile ([Pacing profiles](#pacing-profiles)). A pause
+never changes a clip's text. The profile's structure fields do decide what
+text reaches the speech model: code and diagrams become their markers, and
+the cells of a table row are joined. For each clip, in this order:
 
 1. **Built-in rule groups** ([Rule groups](#rule-groups)) rewrite symbols,
    units, dates, versions, file names and abbreviations. A group the operator
@@ -466,16 +468,28 @@ meaning in a plain-text rule. Symbols are literal, so `w/o` is a valid find.
 A **regex** rule uses Python's `re` syntax. It is case-sensitive unless the
 pattern starts with `(?i)`. Capture groups work in the replacement: `\1` (or
 `\g<1>`) inserts the first group and `\g<name>` inserts a named group. A
-pattern that can match empty text is rejected, because it would insert the
-replacement between every character. A malformed pattern, or a replacement
+pattern that matches the empty string, such as `x*`, is rejected, because it
+would insert the replacement between every character. A pattern that matches
+no characters only at certain places is allowed and inserts the replacement
+at each of them: `(?<=\d)(?=km)` with a space as the replacement turns `5km`
+into `5 km`. One that does so at every place, such as `(?<=.)`, is not caught;
+the test line shows what a rule does. A malformed pattern, or a replacement
 that references a group the pattern does not have, is rejected on save.
 
 A regex rule runs on the server for every clip, and Python's `re` has no time
 limit. Nothing checks how long a pattern takes. A pattern that nests one
 repeat inside another, such as `(\w+\s?)+:`, doubles its work with each extra
 character: one ordinary sentence can keep it busy for minutes, and the server
-answers nothing else while it runs. Keep each repeat outside any other repeat,
-and try a new regex rule on a line of a few words before saving it.
+answers nothing else while it runs. Keeping each repeat outside any other
+repeat avoids the commonest case and is not enough on its own: alternatives
+that overlap, such as `(a|a)+`, double the work the same way, and repeats
+side by side, such as `\w*\w*\w*x`, take seconds on one long clip.
+
+The rule's test line runs the pattern on this server as well. It shows what a
+rule does, not that the rule is fast: a line of a few words passes a pattern
+that hangs on a full clip, and a long test line with a slow pattern stalls the
+console itself. Time a pattern you are unsure of somewhere else first, on text
+as long as a clip (600 characters by default) that almost matches.
 
 #### What the rules see
 

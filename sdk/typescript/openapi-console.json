@@ -3076,7 +3076,7 @@
     },
     "/v1/api/workstreams/{ws_id}/speech-to-text/stream": {
       "post": {
-        "summary": "Stream the transcript of a short audio clip as plain-text deltas (multipart/form-data, field 'audio') for lower perceived latency than the JSON route.  Setup failures surface as 429/502/503 before any bytes are sent.",
+        "summary": "Stream the transcript of a short audio clip as plain-text deltas (multipart/form-data, field 'audio') for lower perceived latency than the JSON route.  Setup failures surface as 429/502/503 before any bytes are sent.  Once the 200 has started, a backend failure ends the body early: the client gets the transcript so far and no error status.",
         "operationId": "v1_api_workstreams_{ws_id}_speech-to-text_stream_post",
         "tags": [
           "Coordinator"
