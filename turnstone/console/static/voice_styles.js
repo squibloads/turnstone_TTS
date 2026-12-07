@@ -455,6 +455,9 @@
     _putSetting(STYLES_KEY, plan.stylesValue)
       .then(function (data) {
         stylesSaved = true;
+        // The list is a stored override from here on, so Reset has something
+        // to remove (only a load set this before, and Reset kept refusing).
+        state.stylesSource = "storage";
         state.styles = parseStyles(_storedValue(data, plan.stylesValue));
         if (plan.defaultStyle === null) return null;
         return _putSetting(DEFAULT_KEY, plan.defaultStyle).then(function () {
@@ -514,6 +517,7 @@
     _putSetting(STYLES_KEY, localValue)
       .then(function (data) {
         stylesSaved = true;
+        state.stylesSource = "storage";
         state.styles = parseStyles(_storedValue(data, localValue));
         if (!update.clearDefault) return null;
         return _putSetting(DEFAULT_KEY, "").then(function () {

@@ -178,6 +178,7 @@ function createMicController(opts) {
     started: 0, stopped: 0,
     start() { this.started++; },
     stop(discard) { this.stopped++; this.lastDiscard = discard; },
+    isDenied() { return !!this.denied; },
     setAvailable() {}, syncBusy() {}, destroy() { this.destroyed = true; },
   };
 }
@@ -715,7 +716,8 @@ def test_the_stream_run_is_started_only_in_voice_mode() -> None:
     # Every stream run is watched for its done promise and tells the loop the
     # reply's speech has begun.
     assert "_watchVoiceRun(" in feed
-    assert "onReplyStarted()" in feed
+    # The run is named, so the loop can tell its end from an earlier run's.
+    assert "onReplyStarted(ttsStream)" in feed
 
 
 def test_destroy_disables_voice_mode_before_releasing_the_mic() -> None:
@@ -971,3 +973,213 @@ console.log(JSON.stringify({ cls: mic.button.classList.contains("is-muted"),
     )
     assert out["on"] is False
     assert out["cls"] is False and out["pressed"] == "false"
+
+
+# What the mic controller leaves on its button after the browser refuses the
+# microphone (stt_mic.js setDenied).
+_BLOCKED = """
+const blocked = "Microphone blocked";
+mic.denied = true;
+mic.button.disabled = true;
+mic.button.title = blocked;
+mic.button.setAttribute("aria-label", blocked);
+"""
+
+
+def test_a_blocked_microphone_stays_disabled_through_a_turn() -> None:
+    """Voice mode re-enables the mic button on every busy edge so the mute
+    switch stays pressable.  A blocked microphone is not a switch: its button
+    stays disabled."""
+    out = _run(
+        _voice_on()
+        + _BLOCKED
+        + """
+setBusy(true);
+const during = mic.button.disabled;
+setBusy(false);
+console.log(JSON.stringify({ during, after: mic.button.disabled }));
+"""
+    )
+    assert out == {"during": True, "after": True}
+
+
+def test_a_blocked_microphone_keeps_its_guidance_when_the_mode_repaints() -> None:
+    out = _run(
+        _voice_on()
+        + _BLOCKED
+        + """
+voiceBtn.click();                       // voice mode off repaints the mic button
+console.log(JSON.stringify({ on: voiceModeOn, title: mic.button.title,
+  label: mic.button.attrs["aria-label"], disabled: mic.button.disabled }));
+"""
+    )
+    assert out == {
+        "on": False,
+        "title": "Microphone blocked",
+        "label": "Microphone blocked",
+        "disabled": True,
+    }
+
+
+def test_the_mute_paint_survives_the_mics_own_repaint() -> None:
+    """Muting tells the recorder to stop; its stop event lands later, and the
+    mic controller then repaints its button for dictation before it reports
+    the new state.  The pane puts the switch's state back on that report, in
+    both directions."""
+    out = _run(
+        _voice_on()
+        + """
+const paint = (pressed, label) => {     // what stt_mic.js syncButton writes
+  mic.button.setAttribute("aria-pressed", pressed);
+  mic.button.setAttribute("aria-label", label);
+  mic.button.title = label;
+};
+const read = () => [mic.button.attrs["aria-pressed"], mic.button.attrs["aria-label"], mic.button.title];
+mic.opts.onToggle();                    // mute
+paint("false", "Record speech to text");
+mic.opts.onState("idle");
+const muted = read();
+mic.opts.onToggle();                    // unmute: the recording starts a moment later
+paint("true", "Stop recording and transcribe");
+mic.opts.onState("recording");
+console.log(JSON.stringify({ muted, listening: read(),
+  cls: mic.button.classList.contains("is-muted") }));
+"""
+    )
+    assert out["muted"][0] == "true"
+    assert out["muted"][1].startswith("Microphone off") and out["muted"][2] == out["muted"][1]
+    assert out["listening"][0] == "false"
+    assert out["listening"][1].startswith("Turn the microphone off")
+    assert out["listening"][2] == out["listening"][1]
+    assert out["cls"] is False
+
+
+def test_without_auto_stop_the_mic_keeps_its_own_labels_in_voice_mode() -> None:
+    """With auto-stop off the press still ends the spoken turn, so the button
+    is dictation's and the mic's own labels stand."""
+    out = _run(
+        "autoStop = false;\n"
+        + _voice_on()
+        + """
+mic.button.setAttribute("aria-pressed", "true");
+mic.button.setAttribute("aria-label", "Stop recording and transcribe");
+mic.opts.onState("recording");
+console.log(JSON.stringify({ pressed: mic.button.attrs["aria-pressed"],
+  label: mic.button.attrs["aria-label"] }));
+"""
+    )
+    assert out == {"pressed": "true", "label": "Stop recording and transcribe"}
+
+
+_VOICE_ON = """
+personaRows = [{ ws_id: "coord-1", persona: "voice" }];
+_applyVoiceRoles({ stt: true, tts: true });
+""" + _settle()
+
+# One assistant bubble with a speaker, as a settled reply has.
+_BUBBLE = """
+function bubble() {
+  const el = new El("div"); el.className = "msg assistant";
+  const body = new El("div"); body.className = "msg-body"; el.appendChild(body);
+  const btn = new El("button"); btn.className = "msg-tts-btn"; el.appendChild(btn);
+  messagesEl.appendChild(el);
+  return el;
+}
+"""
+
+
+def test_a_second_segments_speech_keeps_the_mic_closed_after_the_turn_settles() -> None:
+    """Text, a tool call, more text: two stream runs in one turn.  The first
+    run ends while the turn is still running and must not reopen the mic under
+    the second."""
+    out = _run(
+        _VOICE_ON
+        + """
+composer.value = "hello";
+mic.opts.onTranscript("hello");                 // thinking, busy=true
+_feedTtsStream("first part. ");
+_endTtsStream();                                // the segment's text is complete
+ttsLog.streams[0].resolve({ reason: "finished", heard: ["first part."] });
+await tick();
+_feedTtsStream("second part. ");                // after the tool call
+const before = mic.started;
+setBusy(false);                                 // the turn settles mid-speech
+const mid = { state: voiceLoop.state, started: mic.started - before };
+ttsLog.streams[1].resolve({ reason: "finished", heard: ["second part."] });
+await tick();
+console.log(JSON.stringify({
+  streams: ttsLog.streams.length, mid,
+  after: voiceLoop.state, started: mic.started - before,
+}));
+"""
+    )
+    assert out["streams"] == 2
+    assert out["mid"] == {"state": "speaking", "started": 0}
+    assert out["after"] == "listening" and out["started"] == 1
+
+
+def test_a_replaced_stream_runs_late_end_does_not_reopen_the_mic() -> None:
+    """The second segment starts while the first is still speaking.  The
+    player cancels the first run, whose end lands after the second began."""
+    out = _run(
+        _VOICE_ON
+        + """
+composer.value = "hello";
+mic.opts.onTranscript("hello");
+_feedTtsStream("first part. ");
+_endTtsStream();
+_feedTtsStream("second part. ");                // replaces the run still speaking
+ttsLog.streams[0].resolve({ reason: "cancelled", heard: [] });
+await tick();
+const before = mic.started;
+setBusy(false);
+const mid = { state: voiceLoop.state, started: mic.started - before };
+ttsLog.streams[1].resolve({ reason: "finished", heard: ["second part."] });
+await tick();
+console.log(JSON.stringify({ mid, after: voiceLoop.state, started: mic.started - before }));
+"""
+    )
+    assert out["mid"] == {"state": "speaking", "started": 0}
+    assert out["after"] == "listening" and out["started"] == 1
+
+
+def test_a_replaced_finished_reply_runs_end_does_not_reopen_the_mic() -> None:
+    """audio.tts_stream is off, so each segment is spoken through the speaker
+    path.  The second segment's play replaces the first, and the first play's
+    `cancelled` must not end the turn under the second."""
+    out = _run(
+        _VOICE_ON
+        + """
+const one = bubble();
+currentAssistantEl = one;
+composer.value = "hello";
+mic.opts.onTranscript("hello");
+_feedTtsStream("first part. ");
+ttsLog.streams[0].resolve({ reason: "finished", heard: [] });   // the gate was off
+await tick();
+_endTtsStream();
+finishAssistantStream();                        // the first segment plays
+const two = bubble();
+currentAssistantEl = two;
+_feedTtsStream("second part. ");                // after the tool call
+ttsLog.streams[1].resolve({ reason: "finished", heard: [] });
+await tick();
+_endTtsStream();
+finishAssistantStream();                        // the second segment plays
+ttsLog.plays[0].resolve({ reason: "cancelled", heard: [] });    // replaced by it
+await tick();
+const before = mic.started;
+setBusy(false);
+const mid = { state: voiceLoop.state, started: mic.started - before };
+ttsLog.plays[1].resolve({ reason: "finished", heard: ["second part."] });
+await tick();
+console.log(JSON.stringify({
+  plays: ttsLog.plays.length, mid,
+  after: voiceLoop.state, started: mic.started - before,
+}));
+""",
+        extra=_BUBBLE,
+    )
+    assert out["plays"] == 2
+    assert out["mid"] == {"state": "speaking", "started": 0}
+    assert out["after"] == "listening" and out["started"] == 1

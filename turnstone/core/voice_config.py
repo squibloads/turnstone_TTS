@@ -613,10 +613,13 @@ def profile_json(profile: TtsProfile) -> dict[str, Any]:
 # the cleanup runs on the server; the Text cleanup tab previews through the
 # server for the same reason, so what an admin sees is what is spoken.
 #
-# Rules are admin-authored and compiled per read; a pathological regex can
-# still backtrack.  The length caps bound the damage, and the write path
-# rejects patterns that match empty text (which would insert the replacement
-# between every character).
+# Rules are admin-authored and compiled per read.  A regex rule is trusted
+# input: Python ``re`` has no time limit, so a pattern that nests one repeat
+# inside another (``(\w+\s?)+:``) doubles its work with each extra character
+# and can outlast any request on one ordinary sentence, holding the event loop
+# while it runs.  The caps here bound a rule's size, not that work.  The write
+# path rejects only what it can check exactly: a pattern that matches empty
+# text (which would insert the replacement between every character).
 
 MAX_REWRITE_RULES = 100
 MAX_RULE_FIND_CHARS = 500

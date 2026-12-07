@@ -60,8 +60,10 @@ fields. Everything else is stored in `audio.*` settings and documented below.
 
 ### Order of operations
 
-Read-aloud cleanup is server-side and model-agnostic. For each clip, in this
-order:
+Read-aloud cleanup is server-side and model-agnostic. By the time it runs,
+the browser has already cut the reply into clips and planned the pauses from
+the active model's profile ([Pacing profiles](#pacing-profiles)). Pacing
+never changes the text sent to the model. For each clip, in this order:
 
 1. **Built-in rule groups** ([Rule groups](#rule-groups)) rewrite symbols,
    units, dates, versions, file names and abbreviations. A group the operator
@@ -72,11 +74,8 @@ order:
    Later sources win: built-in terms, then the legacy
    `audio.tts_pronunciations` lines, then dictionary entries. The longest term
    is tried first, and a replacement is never rescanned.
-4. **The browser** then plans clips and pauses from the active model's
-   profile ([Pacing profiles](#pacing-profiles)). Pacing never changes the
-   text sent to the model.
 
-Steps 1–3 happen only while `audio.tts_normalize` is on
+These steps happen only while `audio.tts_normalize` is on
 ([the master switch](#text-cleanup-master-switch)). Pacing happens on every
 reply.
 
@@ -473,6 +472,13 @@ pattern that can match empty text is rejected, because it would insert the
 replacement between every character. A malformed pattern, or a replacement
 that references a group the pattern does not have, is rejected on save.
 
+A regex rule runs on the server for every clip, and Python's `re` has no time
+limit. Nothing checks how long a pattern takes. A pattern that nests one
+repeat inside another, such as `(\w+\s?)+:`, doubles its work with each extra
+character: one ordinary sentence can keep it busy for minutes, and the server
+answers nothing else while it runs. Keep each repeat outside any other repeat,
+and try a new regex rule on a line of a few words before saving it.
+
 #### What the rules see
 
 Rules see the **displayed text of one clip**, not the Markdown source and not
@@ -848,8 +854,10 @@ sentence, a standalone "each" and two different counts in one message all
 fall back to the normal cap, so "one agent is enough" cannot be stretched into
 a larger fan-out. A refusal that follows the flag tells the model to ask you
 to confirm the number and then retry once with the flag; without the flag it
-just asks whether to start another. Set this ceiling to `0` to refuse
-explicitly requested wider turns; a normal cap of `0` is still a hard stop.
+just asks whether to start another. Say the number with the word agents when
+you confirm ("four agents"): a bare "yes" or "four" names no count, so the
+retry is refused again. Set this ceiling to `0` to refuse explicitly requested
+wider turns; a normal cap of `0` is still a hard stop.
 
 `coordinator.voice_child_model` keeps a spoken spawn from waiting on a model
 that is not loaded. The default is a fast model suited to background work.
@@ -1236,7 +1244,10 @@ it opens listening; a coordinator you opened to read and type does not start
 recording at you. Either way the button is the override — press it to turn the
 mode on in a text session, or off in a voice one.
 
-### Turning the setting off for one session
+### When to turn the setting off
+
+The setting covers every coordinator session on the deployment. To stop the
+loop in one session, press **Voice**.
 
 Turn `audio.voice_mode_enabled` off for a conversation-only deployment, or
 where the microphone must not open without a deliberate click. Dictation is

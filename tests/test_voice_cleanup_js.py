@@ -16,13 +16,14 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from tests._js_harness_helpers import node_skip, run_node_source
+from tests._js_harness_helpers import extract_braced, node_skip, run_node_source
 
 pytestmark = node_skip
 
 _ROOT = Path(__file__).resolve().parents[1]
 _JS = _ROOT / "turnstone/console/static/voice_cleanup.js"
 _INDEX = _ROOT / "turnstone/console/static/index.html"
+_CSS = _ROOT / "turnstone/console/static/voice_cleanup.css"
 
 _HARNESS = """
 import assert from 'node:assert/strict';
@@ -168,6 +169,19 @@ def test_voice_cleanup_js_parses() -> None:
         timeout=15,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_the_groups_table_gives_up_its_width_floor_on_a_narrow_screen() -> None:
+    """The groups table sits inside the rules wrapper, whose two-class rule
+    gives it a 660px floor.  The narrow-screen block has to lift the floor with
+    a selector at least as specific, or the three-column table still scrolls
+    sideways at phone width."""
+    css = _CSS.read_text(encoding="utf-8")
+    floor = ".voice-cleanup-rules-wrap .voice-cleanup-groups-grid {"
+    assert "min-width: 660px;" in extract_braced(css, floor)
+    narrow = extract_braced(css, "@media (max-width: 700px) {")
+    assert floor in narrow, "the narrow block never out-ranks the 660px floor"
+    assert "min-width: 0;" in extract_braced(narrow, floor)
 
 
 # -- stored rules -----------------------------------------------------------
@@ -564,6 +578,165 @@ assert.ok(readonly.includes(" disabled"));
 
 const empty = VC.rulesTableHtml([], true, -1, limits);
 assert.ok(empty.includes("No custom rewrite rules yet."));
+"""
+    )
+
+
+# -- switches wait for their save -------------------------------------------
+#
+# Every switch in a table PUTs that table's whole list, built from the stored
+# state.  A second flip before the first answer would send a list without the
+# first change, and whichever PUT landed last would win.
+
+_SWITCH_STUBS = """
+import assert from 'node:assert/strict';
+const DISABLED_KEY = "audio.tts_cleanup_disabled";
+const RULES_KEY = "audio.tts_rewrite_rules";
+const toasts = [];
+const showToast = (text, kind) => toasts.push([text, kind || ""]);
+const puts = [];
+let pending = null;
+const putSetting = (key, value) => {
+  puts.push([key, value]);
+  return new Promise((resolve, reject) => { pending = {resolve, reject}; });
+};
+const toggleDisabled = (disabled, id, on) =>
+  on ? disabled.filter((x) => x !== id) : disabled.concat([id]);
+const parseDisabled = (raw) => JSON.parse(raw);
+const serializeRules = (rules) => JSON.stringify(rules);
+const parseRules = (raw) => JSON.parse(raw);
+const _groupIds = () => ["units", "dates", "paths"];
+const _groups = () => [];
+const _limits = () => ({max_rules: 100});
+const _canWrite = () => true;
+const _loadExamples = () => {};
+const _schedulePreview = () => {};
+const groupsTableHtml = () => "";
+const rulesTableHtml = () => "";
+const drain = async () => { for (let i = 0; i < 3; i++) await new Promise(setImmediate); };
+
+// A table of three switches.  A render swaps in three fresh, enabled ones,
+// which is what replacing the table's markup does on the page.
+function makeRoot(selector) {
+  const fresh = () => ["units", "dates", "paths"].map((id) => ({
+    checked: true,
+    disabled: false,
+    getAttribute: () => id,
+  }));
+  const root = {
+    inputs: fresh(),
+    renders: 0,
+    _vc: {
+      disabled: [],
+      rules: [0, 1, 2].map((i) => ({find: "f" + i, regex: false, replace: "", test: "", enabled: true})),
+      justAddedIndex: -1,
+    },
+    querySelector: (sel) => (sel.startsWith("#voice-cleanup-rule-count") || sel === "#voice-cleanup-new" ? null : {}),
+    querySelectorAll: (sel) => {
+      assert.equal(sel, selector);
+      return root.inputs;
+    },
+  };
+  root.fresh = fresh;
+  return root;
+}
+let current = null;
+const setSafeHtml = () => { current.inputs = current.fresh(); current.renders++; };
+const held = (root) => root.inputs.map((input) => input.disabled);
+"""
+
+_SWITCH_SOURCES = (
+    "function _setSwitchesDisabled(root, selector, disabled) {",
+    "function _renderGroups(root) {",
+    "function _renderRules(root) {",
+    "function _saveGroup(root, input) {",
+    "function _saveRuleEnabled(root, index, input) {",
+)
+
+
+def _run_switches(body: str) -> None:
+    source = _JS.read_text(encoding="utf-8")
+    parts = [extract_braced(source, signature) for signature in _SWITCH_SOURCES]
+    result = run_node_source(_SWITCH_STUBS + "\n".join(parts) + "\n" + body)
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_group_switch_holds_every_group_switch_until_its_save_returns() -> None:
+    _run_switches(
+        """
+const root = current = makeRoot("[data-vc-group]");
+root.inputs[1].checked = false;
+_saveGroup(root, root.inputs[1]);
+assert.deepEqual(held(root), [true, true, true]);
+assert.deepEqual(puts, [["audio.tts_cleanup_disabled", '["dates"]']]);
+
+// The tab is shown again while the save is out: the table is redrawn from a
+// list that may predate the write, and its switches still wait.
+_renderGroups(root);
+assert.equal(root.renders, 1);
+assert.deepEqual(held(root), [true, true, true]);
+
+pending.resolve({value: '["dates"]'});
+await drain();
+assert.deepEqual(root._vc.disabled, ["dates"]);
+assert.equal(root.renders, 2);
+assert.deepEqual(held(root), [false, false, false], "the redraw after the save hands them back");
+"""
+    )
+
+
+def test_a_refused_group_save_hands_the_switches_back() -> None:
+    _run_switches(
+        """
+const root = current = makeRoot("[data-vc-group]");
+const flipped = root.inputs[1];
+flipped.checked = false;
+_saveGroup(root, flipped);
+pending.reject(new Error("nope"));
+await drain();
+assert.equal(flipped.checked, true, "the stored list did not change");
+assert.deepEqual(held(root), [false, false, false]);
+assert.deepEqual(toasts, [["Error: nope", "error"]]);
+// And a later redraw does not hold them again.
+_renderGroups(root);
+assert.deepEqual(held(root), [false, false, false]);
+"""
+    )
+
+
+def test_a_rule_switch_holds_every_rule_switch_until_its_save_returns() -> None:
+    _run_switches(
+        """
+const root = current = makeRoot("[data-vc-rule-toggle]");
+root.inputs[2].checked = false;
+_saveRuleEnabled(root, 2, root.inputs[2]);
+assert.deepEqual(held(root), [true, true, true]);
+assert.equal(puts.length, 1);
+assert.equal(JSON.parse(puts[0][1])[2].enabled, false);
+
+_renderRules(root);
+assert.deepEqual(held(root), [true, true, true]);
+
+pending.resolve({value: puts[0][1]});
+await drain();
+assert.equal(root._vc.rules[2].enabled, false);
+assert.deepEqual(held(root), [false, false, false]);
+"""
+    )
+
+
+def test_a_refused_rule_save_hands_the_switches_back() -> None:
+    _run_switches(
+        """
+const root = current = makeRoot("[data-vc-rule-toggle]");
+const flipped = root.inputs[0];
+flipped.checked = false;
+_saveRuleEnabled(root, 0, flipped);
+pending.reject(new Error("nope"));
+await drain();
+assert.equal(flipped.checked, true);
+assert.deepEqual(held(root), [false, false, false]);
+assert.equal(root._vc.rules[0].enabled, true);
 """
     )
 
