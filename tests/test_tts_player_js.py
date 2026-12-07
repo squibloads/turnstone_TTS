@@ -973,6 +973,47 @@ console.log(JSON.stringify({
     ]
 
 
+def test_a_per_item_or_per_cell_clip_is_not_always_the_item_or_cell_alone() -> None:
+    """What docs/voice.md says about the clip a cleanup rule sees: a line
+    shorter than clip_min_chars folds into the clip after it, and text longer
+    than clip_max_chars is split, also when every item or cell starts a clip of
+    its own."""
+    out = _run(
+        """
+const body = new El("div");
+const add = (parent, tag, text) => {
+  const n = new El(tag); n.appendChild(new Text_(text)); parent.appendChild(n); return n;
+};
+add(body, "h3", "Colours");
+const ul = add(body, "ul", "");
+add(ul, "li", "The first list item is red");
+add(ul, "li", "The second list item is blue");
+const long = new El("ul");
+add(long, "li", "This sentence is the first half of one long list item. "
+  + "This sentence is the second half of the same list item.");
+const cells = new El("div");
+add(cells, "p", "Totals");
+const table = add(cells, "table", "");
+const tr = add(table, "tr", "");
+add(tr, "td", "alpha first"); add(tr, "td", "beta second");
+console.log(JSON.stringify({
+  heading: extractSpeechSegments(body, { pause_list_item_ms: 300 }),
+  long: extractSpeechSegments(long, { pause_list_item_ms: 300, clip_max_chars: 100 }),
+  cells: extractSpeechSegments(cells, { table_cell_joiner: "pause", pause_table_row_ms: 120 }),
+}));
+"""
+    )
+    assert out["heading"] == [
+        {"text": "Colours. The first list item is red.", "pauseMs": 300},
+        {"text": "The second list item is blue.", "pauseMs": 0},
+    ]
+    assert [s["text"] for s in out["long"]] == [
+        "This sentence is the first half of one long list item.",
+        "This sentence is the second half of the same list item.",
+    ]
+    assert [s["text"] for s in out["cells"]] == ["Totals. alpha first.", "beta second."]
+
+
 def test_table_cell_joiner_semicolon_and_pause() -> None:
     out = _run(
         """
