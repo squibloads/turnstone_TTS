@@ -1032,10 +1032,11 @@ way: the microphone opens when it ends.
 
 A clip that is still recording or being transcribed when the microphone
 closes is abandoned, not queued. That covers a typed turn starting, a speaker
-press, and turning the mode off. Its upload is stopped, and any words it had
-already put in the composer are taken out again; text you typed on after them
-is left as it is. Replaying a stale clip later would send a turn you have
-moved past.
+press, and turning the mode off. Its upload is stopped. Words it had already
+put in the composer are taken out again as long as you have not edited the
+composer since; once you have typed on after them they stay, because they can
+no longer be told from yours. Replaying a stale clip later would send a turn
+you have moved past.
 
 A spoken turn sends everything in the composer, not only the words of the
 clip. Text you typed before speaking goes out with the sentence, so you can
