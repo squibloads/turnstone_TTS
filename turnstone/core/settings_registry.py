@@ -1308,13 +1308,15 @@ def _build_registry() -> dict[str, SettingDef]:
         SettingDef(
             "coordinator.voice_child_model",
             "str",
-            "deepseek-flash-high",
+            "",
             "Model alias for agents a voice coordinator starts",
             "coordinator",
             help="Applies only to coordinators created with the voice persona. When the "
             "coordinator starts an agent without naming a model, the agent uses this "
-            "alias instead of the default model, so it never waits on a model that is "
-            "not loaded. Empty falls back to the normal default model.",
+            "alias instead of the default model. Empty (the default) leaves the agent "
+            "on the normal default model. Set a fast alias that stays loaded so a "
+            "spoken spawn never waits on a model load; an alias the deployment does "
+            "not have fails the spawn.",
             reference_url=VOICE_DOCS_URL + "#voice-persona",
         ),
         SettingDef(
