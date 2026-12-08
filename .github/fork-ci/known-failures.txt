@@ -1,7 +1,8 @@
 # Tests that already fail on the upstream commit the branches are built on
 # (turnstonelabs/turnstone e950910a: its own "test" and "test-postgres" jobs
-# are red there). They are left out so a red job here means the fork.
+# are red there with exactly these three). They are left out so a red job
+# here means the fork.
 # One pytest node id per line. Empty this file after a port whose base is green.
+tests/test_schedule_api.py::TestNextCronRunsInZone::test_shorthand_names_a_time_too
 tests/test_sdk_stream_boundary.py::test_anthropic_midbody_death_is_unwrapped_httpx2_error_and_no_rerequest
 tests/test_sdk_stream_boundary.py::test_cross_thread_client_close_wakes_the_stream_read[anthropic-payload2]
-tests/test_tool_call_full_view_js.py::test_full_call_keeps_numbers_and_shows_unparsed_text_as_written
