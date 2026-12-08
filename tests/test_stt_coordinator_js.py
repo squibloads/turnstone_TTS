@@ -73,6 +73,7 @@ let ttsStream = null;
 // only the pane state the sliced functions touch.
 function _voiceRefresh() {}
 function _voiceMicToggle() { return false; }
+function _voiceNoDetector() {}
 let voiceLoop = null;
 let voiceModeOn = false, voiceAutoStop = false;
 """

@@ -602,6 +602,9 @@ function createCoordinatorPane(root, wsId, opts) {
       if (voiceModeOn && voiceAutoStop) _voicePaintMute();
     },
     onToggle: () => _voiceMicToggle(),
+    onAutoStop: (armed) => {
+      if (!armed) _voiceNoDetector();
+    },
     // The same condition under which the press is the switch's, so the
     // recording timer does not write "activate to stop" over the mute label.
     ownsLabel: () => voiceModeOn && voiceAutoStop,
@@ -5987,6 +5990,9 @@ function createCoordinatorPane(root, wsId, opts) {
       muted: "Mic off \u2014 replies still play",
       // Another pane turned the mode on, which turned it off here.
       moved: "Voice mode is now on in another session",
+      // The silence detector could not watch a recording (_voiceNoDetector).
+      "no-detector":
+        "Voice mode stopped \u2014 this page cannot tell when you stop talking. Reload to try again.",
     };
     const label = labels[state] || "";
     voiceStatusEl.textContent = label;
@@ -6100,6 +6106,19 @@ function createCoordinatorPane(root, wsId, opts) {
     ttsPlayer.stop();
     _voiceSetStatus("off");
     _voicePaintMute();
+  }
+
+  // With auto-stop on, the silence detector is the only thing that ends a
+  // spoken turn: the mic button is the mute switch, not a stop.  A recording
+  // the detector is not watching would run until the mode went off, with the
+  // status line saying "Listening" throughout, so the mode goes off now and
+  // says why.  The detector is loaded once per page, which is why the way
+  // back is a reload.  With auto-stop off the press ends the turn and the
+  // detector is not needed.
+  function _voiceNoDetector() {
+    if (!voiceModeOn || !voiceAutoStop) return;
+    _voiceTurnOff();
+    _voiceSetStatus("no-detector");
   }
 
   // The mic button inside voice mode: mute/unmute the mic without leaving

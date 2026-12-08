@@ -945,6 +945,11 @@ browser cannot load it — an older build without the files, or a browser that
 refuses the module — dictation falls back to click-to-stop and
 `audio.stt_auto_stop` has no effect. Nothing else about dictation changes.
 
+Hands-free [voice mode](#voice-mode) with auto-stop on is the one place that
+cannot fall back, because the mic button is its mic switch there and nothing
+else ends a spoken turn. It turns itself off instead and says so on its status
+line.
+
 The mic reads these three settings when it first needs them on a page, so a
 saved change reaches recordings started after a page reload.
 
@@ -1009,6 +1014,14 @@ not appear. It is also meant to run with dictation's auto-stop on
 ([`audio.stt_auto_stop`](#turning-it-on)): the turn ends when you stop talking.
 With auto-stop off the mode still works, but a turn ends only when you press
 the mic button, so a spoken reply needs two clicks instead of none.
+
+With auto-stop on, the mode depends on the
+[silence detector](#when-the-detector-is-unavailable). If the detector cannot
+watch a recording — it did not load, or it could not start on the microphone —
+the mode turns itself off, throws that recording away, and the status line
+reads **Voice mode stopped — this page cannot tell when you stop talking.
+Reload to try again.** The detector is loaded once per page, so reloading is
+what gives it another chance; dictation with the mic button works meanwhile.
 
 ### Turning the mic off without leaving voice mode
 

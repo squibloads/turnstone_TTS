@@ -66,6 +66,7 @@ _COORD_FNS = "\n".join(
         "  function _voiceToggle() {",
         "  function _voiceMicToggle() {",
         "  function _voicePaintMute() {",
+        "  function _voiceNoDetector() {",
         "  function _voiceGiveBack() {",
         "  function _voiceTakenOver() {",
         "  function _voiceMicClosed() {",
@@ -1814,3 +1815,74 @@ console.log(JSON.stringify({
         extra=_BUBBLE,
     )
     assert out == {"shown": "", "mode": True, "state": "listening", "started": 1}
+
+
+# ---------------------------------------------------------------------------
+# A recording the silence detector cannot watch
+# ---------------------------------------------------------------------------
+
+_NO_DETECTOR = """
+mic.opts.onState("recording");
+const before = mic.stopped;
+mic.opts.onAutoStop(ARMED);
+console.log(JSON.stringify({ on: voiceModeOn, loop: voiceLoop ? voiceLoop.state : null,
+  stopped: mic.stopped - before, status: voiceStatusEl.attrs["data-state"],
+  label: voiceStatusEl.textContent, hidden: voiceStatusEl.hidden,
+  pressed: voiceBtn.attrs["aria-pressed"], offered: voiceBtn.style.display }));
+"""
+
+
+def test_a_recording_the_detector_cannot_watch_stands_voice_mode_down() -> None:
+    """With auto-stop on the mic button is the mute switch, so with no
+    detector nothing ends a clip: the mode recorded for ever."""
+    out = _run(_voice_on() + _NO_DETECTOR.replace("ARMED", "false"))
+    assert out["on"] is False and out["loop"] == "off"
+    # The clip nobody could end is discarded with the mode.
+    assert out["stopped"] >= 1
+    assert out["status"] == "no-detector"
+    assert "cannot tell when you stop talking" in out["label"]
+    assert out["hidden"] is False
+    assert out["pressed"] == "false"
+    # Still offered: the next page load may have a detector.
+    assert out["offered"] == ""
+
+
+def test_an_armed_detector_changes_nothing() -> None:
+    out = _run(_voice_on() + _NO_DETECTOR.replace("ARMED", "true"))
+    assert out["on"] is True and out["loop"] == "listening"
+    assert out["stopped"] == 0 and out["status"] == "listening"
+
+
+def test_without_auto_stop_voice_mode_does_not_need_the_detector() -> None:
+    """The mic press ends the turn there, so an unarmed detector is the
+    ordinary case, not a fault."""
+    out = _run("autoStop = false;\n" + _voice_on() + _NO_DETECTOR.replace("ARMED", "false"))
+    assert out["on"] is True and out["loop"] == "listening"
+    assert out["stopped"] == 0 and out["status"] == "listening"
+
+
+def test_plain_dictation_without_a_detector_says_nothing_about_voice_mode() -> None:
+    out = _run(
+        """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + _NO_DETECTOR.replace("ARMED", "false")
+    )
+    assert out["on"] is False
+    assert out["stopped"] == 0
+    assert out["label"] == "" and out["hidden"] is True
+
+
+def test_turning_voice_mode_back_on_clears_the_detector_message() -> None:
+    out = _run(
+        _voice_on()
+        + """
+mic.opts.onState("recording");
+mic.opts.onAutoStop(false);
+voiceBtn.click();
+console.log(JSON.stringify({ on: voiceModeOn, status: voiceStatusEl.attrs["data-state"] }));
+"""
+    )
+    assert out == {"on": True, "status": "listening"}

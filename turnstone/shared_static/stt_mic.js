@@ -187,6 +187,12 @@ export function loadVad() {
 //              it would otherwise be disabled: a switch that goes dead while
 //              a clip is transcribed cannot mute the session at the moment
 //              the user turns away.  A blocked microphone stays disabled.
+//   onAutoStop  optional (armed) => void; once per recording, as soon as it
+//              is known whether the silence detector is watching it: true
+//              once it is, false when it will not be (the setting reads off,
+//              the detector did not load, or it could not start).  A
+//              recording that ends first is told nothing.  For a pane that
+//              leaves the end of a clip to the detector alone.
 //   loadVad    optional detector loader (tests / a pane with its own source);
 //              resolves to { watch(stream, onProbability) -> { stop() } } or
 //              null.  Defaults to the vendored build.
@@ -341,6 +347,18 @@ export function createMicController(opts) {
   function armAutoStop(s) {
     const token = {};
     vadToken = token;
+    // Nothing is reported once the recording is over: the token is dropped
+    // the moment it ends.
+    const report = (armed) => {
+      if (vadToken !== token || destroyed) return;
+      if (typeof opts.onAutoStop !== "function") return;
+      try {
+        opts.onAutoStop(armed);
+      } catch (e) {
+        // The pane's reaction is its own.  Left to propagate, it would land
+        // in the chain's catch below and report this recording a second time.
+      }
+    };
     Promise.resolve(configOf())
       .then((cfg) => {
         // The recording can end while the settings are in flight; do not pay
@@ -363,7 +381,10 @@ export function createMicController(opts) {
         });
       })
       .then((handle) => {
-        if (!handle) return;
+        if (!handle) {
+          report(false);
+          return;
+        }
         if (vadToken !== token) {
           // The recording ended while the model was still loading.
           try {
@@ -374,8 +395,9 @@ export function createMicController(opts) {
           return;
         }
         vadHandle = handle;
+        report(true);
       })
-      .catch(() => {});
+      .catch(() => report(false));
   }
 
   // Stop recording.  `discardClip` abandons the audio (reset, busy, teardown);
