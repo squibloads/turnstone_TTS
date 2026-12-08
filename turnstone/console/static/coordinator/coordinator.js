@@ -5984,8 +5984,16 @@ function createCoordinatorPane(root, wsId, opts) {
         return true;
       },
       // Discard, not send: leaving listening for any reason other than a
-      // transcript (disable, a typed turn) must not post a half clip.
-      stopListening: () => mic.stop(true),
+      // transcript (disable, a typed turn) must not post a half clip.  stop()
+      // discards a clip that is still recording; one already uploading is
+      // abandoned by cancelUpload(), or its transcript would arrive later, to
+      // be sent if the mic is open again by then or left in the composer for
+      // the next spoken turn to carry.  The call the loop makes as it accepts
+      // a transcript finds that clip delivered and leaves it alone.
+      stopListening: () => {
+        mic.stop(true);
+        if (typeof mic.cancelUpload === "function") mic.cancelUpload();
+      },
       // stt_mic already inserted the transcript into the composer, so send
       // what is there; `text` is the fallback for a mic that does not.
       send: (text) => _sendVoiceText(text),

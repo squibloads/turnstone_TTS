@@ -180,8 +180,9 @@ export function loadVad() {
 //   sttConfig  optional dictation settings, object or () => object; defaults
 //              to the per-base GET /v1/api/stt/config probe.
 //
-// Returns { button, setAvailable, syncBusy, toggle, start, stop, isRecording,
-// isDenied, destroy }.  `button` is null when the composer has no action row.
+// Returns { button, setAvailable, syncBusy, toggle, start, stop, cancelUpload,
+// isRecording, isDenied, destroy }.  `button` is null when the composer has no
+// action row.
 // The button stays hidden until setAvailable(true), so it never appears when
 // no STT role is configured.
 export function createMicController(opts) {
@@ -220,6 +221,9 @@ export function createMicController(opts) {
   let timer = null;
   let startMs = 0;
   let uploadAbort = null;
+  // Abandons the clip whose transcript is still on its way, or null when no
+  // upload is in flight.  Set by upload(); see cancelUpload().
+  let uploadCancel = null;
   let destroyed = false;
   // Hands-free state: "idle" | "recording" | "transcribing".  Only changes are
   // reported, so a page renders the initial "idle" itself.
@@ -407,6 +411,33 @@ export function createMicController(opts) {
     };
     const mine = new AbortController();
     uploadAbort = mine;
+    // The text this clip contributed, kept apart from the composer value so a
+    // hands-free pane is not handed the user's typed prefix.
+    let added = "";
+    // What cancelUpload() needs to take the clip back out of the composer:
+    // the value before the clip's first delta, and `lead`, that value as the
+    // first delta joined onto it, so `lead + added` is the composer exactly as
+    // this clip has left it.
+    let before = null;
+    let lead = "";
+    let abandoned = false;
+    // The whole transcript has arrived: from here the text is the user's to
+    // send, and a cancel has nothing left to stop.
+    let delivered = false;
+    const abandon = () => {
+      if (abandoned || delivered) return false;
+      abandoned = true;
+      mine.abort();
+      const input = composer.inputEl;
+      // Only an untouched composer is put back.  Once the user has typed on
+      // from the partial text, the clip's words cannot be told from theirs.
+      if (input && before !== null && input.value === lead + added) {
+        input.value = before;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      return true;
+    };
+    uploadCancel = abandon;
     authFetch(
       baseOf() +
         "/v1/api/workstreams/" +
@@ -423,7 +454,8 @@ export function createMicController(opts) {
           } catch (_e) {
             /* non-JSON error body */
           }
-          showToast(msg, "error");
+          // An abandoned clip has nobody waiting on it, so no failure to show.
+          if (!abandoned) showToast(msg, "error");
           return;
         }
         // Stream transcript deltas into the composer as they arrive (first word
@@ -432,11 +464,11 @@ export function createMicController(opts) {
         const decoder = new TextDecoder();
         let started = false;
         let got = false;
-        // The text this clip contributed, kept apart from the composer value
-        // so a hands-free pane is not handed the user's typed prefix.
-        let added = "";
         while (true) {
           const { done, value } = await reader.read();
+          // A delta that was already read when the clip was abandoned is not
+          // written: the composer was just put back.
+          if (abandoned) return;
           if (done) break;
           const chunk = decoder.decode(value, { stream: true });
           if (chunk) added += chunk;
@@ -447,7 +479,9 @@ export function createMicController(opts) {
             // Read the composer's value now (not before the await) so text the
             // user typed while transcribing isn't clobbered.
             const cur = input.value || "";
-            input.value = cur ? cur.replace(/\s*$/, "") + " " + chunk : chunk;
+            before = cur;
+            lead = cur ? cur.replace(/\s*$/, "") + " " : "";
+            input.value = lead + chunk;
             started = true;
           } else {
             input.value += chunk;
@@ -455,6 +489,7 @@ export function createMicController(opts) {
           // Drive the composer's auto-resize + send-enable listeners.
           input.dispatchEvent(new Event("input", { bubbles: true }));
         }
+        delivered = true;
         if (got) {
           if (composer.inputEl) composer.inputEl.focus();
           announce("Transcript added to message.");
@@ -469,8 +504,9 @@ export function createMicController(opts) {
         }
       })
       .catch((err) => {
-        // A destroyed pane aborted this itself; nobody is left to tell.
-        if (destroyed) return;
+        // A destroyed pane aborted this itself; nobody is left to tell.  A
+        // clip abandoned through cancelUpload() was stopped on purpose.
+        if (destroyed || abandoned) return;
         showToast(
           "Transcription failed: " + (err && err.message ? err.message : err),
           "error",
@@ -478,6 +514,7 @@ export function createMicController(opts) {
       })
       .finally(() => {
         if (uploadAbort === mine) uploadAbort = null;
+        if (uploadCancel === abandon) uploadCancel = null;
         resetMic();
         // A recording can begin while an upload is still draining; its state
         // wins over the older upload settling back to idle.
@@ -601,6 +638,18 @@ export function createMicController(opts) {
     toggle,
     start,
     stop,
+    // Abandon the clip whose transcript is still on its way: stop the upload,
+    // take back what it has written into the composer so far, and never call
+    // onTranscript for it.  stop(true) cannot do this, because it discards a
+    // clip only while it is still recording; once the recorder has stopped the
+    // upload carries on.  That is what plain dictation wants (the busy edge
+    // calls stop(true), and a sentence already spoken should still land in the
+    // composer), so the two stay separate and only a hands-free pane, which
+    // sends what it hears, calls this.  Returns true when a clip was
+    // abandoned; a clip that has fully arrived is left alone.
+    cancelUpload() {
+      return uploadCancel ? uploadCancel() : false;
+    },
     isRecording: () => recording,
     isDenied: () => denied,
     // Show or hide the button as the STT role resolves.  The action row also

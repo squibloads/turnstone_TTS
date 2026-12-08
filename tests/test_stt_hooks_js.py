@@ -231,3 +231,171 @@ console.log(JSON.stringify({
     assert out["toasts"] == [["Microphone access was denied", "error"]]
     assert out["afterDenied"] == 1
     assert out["states"] == ["recording", "idle"]
+
+
+# ---------------------------------------------------------------------------
+# cancelUpload: a hands-free pane turning away from a clip that is on its way
+# ---------------------------------------------------------------------------
+
+
+def test_cancel_upload_abandons_a_clip_whose_upload_has_not_answered() -> None:
+    """stop(true) only discards a clip that is still recording.  Once the
+    recorder has stopped, the upload carried on and delivered the transcript."""
+    out = _run(
+        """
+fake.stt = "hang";
+const said = [], states = [];
+const composer = makeComposer("typed earlier");
+const m = createMicController({
+  composer, base: "", wsId: "w",
+  onTranscript: (text) => said.push(text),
+  onState: (s) => states.push(s),
+});
+m.setAvailable(true);
+m.button.click(); await tick();
+m.button.click(); await tick();          // recorded, now uploading
+const idleCall = m.cancelUpload !== undefined;
+const cancelled = m.cancelUpload();
+await tick();
+console.log(JSON.stringify({
+  idleCall, cancelled, said, states, toasts: log.toasts,
+  aborted: log.fetches[0].signal.aborted, value: composer.inputEl.value,
+  disabled: m.button.disabled, again: m.cancelUpload(),
+}));
+"""
+    )
+    assert out["idleCall"] is True
+    assert out["cancelled"] is True
+    assert out["aborted"] is True
+    assert out["said"] == []
+    # Abandoned on purpose: not a failure to report.
+    assert out["toasts"] == []
+    assert out["states"] == ["recording", "transcribing", "idle"]
+    assert out["value"] == "typed earlier"
+    assert out["disabled"] is False
+    # Nothing is in flight any more.
+    assert out["again"] is False
+
+
+def test_cancel_upload_takes_back_what_the_clip_had_already_written() -> None:
+    """The transcript streams into the composer as it arrives.  A spoken turn
+    sends the whole composer, so half an abandoned sentence left there would
+    go out with the next thing said."""
+    out = _run(
+        """
+fake.stt = "held"; fake.chunks = ["hello ", "world"];
+const said = [];
+const composer = makeComposer("typed earlier  ");
+const m = createMicController({ composer, base: "", wsId: "w", onTranscript: (t) => said.push(t) });
+m.setAvailable(true);
+m.button.click(); await tick();
+m.button.click(); await tick();
+fake.next(); await tick();               // the first delta lands
+const partial = composer.inputEl.value;
+const inputsBefore = composer.inputEl.inputs;
+const cancelled = m.cancelUpload();
+await tick();
+fake.next(); await tick();               // nothing more may arrive
+console.log(JSON.stringify({
+  partial, cancelled, said, toasts: log.toasts, value: composer.inputEl.value,
+  inputs: composer.inputEl.inputs - inputsBefore,
+}));
+"""
+    )
+    assert out["partial"] == "typed earlier hello "
+    assert out["cancelled"] is True
+    # Back to what the user had, trailing spaces included, and the composer's
+    # listeners are told (auto-resize, send-enable).
+    assert out["value"] == "typed earlier  "
+    assert out["inputs"] == 1
+    assert out["said"] == []
+    assert out["toasts"] == []
+
+
+def test_a_delta_already_read_when_the_clip_is_abandoned_is_not_written() -> None:
+    out = _run(
+        """
+fake.stt = "held"; fake.chunks = ["hello ", "world"];
+const said = [];
+const composer = makeComposer("typed earlier");
+const m = createMicController({ composer, base: "", wsId: "w", onTranscript: (t) => said.push(t) });
+m.setAvailable(true);
+m.button.click(); await tick();
+m.button.click(); await tick();
+fake.next(); await tick();
+fake.next();                             // the second delta is read ...
+m.cancelUpload();                        // ... and the clip abandoned before it is written
+await tick();
+console.log(JSON.stringify({ said, value: composer.inputEl.value, toasts: log.toasts }));
+"""
+    )
+    assert out == {"said": [], "value": "typed earlier", "toasts": []}
+
+
+def test_cancel_upload_leaves_a_composer_the_user_has_edited_since() -> None:
+    out = _run(
+        """
+fake.stt = "held"; fake.chunks = ["hello ", "world"];
+const composer = makeComposer("");
+const m = createMicController({ composer, base: "", wsId: "w" });
+m.setAvailable(true);
+m.button.click(); await tick();
+m.button.click(); await tick();
+fake.next(); await tick();
+composer.inputEl.value = "hello there, and";      // typed on from the partial text
+m.cancelUpload();
+await tick();
+console.log(JSON.stringify({ value: composer.inputEl.value }));
+"""
+    )
+    # The clip's text can no longer be told from the user's, so nothing is cut.
+    assert out["value"] == "hello there, and"
+
+
+def test_cancel_upload_does_nothing_to_a_clip_that_was_delivered() -> None:
+    """The loop closes the mic window as it accepts a transcript, which is a
+    cancel from inside the transcript hook.  The text has to stay: the pane
+    sends what is in the composer."""
+    out = _run(
+        """
+fake.chunks = ["hello ", "world"];
+const seen = [];
+const composer = makeComposer("typed earlier");
+const m = createMicController({
+  composer, base: "", wsId: "w",
+  onTranscript: (text) => seen.push([text, m.cancelUpload(), composer.inputEl.value]),
+});
+m.setAvailable(true);
+m.button.click(); await tick();
+m.button.click(); await tick();
+console.log(JSON.stringify({ seen, value: composer.inputEl.value, toasts: log.toasts }));
+"""
+    )
+    assert out["seen"] == [["hello world", False, "typed earlier hello world"]]
+    assert out["value"] == "typed earlier hello world"
+    assert out["toasts"] == []
+
+
+def test_discarding_a_recording_still_keeps_a_dictation_that_is_uploading() -> None:
+    """Plain dictation is unchanged: stop(true) and the busy edge discard a
+    recording, never the text of a clip already on its way to the composer."""
+    out = _run(
+        """
+fake.stt = "held"; fake.chunks = ["hello ", "world"];
+let busy = false;
+const said = [];
+const composer = makeComposer("");
+const m = createMicController({
+  composer, base: "", wsId: "w", isBusy: () => busy, onTranscript: (t) => said.push(t),
+});
+m.setAvailable(true);
+m.button.click(); await tick();
+m.button.click(); await tick();
+m.stop(true);
+busy = true; m.syncBusy();
+fake.next(); await tick(); fake.next(); await tick(); fake.next(); await tick();
+console.log(JSON.stringify({ said, value: composer.inputEl.value }));
+"""
+    )
+    assert out["said"] == ["hello world"]
+    assert out["value"] == "hello world"

@@ -1028,9 +1028,17 @@ and reopens it when the read-aloud ends, or when you press the speaker again
 to stop it. Pressing a speaker while a reply is being read replaces that
 reply, and the microphone stays closed until the new read-aloud is over.
 
-A transcript that arrives while a turn is already running is dropped rather
-than queued. The mic should not have been open at that moment, and replaying a
-stale clip later would send a turn you have moved past.
+A clip that is still recording or being transcribed when the microphone
+closes is abandoned, not queued. That covers a typed turn starting, a speaker
+press, and turning the mode off. Its upload is stopped, and any words it had
+already put in the composer are taken out again; text you typed on after them
+is left as it is. Replaying a stale clip later would send a turn you have
+moved past.
+
+A spoken turn sends everything in the composer, not only the words of the
+clip. Text you typed before speaking goes out with the sentence, so you can
+type a path or a name and say the rest. Clear the composer first when the
+typed text is not meant for this turn.
 
 ### The button and the status line
 

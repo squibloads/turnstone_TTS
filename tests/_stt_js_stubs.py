@@ -31,8 +31,11 @@ globalThis.document = { createElement: (t) => new MicEl(t) };
 
 # `fake` is the knob panel: getUserMedia answers per `gum`, MediaRecorder
 # supports the types in `supported`, the transcription route answers per
-# `stt` ("stream" | "empty" | "error" | "hang"), and the dictation settings
-# route answers per `sttConfig` (an object, "error" for a failed response).
+# `stt` ("stream" | "empty" | "error" | "hang" | "held"), and the dictation
+# settings route answers per `sttConfig` (an object, "error" for a failed
+# response).  "held" answers at once and then hands out one delta per
+# `fake.next()`, so a test can act between two deltas; an abort rejects the
+# read that is waiting, as a real stream does.
 # `log` records what happened; config probes land in their own list so the
 # upload assertions keep indexing `log.fetches` by upload.
 MIC_STUBS = r"""
@@ -103,6 +106,18 @@ function authFetch(url, opts) {
     return new Promise((_res, rej) => f.signal.addEventListener("abort", () => rej(new Error("aborted"))));
   }
   if (fake.stt === "error") return Promise.resolve({ ok: false, json: async () => ({ error: fake.error }) });
+  if (fake.stt === "held") {
+    const held = fake.chunks.map((c) => new TextEncoder().encode(c));
+    let n = 0, waiting = null;
+    fake.next = () => { const w = waiting; waiting = null; if (w) w.give(); };
+    f.signal.addEventListener("abort", () => { const w = waiting; waiting = null; if (w) w.fail(new Error("aborted")); });
+    return Promise.resolve({ ok: true, body: { getReader: () => ({
+      read: () => new Promise((res, rej) => {
+        if (f.signal.aborted) { rej(new Error("aborted")); return; }
+        waiting = { give: () => res(n < held.length ? { done: false, value: held[n++] } : { done: true }), fail: rej };
+      }),
+    }) } });
+  }
   const parts = fake.stt === "empty" ? [] : fake.chunks.map((c) => new TextEncoder().encode(c));
   let i = 0;
   return Promise.resolve({ ok: true, body: { getReader: () => ({

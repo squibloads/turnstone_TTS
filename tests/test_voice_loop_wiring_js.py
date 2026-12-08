@@ -174,9 +174,10 @@ _FAKES = """
 function createMicController(opts) {
   return {
     button: new El("button"), opts,
-    started: 0, stopped: 0,
+    started: 0, stopped: 0, cancelled: 0,
     start() { this.started++; },
     stop(discard) { this.stopped++; this.lastDiscard = discard; },
+    cancelUpload() { this.cancelled++; return true; },
     setAvailable() {}, syncBusy() {}, destroy() { this.destroyed = true; },
   };
 }
@@ -1259,3 +1260,42 @@ console.log(JSON.stringify({ moved, status: voiceStatusEl.textContent, mode: voi
     )
     assert out["moved"] == "Voice mode is now on in another session"
     assert out["status"].startswith("Listening") and out["mode"] is True
+
+
+# ---------------------------------------------------------------------------
+# A clip that is still uploading when the mic window closes
+# ---------------------------------------------------------------------------
+
+
+def test_closing_the_mic_window_abandons_the_clip_that_is_uploading() -> None:
+    """mic.stop(true) discards only a clip that is still recording.  One
+    already uploading was delivered later: sent after Voice went off and on,
+    or left in the composer for the next spoken turn to carry."""
+    out = _run(
+        _VOICE_ON
+        + """
+mic.opts.onState("recording");
+mic.opts.onState("transcribing");               // the clip is on its way
+setBusy(true);                                  // a typed turn starts
+const typed = { cancelled: mic.cancelled, discard: mic.lastDiscard };
+setBusy(false);
+mic.opts.onState("recording");
+mic.opts.onState("transcribing");
+_voiceTurnOff();                                // the user walks away
+console.log(JSON.stringify({ typed, off: mic.cancelled }));
+"""
+    )
+    assert out["typed"] == {"cancelled": 1, "discard": True}
+    assert out["off"] == 2
+
+
+def test_a_mic_module_without_cancel_upload_still_closes_the_mic() -> None:
+    out = _run(
+        _VOICE_ON
+        + """
+delete mic.cancelUpload;                        // a shared module that predates it
+setBusy(true);
+console.log(JSON.stringify({ state: voiceLoop.state, stopped: mic.stopped }));
+"""
+    )
+    assert out == {"state": "thinking", "stopped": 1}
