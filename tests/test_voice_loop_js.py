@@ -644,3 +644,47 @@ console.log(JSON.stringify({ state: state(), calls }));
 """
     )
     assert out == {"state": "off", "calls": []}
+
+
+# ---------------------------------------------------------------------------
+# One Voice mode per page
+# ---------------------------------------------------------------------------
+
+
+def test_claiming_voice_mode_takes_it_from_the_pane_that_had_it() -> None:
+    """Two panes listening at once would both record one sentence and both
+    send it, so a page has one holder and the newest claim wins."""
+    out = _run(
+        """
+const log = [];
+const releaseA = claimVoiceMode(() => log.push("A off"));
+const first = log.slice();                                   // nobody to stop
+const releaseB = claimVoiceMode(() => log.push("B off"));    // A is told to stop
+const second = log.slice();
+releaseA();                              // A's late release must not free B's claim
+const releaseC = claimVoiceMode(() => log.push("C off"));    // so B is still told
+const third = log.slice();
+releaseC();                              // C turned the mode off itself
+releaseC();                              // twice is harmless
+claimVoiceMode(() => log.push("D off"));                     // nobody holds it now
+console.log(JSON.stringify({ first, second, third, last: log }));
+"""
+    )
+    assert out["first"] == []
+    assert out["second"] == ["A off"]
+    assert out["third"] == ["A off", "B off"]
+    assert out["last"] == ["A off", "B off"]
+
+
+def test_a_holder_that_cannot_be_stopped_does_not_block_the_next_claim() -> None:
+    out = _run(
+        """
+const log = [];
+claimVoiceMode(() => { throw new Error("a pane that is already gone"); });
+let threw = false;
+try { claimVoiceMode(() => log.push("B off")); } catch (_e) { threw = true; }
+claimVoiceMode(() => log.push("C off"));
+console.log(JSON.stringify({ threw, log }));
+"""
+    )
+    assert out == {"threw": False, "log": ["B off"]}

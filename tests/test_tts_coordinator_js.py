@@ -258,6 +258,7 @@ console.log(JSON.stringify({ first, stopped, switched, paused: log.audios.map((x
 _DESTROY_STUBS = """
 const sync = { destroy() {} }, rootListeners = { abort() {} };
 function stopTurnActivity() {}
+function _voiceGiveBack() {}
 let tasksRefreshTimer = null, liveBadgeFlushTimer = null, pruneTimer = null,
   unmountTranscriptPresentation = null;
 const _childObserver = null, unregisterTranscriptScroller = () => {};

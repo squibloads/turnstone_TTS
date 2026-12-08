@@ -1056,6 +1056,19 @@ Pressing **Voice** again turns the mode off immediately. A recording in flight
 is discarded rather than transcribed, playback stops, and nothing else fires.
 Closing the pane does the same.
 
+### One session at a time
+
+Voice mode is on in one coordinator session per browser page. A session keeps
+running when you bring another one to the front, so a session left in the mode
+goes on listening and replying while you read a worker's pane; that is what
+hands-free is for. Two sessions listening at once would both record the same
+sentence and both send it, so turning the mode on in a second session turns it
+off in the first. The first session's status line then reads **Voice mode is
+now on in another session**, until you turn the mode on there again.
+
+Another browser tab or window is a page of its own and is not covered. The
+browser's recording mark on a tab is the sign that its microphone is open.
+
 ### The setting
 
 `audio.voice_mode_enabled` · default on · boolean

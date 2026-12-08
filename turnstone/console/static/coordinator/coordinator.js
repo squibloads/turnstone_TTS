@@ -78,7 +78,7 @@ import {
   getVoiceRoles,
 } from "/shared/tts_player.js";
 import { createMicController } from "/shared/stt_mic.js";
-import { createVoiceLoop } from "/shared/voice_loop.js";
+import { claimVoiceMode, createVoiceLoop } from "/shared/voice_loop.js";
 import {
   acceptUserTurnEvent,
   clientSendMaySettleForViewer,
@@ -577,6 +577,9 @@ function createCoordinatorPane(root, wsId, opts) {
   let voiceSetup = null;
   // null until probed; true when the player's stream/play runs expose `done`.
   let voiceDoneProbe = null;
+  // This pane's hold on the page's one Voice mode (see claimVoiceMode), from
+  // turning the mode on until it goes off; calling it gives the mode back.
+  let voiceRelease = null;
   const mic = createMicController({
     composer: composer,
     base: "",
@@ -5952,6 +5955,8 @@ function createCoordinatorPane(root, wsId, opts) {
       transcribing: "Transcribing\u2026",
       thinking: "Thinking\u2026",
       speaking: "Speaking\u2026",
+      // Another pane turned the mode on, which turned it off here.
+      moved: "Voice mode is now on in another session",
     };
     const label = labels[state] || "";
     voiceStatusEl.textContent = label;
@@ -6002,6 +6007,10 @@ function createCoordinatorPane(root, wsId, opts) {
   function _voiceTurnOn() {
     if (!voiceOffer || voiceModeOn || !_voiceHooksReady()) return;
     voiceModeOn = true;
+    // One Voice mode per page: a pane keeps running when another is in front,
+    // so two in the mode would both record a sentence and both send it.
+    // Turning it on here turns it off in the pane that had it.
+    voiceRelease = claimVoiceMode(_voiceTakenOver);
     voiceBtn.classList.add("is-on");
     voiceBtn.setAttribute("aria-pressed", "true");
     voiceBtn.title = "Hands-free voice mode is on \u2014 activate to stop";
@@ -6017,6 +6026,7 @@ function createCoordinatorPane(root, wsId, opts) {
   function _voiceTurnOff() {
     if (!voiceModeOn) return;
     voiceModeOn = false;
+    _voiceGiveBack();
     voiceBtn.classList.remove("is-on");
     voiceBtn.setAttribute("aria-pressed", "false");
     voiceBtn.title = "Hands-free voice mode";
@@ -6036,6 +6046,21 @@ function createCoordinatorPane(root, wsId, opts) {
   function _voiceToggle() {
     if (voiceModeOn) _voiceTurnOff();
     else _voiceTurnOn();
+  }
+
+  // Give the page's Voice mode back.  A no-op once another pane has taken it.
+  function _voiceGiveBack() {
+    const release = voiceRelease;
+    voiceRelease = null;
+    if (release) release();
+  }
+
+  // Another pane turned Voice mode on.  This one stops listening and says
+  // why, so a Voice button found off on the way back is not a puzzle.
+  function _voiceTakenOver() {
+    if (!voiceModeOn) return;
+    _voiceTurnOff();
+    _voiceSetStatus("moved");
   }
 
   // Re-derive the offer from the three inputs (roles, setting, persona).  The
@@ -6569,6 +6594,7 @@ function createCoordinatorPane(root, wsId, opts) {
     // Leaving the pane ends hands-free mode: the loop stops asking the mic for
     // turns (and discards a clip in flight) before the mic itself is released.
     voiceModeOn = false;
+    _voiceGiveBack();
     if (voiceLoop) voiceLoop.disable();
     ttsStream = null;
     ttsPlayer.stop();

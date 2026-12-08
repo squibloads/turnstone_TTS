@@ -38,7 +38,39 @@
 //  playback all the same, so the loop waits on the run exactly as it waits on
 //  a reply's.  The pane reports the run's end through onPlaybackDone(result,
 //  run) as for any other run.
+//
+//  claimVoiceMode() keeps the mode to one pane per page; see below.
 // ===========================================================================
+
+// One Voice mode per page.  Each pane has its own loop and its own mic
+// controller, and a pane keeps running when another one is in front, so two
+// panes in the mode would both record the same sentence and both send it.
+// Every pane on a page imports this module once, which makes this the one
+// place they can agree: a pane claims the mode as it turns it on, handing over
+// a function that turns it off again, and the pane that held it is told to
+// stop.  The claim returns its own release, for the pane to call when it
+// turns the mode off itself; a release that is no longer current does nothing,
+// so the pane that was just stopped cannot free the new holder's claim.
+let _voiceModeHolder = null;
+
+export function claimVoiceMode(release) {
+  const previous = _voiceModeHolder;
+  const holder = { release: typeof release === "function" ? release : null };
+  // Recorded before the old holder is stopped: stopping runs that pane's own
+  // turn-off, which gives back a claim it no longer holds.
+  _voiceModeHolder = holder;
+  if (previous && previous.release) {
+    try {
+      previous.release();
+    } catch (_e) {
+      // A pane that cannot stop (torn down mid-way) must not keep the mode
+      // from the pane the user is in.
+    }
+  }
+  return () => {
+    if (_voiceModeHolder === holder) _voiceModeHolder = null;
+  };
+}
 
 // The status strings live in the pane: this module only names the states.
 export function createVoiceLoop(opts) {

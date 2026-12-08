@@ -64,6 +64,8 @@ _COORD_FNS = "\n".join(
         "  function _voiceTurnOn() {",
         "  function _voiceTurnOff() {",
         "  function _voiceToggle() {",
+        "  function _voiceGiveBack() {",
+        "  function _voiceTakenOver() {",
         "  function _voiceRefresh() {",
         "  function _voiceSetup() {",
         "  function _watchVoiceRun(run, replyEl) {",
@@ -88,6 +90,7 @@ _VOICE_STATE = "\n".join(
         _decl(r"let voiceOffer = [^;]*;", "let voiceOffer = undefined;"),
         _decl(r"let voiceSetup = [^;]*;", "let voiceSetup = undefined;"),
         _decl(r"let voiceDoneProbe = [^;]*;", "let voiceDoneProbe = undefined;"),
+        _decl(r"let voiceRelease = [^;]*;", "let voiceRelease = undefined;"),
         _decl(
             r"const voiceControls = _buildVoiceControls\(\);",
             "const voiceControls = { button: new El('button'), status: new El('div') };",
@@ -1172,3 +1175,87 @@ def test_every_speaker_button_plays_through_the_voice_aware_path() -> None:
     add = _body("  function _addTtsActions() {")
     assert "_playReply" in add
     assert "ttsPlayer.play(" not in add
+
+
+# ---------------------------------------------------------------------------
+# One Voice mode per page
+# ---------------------------------------------------------------------------
+
+# Counts how often the pane gives its claim back.
+_COUNT_RELEASES = """
+let released = 0;
+const realClaim = claimVoiceMode;
+claimVoiceMode = (fn) => { const give = realClaim(fn); return () => { released++; give(); }; };
+"""
+
+
+def test_turning_voice_mode_on_takes_it_from_the_pane_that_had_it() -> None:
+    """A pane keeps running when another is in front.  Two in voice mode both
+    recorded the same sentence and both sent it."""
+    out = _run(
+        """
+let other = 0;
+claimVoiceMode(() => { other++; });             // another pane is in voice mode
+"""
+        + _VOICE_ON
+        + """
+const on = { other, mode: voiceModeOn, state: voiceLoop.state };
+claimVoiceMode(() => {});                       // and now another pane takes it
+console.log(JSON.stringify({
+  on, mode: voiceModeOn, state: voiceLoop.state, stopped: mic.stopped,
+  pressed: voiceBtn.attrs["aria-pressed"], status: voiceStatusEl.textContent,
+  hidden: voiceStatusEl.hidden, playerStops: ttsLog.stops,
+}));
+"""
+    )
+    assert out["on"] == {"other": 1, "mode": True, "state": "listening"}
+    assert out["mode"] is False and out["state"] == "off"
+    assert out["stopped"] >= 1 and out["playerStops"] >= 1
+    assert out["pressed"] == "false"
+    # The pane says why its mode went off, for whoever comes back to it.
+    assert out["status"] == "Voice mode is now on in another session"
+    assert out["hidden"] is False
+
+
+def test_turning_voice_mode_off_gives_the_page_back() -> None:
+    out = _run(
+        _COUNT_RELEASES
+        + _VOICE_ON
+        + """
+_voiceTurnOff();
+const afterOff = released;
+claimVoiceMode(() => {});                       // another pane turns it on later
+console.log(JSON.stringify({
+  afterOff, status: voiceStatusEl.textContent, hidden: voiceStatusEl.hidden,
+}));
+"""
+    )
+    assert out["afterOff"] == 1
+    # Nothing reaches into a pane whose mode was already off.
+    assert out["status"] == "" and out["hidden"] is True
+
+
+def test_a_destroyed_pane_gives_the_page_back() -> None:
+    out = _run(
+        _COUNT_RELEASES
+        + _VOICE_ON
+        + """
+destroy();
+console.log(JSON.stringify({ released }));
+"""
+    )
+    assert out == {"released": 1}
+
+
+def test_the_status_of_a_mode_taken_over_is_cleared_when_it_comes_back_on() -> None:
+    out = _run(
+        _VOICE_ON
+        + """
+claimVoiceMode(() => {});
+const moved = voiceStatusEl.textContent;
+_voiceTurnOn();
+console.log(JSON.stringify({ moved, status: voiceStatusEl.textContent, mode: voiceModeOn }));
+"""
+    )
+    assert out["moved"] == "Voice mode is now on in another session"
+    assert out["status"].startswith("Listening") and out["mode"] is True

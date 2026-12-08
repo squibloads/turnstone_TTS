@@ -97,6 +97,7 @@ _PRELUDE = "\n".join((TREE_DOM, MIC_DOM, MIC_STUBS, _MIC_MODULE, _STATE, _MIC_DE
 _DESTROY_STUBS = """
 const sync = { destroy() {} }, rootListeners = { abort() {} };
 function stopTurnActivity() {}
+function _voiceGiveBack() {}
 let tasksRefreshTimer = null, liveBadgeFlushTimer = null, pruneTimer = null,
   unmountTranscriptPresentation = null;
 const _childObserver = null, unregisterTranscriptScroller = () => {};
