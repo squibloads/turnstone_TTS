@@ -1470,6 +1470,28 @@ console.log(JSON.stringify({ mid, after: voiceLoop.state, started: mic.started -
     assert out["after"] == "listening" and out["started"] == 1
 
 
+def test_a_speaker_press_is_not_reported_until_the_player_is_idle() -> None:
+    """A read-aloud the user started settles at its run's last clip as well."""
+    out = _run(
+        _VOICE_ON
+        + _IDLE_PLAYER
+        + """
+const el = bubble();
+const before = mic.started;
+const run = _playReply(el, el.querySelector(".msg-tts-btn"));
+run.resolve({ reason: "finished", heard: ["an earlier reply"] });
+await tick();
+const mid = { state: voiceLoop.state, started: mic.started - before };
+goIdle();
+await tick();
+console.log(JSON.stringify({ mid, after: voiceLoop.state, started: mic.started - before }));
+""",
+        extra=_BUBBLE,
+    )
+    assert out["mid"] == {"state": "speaking", "started": 0}
+    assert out["after"] == "listening" and out["started"] == 1
+
+
 def test_voice_mode_turned_on_mid_reply_waits_for_that_replys_speech() -> None:
     """Voice turned on while a reply is streaming: the rest of that reply is
     spoken.  The loop had not been told a turn was running, so it sat in

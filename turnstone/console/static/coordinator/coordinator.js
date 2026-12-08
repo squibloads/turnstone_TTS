@@ -5902,9 +5902,9 @@ function createCoordinatorPane(root, wsId, opts) {
       if (settled) return;
       settled = true;
       if (ttsManualRun === run) ttsManualRun = null;
-      if (voiceModeOn && voiceLoop) {
-        voiceLoop.onPlaybackDone(result || { reason: "finished", heard: [] }, run);
-      }
+      // Through the player's idle, like every other run: `done` settles at
+      // the run's last clip, which can be before the audio has ended.
+      _voiceReportDone(result || { reason: "finished", heard: [] }, run);
     };
     run.done.then(finish, () => finish({ reason: "cancelled", heard: [] }));
     return run;

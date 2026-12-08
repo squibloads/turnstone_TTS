@@ -66,6 +66,7 @@ _COORD_FNS = "\n".join(
     for sig in (
         "  function _addTtsActions() {",
         "  function _playReply(el, btn) {",
+        "  function _voiceReportDone(result, run) {",
         "  function _applyVoiceRoles(roles) {",
         "  function finishAssistantStream() {",
         "  function _refreshRetryButton() {",
