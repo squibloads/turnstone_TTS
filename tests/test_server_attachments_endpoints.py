@@ -1422,6 +1422,7 @@ class TestTextToSpeech:
             ],
             "default": "",
             "instructions_supported": False,
+            "playback_rate": 1.0,
         }
 
     def test_style_instruction_reaches_the_backend_when_capable(self, voice_app_client):
