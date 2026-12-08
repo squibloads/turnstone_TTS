@@ -5901,9 +5901,15 @@ function createCoordinatorPane(root, wsId, opts) {
     const finish = (result) => {
       if (settled) return;
       settled = true;
-      if (ttsManualRun === run) ttsManualRun = null;
       // Through the player's idle, like every other run: `done` settles at
-      // the run's last clip, which can be before the audio has ended.
+      // the run's last clip, which can be before the audio has ended.  The
+      // run is kept until then too, so Voice mode turned on over the rest of
+      // that clip still waits for it.
+      const forget = () => {
+        if (ttsManualRun === run) ttsManualRun = null;
+      };
+      if (typeof ttsPlayer.idle === "function") ttsPlayer.idle().then(forget);
+      else forget();
       _voiceReportDone(result || { reason: "finished", heard: [] }, run);
     };
     run.done.then(finish, () => finish({ reason: "cancelled", heard: [] }));
