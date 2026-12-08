@@ -1105,6 +1105,15 @@ reply, and the microphone stays closed until the new read-aloud is over. A
 read-aloud already playing when you turn the mode on is waited for in the same
 way: the microphone opens when it ends.
 
+Audio from another session on the same page counts as well. Every session has
+its own player, and starting one stops the others. A speaker pressed in a
+second session closes this session's microphone until that read-aloud ends or
+is stopped. While the microphone is waiting for it, the status line here reads
+**Waiting for another session's audio…**, and the microphone button behaves as
+it does while a reply is read aloud. A reply of this session's own that is
+still being written or read is not affected: it is waited for as usual, and
+starting to speak it stops the other read-aloud.
+
 A clip that is still recording or being transcribed when the microphone
 closes is abandoned, not queued. That covers a typed turn starting, a speaker
 press, and turning the mode off. Its upload is stopped. Words it had already
