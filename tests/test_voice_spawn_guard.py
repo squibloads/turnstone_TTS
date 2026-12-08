@@ -559,6 +559,21 @@ def test_voice_explicit_model_is_never_overridden(monkeypatch):
     assert item["model"] == "explicit-alias"
 
 
+def test_voice_unset_child_model_setting_leaves_model_unset(monkeypatch):
+    # Nothing stored: the registry default applies, and it names no alias, so
+    # the agent starts on the normal default model instead of one this
+    # deployment may not have.
+    sess, coord, _ui = _make_session(monkeypatch, voice=True)
+    item = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "hi"}))
+    assert item["model"] == ""
+    batch = sess._prepare_tool(_tc("spawn_batch", {"children": [{"initial_message": "a"}]}))
+    assert batch["children"][0]["model"] == ""
+
+    coord.spawn.return_value = _spawn_result()
+    sess._exec_spawn_workstream(item)
+    assert coord.spawn.call_args.kwargs["model"] == ""
+
+
 def test_voice_empty_child_model_setting_leaves_model_unset(monkeypatch):
     sess, _coord, _ui = _make_session(
         monkeypatch,

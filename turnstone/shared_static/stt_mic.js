@@ -181,20 +181,35 @@ export function loadVad() {
 //              itself (hands-free voice mode's mic switch).  The recording
 //              timer then leaves the tooltip alone: its "activate to stop"
 //              would describe a press that the pane has claimed.
+//   keepPressable  optional () => boolean; true while the button is the pane's
+//              own switch (onToggle claims every press).  The button is then
+//              left enabled through a busy pane and through an upload, when
+//              it would otherwise be disabled: a switch that goes dead while
+//              a clip is transcribed cannot mute the session at the moment
+//              the user turns away.  A blocked microphone stays disabled.
+//   onAutoStop  optional (armed) => void; once per recording, as soon as it
+//              is known whether the silence detector is watching it: true
+//              once it is, false when it will not be (the setting reads off,
+//              the detector did not load, or it could not start).  A
+//              recording that ends first is told nothing.  For a pane that
+//              leaves the end of a clip to the detector alone.
 //   loadVad    optional detector loader (tests / a pane with its own source);
 //              resolves to { watch(stream, onProbability) -> { stop() } } or
 //              null.  Defaults to the vendored build.
 //   sttConfig  optional dictation settings, object or () => object; defaults
 //              to the per-base GET /v1/api/stt/config probe.
 //
-// Returns { button, setAvailable, syncBusy, toggle, start, stop, isRecording,
-// isDenied, destroy }.  `button` is null when the composer has no action row.
+// Returns { button, setAvailable, syncBusy, toggle, start, stop, cancelUpload,
+// isRecording, isDenied, destroy }.  `button` is null when the composer has no
+// action row.
 // The button stays hidden until setAvailable(true), so it never appears when
 // no STT role is configured.
 export function createMicController(opts) {
   const composer = opts.composer;
   const announce = opts.announce || _announceMic;
   const isBusy = opts.isBusy || (() => false);
+  const pressable = () =>
+    typeof opts.keepPressable === "function" && opts.keepPressable() === true;
   const baseOf = () =>
     typeof opts.base === "function" ? opts.base() : opts.base || "";
   const wsIdOf = () =>
@@ -227,6 +242,9 @@ export function createMicController(opts) {
   let timer = null;
   let startMs = 0;
   let uploadAbort = null;
+  // Abandons the clip whose transcript is still on its way, or null when no
+  // upload is in flight.  Set by upload(); see cancelUpload().
+  let uploadCancel = null;
   let destroyed = false;
   // Hands-free state: "idle" | "recording" | "transcribing".  Only changes are
   // reported, so a page renders the initial "idle" itself.
@@ -329,6 +347,18 @@ export function createMicController(opts) {
   function armAutoStop(s) {
     const token = {};
     vadToken = token;
+    // Nothing is reported once the recording is over: the token is dropped
+    // the moment it ends.
+    const report = (armed) => {
+      if (vadToken !== token || destroyed) return;
+      if (typeof opts.onAutoStop !== "function") return;
+      try {
+        opts.onAutoStop(armed);
+      } catch (e) {
+        // The pane's reaction is its own.  Left to propagate, it would land
+        // in the chain's catch below and report this recording a second time.
+      }
+    };
     Promise.resolve(configOf())
       .then((cfg) => {
         // The recording can end while the settings are in flight; do not pay
@@ -351,7 +381,10 @@ export function createMicController(opts) {
         });
       })
       .then((handle) => {
-        if (!handle) return;
+        if (!handle) {
+          report(false);
+          return;
+        }
         if (vadToken !== token) {
           // The recording ended while the model was still loading.
           try {
@@ -362,8 +395,9 @@ export function createMicController(opts) {
           return;
         }
         vadHandle = handle;
+        report(true);
       })
-      .catch(() => {});
+      .catch(() => report(false));
   }
 
   // Stop recording.  `discardClip` abandons the audio (reset, busy, teardown);
@@ -403,18 +437,45 @@ export function createMicController(opts) {
     const fd = new FormData();
     fd.append("audio", blob, "speech." + ext);
     if (btn) {
-      btn.disabled = true;
+      btn.disabled = !pressable();
       btn.classList.add("is-busy");
     }
     announce("Transcribing…");
     const resetMic = () => {
       if (btn && !denied) {
-        btn.disabled = !!isBusy();
+        btn.disabled = !!isBusy() && !pressable();
         btn.classList.remove("is-busy");
       }
     };
     const mine = new AbortController();
     uploadAbort = mine;
+    // The text this clip contributed, kept apart from the composer value so a
+    // hands-free pane is not handed the user's typed prefix.
+    let added = "";
+    // What cancelUpload() needs to take the clip back out of the composer:
+    // the value before the clip's first delta, and `lead`, that value as the
+    // first delta joined onto it, so `lead + added` is the composer exactly as
+    // this clip has left it.
+    let before = null;
+    let lead = "";
+    let abandoned = false;
+    // The whole transcript has arrived: from here the text is the user's to
+    // send, and a cancel has nothing left to stop.
+    let delivered = false;
+    const abandon = () => {
+      if (abandoned || delivered) return false;
+      abandoned = true;
+      mine.abort();
+      const input = composer.inputEl;
+      // Only an untouched composer is put back.  Once the user has typed on
+      // from the partial text, the clip's words cannot be told from theirs.
+      if (input && before !== null && input.value === lead + added) {
+        input.value = before;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      return true;
+    };
+    uploadCancel = abandon;
     authFetch(
       baseOf() +
         "/v1/api/workstreams/" +
@@ -431,7 +492,8 @@ export function createMicController(opts) {
           } catch (_e) {
             /* non-JSON error body */
           }
-          showToast(msg, "error");
+          // An abandoned clip has nobody waiting on it, so no failure to show.
+          if (!abandoned) showToast(msg, "error");
           return;
         }
         // Stream transcript deltas into the composer as they arrive (first word
@@ -440,11 +502,11 @@ export function createMicController(opts) {
         const decoder = new TextDecoder();
         let started = false;
         let got = false;
-        // The text this clip contributed, kept apart from the composer value
-        // so a hands-free pane is not handed the user's typed prefix.
-        let added = "";
         while (true) {
           const { done, value } = await reader.read();
+          // A delta that was already read when the clip was abandoned is not
+          // written: the composer was just put back.
+          if (abandoned) return;
           if (done) break;
           const chunk = decoder.decode(value, { stream: true });
           if (chunk) added += chunk;
@@ -455,7 +517,9 @@ export function createMicController(opts) {
             // Read the composer's value now (not before the await) so text the
             // user typed while transcribing isn't clobbered.
             const cur = input.value || "";
-            input.value = cur ? cur.replace(/\s*$/, "") + " " + chunk : chunk;
+            before = cur;
+            lead = cur ? cur.replace(/\s*$/, "") + " " : "";
+            input.value = lead + chunk;
             started = true;
           } else {
             input.value += chunk;
@@ -463,6 +527,7 @@ export function createMicController(opts) {
           // Drive the composer's auto-resize + send-enable listeners.
           input.dispatchEvent(new Event("input", { bubbles: true }));
         }
+        delivered = true;
         if (got) {
           if (composer.inputEl) composer.inputEl.focus();
           announce("Transcript added to message.");
@@ -477,8 +542,9 @@ export function createMicController(opts) {
         }
       })
       .catch((err) => {
-        // A destroyed pane aborted this itself; nobody is left to tell.
-        if (destroyed) return;
+        // A destroyed pane aborted this itself; nobody is left to tell.  A
+        // clip abandoned through cancelUpload() was stopped on purpose.
+        if (destroyed || abandoned) return;
         showToast(
           "Transcription failed: " + (err && err.message ? err.message : err),
           "error",
@@ -486,6 +552,7 @@ export function createMicController(opts) {
       })
       .finally(() => {
         if (uploadAbort === mine) uploadAbort = null;
+        if (uploadCancel === abandon) uploadCancel = null;
         resetMic();
         // A recording can begin while an upload is still draining; its state
         // wins over the older upload settling back to idle.
@@ -610,6 +677,18 @@ export function createMicController(opts) {
     toggle,
     start,
     stop,
+    // Abandon the clip whose transcript is still on its way: stop the upload,
+    // take back what it has written into the composer so far, and never call
+    // onTranscript for it.  stop(true) cannot do this, because it discards a
+    // clip only while it is still recording; once the recorder has stopped the
+    // upload carries on.  That is what plain dictation wants (the busy edge
+    // calls stop(true), and a sentence already spoken should still land in the
+    // composer), so the two stay separate and only a hands-free pane, which
+    // sends what it hears, calls this.  Returns true when a clip was
+    // abandoned; a clip that has fully arrived is left alone.
+    cancelUpload() {
+      return uploadCancel ? uploadCancel() : false;
+    },
     isRecording: () => recording,
     isDenied: () => denied,
     // Show or hide the button as the STT role resolves.  The action row also
@@ -626,8 +705,8 @@ export function createMicController(opts) {
       if (!btn || denied) return;
       if (isBusy()) {
         stop(true); // abandon any in-flight recording
-        btn.disabled = true;
-      } else if (!btn.classList.contains("is-busy")) {
+        btn.disabled = !pressable();
+      } else if (!btn.classList.contains("is-busy") || pressable()) {
         btn.disabled = false;
       }
     },
