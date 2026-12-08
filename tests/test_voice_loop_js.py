@@ -688,3 +688,58 @@ console.log(JSON.stringify({ threw, log }));
 """
     )
     assert out == {"threw": False, "log": ["B off"]}
+
+
+# ---------------------------------------------------------------------------
+# A mic the loop never opened
+# ---------------------------------------------------------------------------
+
+
+def test_closing_a_mic_the_loop_never_opened_stops_nothing() -> None:
+    """Voice mode turned on mid-turn: the mic refused the start, so the loop
+    has no clip of its own to discard.  Stopping anyway reached a dictation
+    still uploading from before the mode came on, and threw it away."""
+    out = _run(
+        """
+const stops = () => calls.filter((c) => c === "stop").length;
+const refused = () => createVoiceLoop({
+  startListening: () => false,            // the coordinator is mid-turn
+  stopListening: () => calls.push("stop"),
+  send: (text) => calls.push(["send", text]),
+  setStatus: (state) => calls.push(["status", state]),
+});
+const turn = refused();
+turn.enable();
+turn.onBusy(true);
+const busyEdge = { state: turn.state, stops: stops() };
+const press = refused();
+press.enable();
+press.onManualPlayback({});
+console.log(JSON.stringify({ busyEdge, press: { state: press.state, stops: stops() } }));
+"""
+    )
+    assert out["busyEdge"] == {"state": "thinking", "stops": 0}
+    assert out["press"] == {"state": "speaking", "stops": 0}
+
+
+def test_a_deferred_mic_that_did_open_is_closed_again() -> None:
+    """The refusal is forgotten once the idle edge has opened the mic: the
+    next turn closes it as usual."""
+    out = _run(
+        """
+let refuse = true;
+const deferred = createVoiceLoop({
+  startListening: () => (refuse ? false : calls.push("start")),
+  stopListening: () => calls.push("stop"),
+  send: (text) => calls.push(["send", text]),
+  setStatus: (state) => calls.push(["status", state]),
+});
+deferred.enable();
+deferred.onBusy(true);
+refuse = false;
+deferred.onBusy(false);                 // the idle edge opens the mic
+deferred.onBusy(true);                  // a typed turn: the open mic closes
+console.log(JSON.stringify(calls.filter((c) => c === "start" || c === "stop")));
+"""
+    )
+    assert out == ["start", "stop"]

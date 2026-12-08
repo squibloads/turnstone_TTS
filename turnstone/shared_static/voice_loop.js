@@ -146,10 +146,16 @@ export function createVoiceLoop(opts) {
   // mic.  The mic stops its own recording to upload a clip, so this is usually
   // a no-op; it is the guarantee that a clip is never left recording into a
   // turn (half-duplex), and that a clip is discarded rather than sent.
+  //
+  // A mic that refused its start was never opened by this loop, so there is
+  // nothing of the loop's to close.  Stopping it anyway would reach past the
+  // loop: a dictation still uploading from before the mode came on would be
+  // abandoned with it.
   function leaveListening() {
     if (state !== "listening" && state !== "transcribing") return;
+    const opened = !micPending;
     micPending = false;
-    stopListening();
+    if (opened) stopListening();
   }
 
   // A turn is over when playback reported done AND the coordinator is idle,

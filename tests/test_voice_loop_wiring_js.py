@@ -1382,3 +1382,28 @@ console.log(JSON.stringify({ idle, turn, after: mic.opts.isBusy() }));
 """
     )
     assert out == {"idle": False, "turn": True, "after": False}
+
+
+# ---------------------------------------------------------------------------
+# Voice mode turned on over something already under way
+# ---------------------------------------------------------------------------
+
+
+def test_voice_turned_on_mid_turn_leaves_a_dictation_still_uploading_alone() -> None:
+    """The loop never opened the mic (a turn is running), so it has nothing to
+    discard: a sentence dictated just before must still reach the composer."""
+    out = _run(
+        """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+busy = true;                                    // a reply is streaming
+voiceBtn.click();                               // the user turns Voice on mid-turn
+console.log(JSON.stringify({
+  state: voiceLoop.state, started: mic.started, stopped: mic.stopped, cancelled: mic.cancelled,
+}));
+"""
+    )
+    assert out == {"state": "thinking", "started": 0, "stopped": 0, "cancelled": 0}
