@@ -11,6 +11,26 @@ It is not an official Turnstone project, and the Turnstone maintainers have not 
 
 **The code is LLM-generated** (Claude Code, plus Turnstone working on itself), with tests and a human checking that it behaves correctly. Treat it as a working reference and a set of ideas, not as code ready to merge.
 
+## Where the code is
+
+This page is only a guide. **The code is not in the file list above**; it lives on its own branch.
+
+- **[Browse the code](https://github.com/squibloads/turnstone_TTS/tree/feat/voice-safety)** (the `feat/voice-safety` branch, which contains everything)
+- **[See only what this fork changes](https://github.com/squibloads/turnstone_TTS/compare/e950910a...feat/voice-safety)** compared with stock Turnstone
+- **[Download it as a zip](https://github.com/squibloads/turnstone_TTS/archive/refs/tags/voice-2026-12-08.zip)** (the `voice-2026-12-08` snapshot)
+- **[Read the voice documentation](https://github.com/squibloads/turnstone_TTS/blob/feat/voice-safety/docs/voice.md)**
+
+Good places to start reading:
+
+| File | What it does |
+|---|---|
+| [`turnstone/core/speech_text.py`](https://github.com/squibloads/turnstone_TTS/blob/feat/voice-safety/turnstone/core/speech_text.py) | Cleans reply text up for speech |
+| [`turnstone/shared_static/tts_player.js`](https://github.com/squibloads/turnstone_TTS/blob/feat/voice-safety/turnstone/shared_static/tts_player.js) | Read-aloud player: segments, pacing, playback |
+| [`turnstone/shared_static/stt_mic.js`](https://github.com/squibloads/turnstone_TTS/blob/feat/voice-safety/turnstone/shared_static/stt_mic.js) | Microphone capture and dictation |
+| [`turnstone/shared_static/voice_loop.js`](https://github.com/squibloads/turnstone_TTS/blob/feat/voice-safety/turnstone/shared_static/voice_loop.js) | The hands-free listen, reply, speak loop |
+| [`turnstone/core/voice_config.py`](https://github.com/squibloads/turnstone_TTS/blob/feat/voice-safety/turnstone/core/voice_config.py) | Voice settings and their validation |
+| [`turnstone/console/static/voice.js`](https://github.com/squibloads/turnstone_TTS/blob/feat/voice-safety/turnstone/console/static/voice.js) | The Voice admin page |
+
 ## What it is not
 
 - **Not a speech engine.** It sends text to a text-to-speech model and audio to a speech-to-text model that you provide. Any OpenAI-compatible endpoint works, hosted or local.
