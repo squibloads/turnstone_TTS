@@ -75,6 +75,10 @@ function _voiceRefreshShown() {}
 // One Voice mode per page (covered by test_voice_loop_wiring_js) is inert here.
 let voiceRelease = null; let ttsManualRun = null;
 function claimVoiceMode() { return () => {}; }
+let voiceUnwatch = null;
+function watchTtsRuns() { return () => {}; }
+function _voiceOtherRun() { return null; }
+function _voiceHearOther() {}
 function _voiceGiveBack() {}
 function _voiceTakenOver() {}
 // The stream run the mode owns; turn-off cancels it.  Stubbed as the pane has it.

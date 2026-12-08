@@ -251,14 +251,31 @@ def test_playback_rate_is_bounded() -> None:
 
 
 @pytest.mark.parametrize(
-    "value",
+    ("value", "message"),
     [
-        "[" * 100_000 + "]" * 100_000,  # nested past the decoder's recursion limit
-        "[" + "9" * 5000 + "]",  # an integer past int's string-conversion limit
+        # Nested past the decoder's recursion limit where 100,000 levels pass
+        # it.  A decoder with the stack to hold them returns a list, and the
+        # entry check refuses that.
+        ("[" * 100_000 + "]" * 100_000, "not valid JSON|must be an object"),
+        # An integer past int's string-conversion limit.
+        ("[" + "9" * 5000 + "]", "not valid JSON"),
     ],
     ids=["too-deep", "huge-int"],
 )
-def test_validate_dictionary_rejects_json_the_decoder_cannot_hold(value: str) -> None:
+def test_validate_dictionary_rejects_json_the_decoder_cannot_hold(value: str, message: str) -> None:
     # Malformed input, not a crash: the admin save answers 400 like any bad JSON.
-    with pytest.raises(ValueError, match="not valid JSON"):
+    with pytest.raises(ValueError, match=message):
         validate_dictionary(value)
+
+
+def test_validate_dictionary_reports_the_recursion_limit_as_bad_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Where the limit falls depends on the interpreter and its stack, so the
+    # decoder is made to hit it here.
+    def too_deep(_raw: str) -> None:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(json, "loads", too_deep)
+    with pytest.raises(ValueError, match="not valid JSON"):
+        validate_dictionary("[]")
