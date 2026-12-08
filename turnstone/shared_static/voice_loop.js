@@ -38,7 +38,45 @@
 //  but never opens the mic: `listening` reports as `muted` instead.  That lets
 //  the user talk to someone else while waiting for a job without the session
 //  hearing it.  Only `disable()` clears it.
+//
+//  onManualPlayback(run) is for audio the loop did not start: the user pressed
+//  a reply's speaker while the mode is on.  The mic has to be shut for that
+//  playback all the same, so the loop waits on the run exactly as it waits on
+//  a reply's.  The pane reports the run's end through onPlaybackDone(result,
+//  run) as for any other run.
+//
+//  claimVoiceMode() keeps the mode to one pane per page; see below.
 // ===========================================================================
+
+// One Voice mode per page.  Each pane has its own loop and its own mic
+// controller, and a pane keeps running when another one is in front, so two
+// panes in the mode would both record the same sentence and both send it.
+// Every pane on a page imports this module once, which makes this the one
+// place they can agree: a pane claims the mode as it turns it on, handing over
+// a function that turns it off again, and the pane that held it is told to
+// stop.  The claim returns its own release, for the pane to call when it
+// turns the mode off itself; a release that is no longer current does nothing,
+// so the pane that was just stopped cannot free the new holder's claim.
+let _voiceModeHolder = null;
+
+export function claimVoiceMode(release) {
+  const previous = _voiceModeHolder;
+  const holder = { release: typeof release === "function" ? release : null };
+  // Recorded before the old holder is stopped: stopping runs that pane's own
+  // turn-off, which gives back a claim it no longer holds.
+  _voiceModeHolder = holder;
+  if (previous && previous.release) {
+    try {
+      previous.release();
+    } catch (_e) {
+      // A pane that cannot stop (torn down mid-way) must not keep the mode
+      // from the pane the user is in.
+    }
+  }
+  return () => {
+    if (_voiceModeHolder === holder) _voiceModeHolder = null;
+  };
+}
 
 // The status strings live in the pane: this module only names the states.
 export function createVoiceLoop(opts) {
@@ -121,10 +159,16 @@ export function createVoiceLoop(opts) {
   // mic.  The mic stops its own recording to upload a clip, so this is usually
   // a no-op; it is the guarantee that a clip is never left recording into a
   // turn (half-duplex), and that a clip is discarded rather than sent.
+  //
+  // A mic that refused its start was never opened by this loop, so there is
+  // nothing of the loop's to close.  Stopping it anyway would reach past the
+  // loop: a dictation still uploading from before the mode came on would be
+  // abandoned with it.
   function leaveListening() {
     if (state !== "listening" && state !== "transcribing") return;
+    const opened = !micPending;
     micPending = false;
-    stopListening();
+    if (opened) stopListening();
   }
 
   // A turn is over when playback reported done AND the coordinator is idle,
@@ -219,12 +263,30 @@ export function createVoiceLoop(opts) {
   }
 
   function onReplyStarted(run) {
-    // Only a turn this loop is waiting on can start speaking; a manual speaker
-    // press while idle is not ours.
+    // Only a turn this loop is waiting on can start speaking.  A speaker press
+    // has its own entry, onManualPlayback, which also covers the open mic.
     if (state !== "thinking" && state !== "speaking") return;
     // A later run in the same turn takes the turn over.  An end already
     // reported belongs to the run before it, so it is dropped: the mic stays
     // shut until this run has ended too.
+    replyRun = true;
+    replyRef = run;
+    doneResult = null;
+    if (state !== "speaking") enter("speaking");
+  }
+
+  // A speaker press inside the mode.  Mid-turn the run takes the turn's
+  // speech over, as a later segment would: the press replaced whatever was
+  // playing, so the end of the replaced run must not reopen the mic, and an
+  // idle edge must wait for this playback.  From the mic-open window it closes
+  // the mic first.  A clip in flight is dropped with it: the user turned to
+  // listen, and what the mic caught after the press would be the read-aloud.
+  function onManualPlayback(run) {
+    if (state === "off") return;
+    if (state === "listening" || state === "transcribing") {
+      leaveListening();
+      resetTurn();
+    }
     replyRun = true;
     replyRef = run;
     doneResult = null;
@@ -315,6 +377,7 @@ export function createVoiceLoop(opts) {
     onTranscript,
     onBusy,
     onReplyStarted,
+    onManualPlayback,
     onPlaybackDone,
     // Additive bridge for the mic's onState; see the header.
     onMicState,
