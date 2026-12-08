@@ -128,6 +128,7 @@ include = [
   "turnstone/shared_static/inter-4.001.1/**/*",
   "turnstone/shared_static/jetbrains-mono-2.304/**/*",
   "turnstone/shared_static/dejavu-sans-2.37/**/*",
+  "turnstone/shared_static/vad-0.0.31/**/*",
   "turnstone/sdk/py.typed",
   "turnstone/deploy/*.yaml",
   "turnstone/deploy/Caddyfile",
