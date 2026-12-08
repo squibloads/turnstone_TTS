@@ -432,3 +432,144 @@ console.log(JSON.stringify({ result, toasts: log.toasts }));
     )
     assert out["result"] == {"reason": "cancelled", "heard": []}
     assert out["toasts"] == [["down", "error"]]
+
+
+# --------------------------------------------------------------------------
+# Every run is announced to the page
+# --------------------------------------------------------------------------
+
+
+def test_a_run_is_announced_with_its_player_as_it_starts() -> None:
+    """The pane in Voice mode has to hear of audio another session starts: its
+    open mic would record that audio and send it as a turn."""
+    out = _run(
+        """
+const a = createTtsPlayer({ base: "" }), b = createTtsPlayer({ base: "/node/n2" });
+const seen = [];
+const unwatch = watchTtsRuns((playing) => seen.push(playing));
+const first = a.play(reply("The first session reads this."), new El("button"));
+const atOnce = seen.length;                      // before the first clip is even fetched
+await tick();
+const second = b.play(reply("The second session reads this."), new El("button"));
+await tick();
+const told = seen.map((s) => [s.run === first, s.run === second, s.player === a, s.player === b]);
+unwatch();
+b.play(reply("Nobody is watching this one."), new El("button"));
+await tick();
+b.stop();
+console.log(JSON.stringify({ atOnce, told, afterUnwatch: seen.length }));
+"""
+    )
+    assert out["atOnce"] == 1
+    assert out["told"] == [[True, False, True, False], [False, True, False, True]]
+    assert out["afterUnwatch"] == 2
+
+
+def test_a_press_that_only_stops_playback_announces_nothing() -> None:
+    out = _run(
+        """
+const player = createTtsPlayer({ base: "" });
+let told = 0;
+watchTtsRuns(() => { told++; });
+const el = reply("Read until the button is pressed again."), btn = new El("button");
+player.play(el, btn);
+await tick();
+const stopped = player.play(el, btn);            // the same button: a stop, not a run
+await tick();
+console.log(JSON.stringify({ told, stopped: stopped === undefined, playing: playingTtsRun() }));
+"""
+    )
+    assert out == {"told": 1, "stopped": True, "playing": None}
+
+
+def test_a_streaming_run_is_announced_when_it_starts_to_speak() -> None:
+    """A streaming run holds nothing until its first clip: that is when it
+    stops the other players, and when there is something to hear."""
+    out = _run(
+        """
+stubStream = true;
+const player = createTtsPlayer({ base: "" });
+const seen = [];
+watchTtsRuns((playing) => seen.push([playing.run, playing.player]));
+const run = player.stream();
+const created = seen.length;
+run.push("A whole sentence to speak. ");
+run.end();
+await tick();
+const told = seen.length;
+const same = told === 1 && seen[0][0] === run && seen[0][1] === player;
+const playing = playingTtsRun();
+player.stop();
+console.log(JSON.stringify({ created, told, same, named: !!playing && playing.run === run }));
+"""
+    )
+    assert out == {"created": 0, "told": 1, "same": True, "named": True}
+
+
+def test_the_page_names_the_run_that_is_playing_until_it_ends() -> None:
+    """A pane that turns Voice mode on has to learn of audio already playing,
+    which was announced before it was watching."""
+    out = _run(
+        """
+const a = createTtsPlayer({ base: "" }), b = createTtsPlayer({ base: "/node/n2" });
+const idle = playingTtsRun();
+const first = a.play(reply("The first session reads this."), new El("button"));
+await tick();
+const one = playingTtsRun();
+const second = b.play(reply("The second session takes over."), new El("button"));
+await tick();                                    // the first run has reported its end by now
+const two = playingTtsRun();
+b.stop();
+await tick();
+console.log(JSON.stringify({
+  idle, one: [one.run === first, one.player === a],
+  two: [!!two && two.run === second, !!two && two.player === b], after: playingTtsRun(),
+}));
+"""
+    )
+    assert out == {"idle": None, "one": [True, True], "two": [True, True], "after": None}
+
+
+def test_a_runs_record_is_over_once_the_page_has_forgotten_it() -> None:
+    """A pane reopens its mic on `over`, and its mic is refused while the page
+    names a run.  The end has to come after the forgetting, never before."""
+    out = _run(
+        """
+const player = createTtsPlayer({ base: "" });
+let handed = null;
+watchTtsRuns((playing) => { handed = playing; });
+const run = player.play(reply("Read until it is stopped."), new El("button"));
+await tick();
+const same = handed === playingTtsRun() && handed.run === run;
+const pending = await settled(handed.over);
+let namedAtEnd = "unset";
+handed.over.then(() => { namedAtEnd = playingTtsRun(); });
+player.stop();
+const result = await handed.over;
+await tick();
+console.log(JSON.stringify({ same, pending, result, namedAtEnd }));
+"""
+    )
+    assert out == {
+        "same": True,
+        "pending": None,
+        "result": {"reason": "cancelled", "heard": []},
+        "namedAtEnd": None,
+    }
+
+
+def test_a_watcher_that_throws_stops_neither_the_run_nor_the_other_watchers() -> None:
+    out = _run(
+        """
+const player = createTtsPlayer({ base: "" });
+let told = 0;
+watchTtsRuns(() => { throw new Error("a pane torn down mid-way"); });
+watchTtsRuns(() => { told++; });
+player.play(reply("Still read aloud."), new El("button"));
+await tick();
+const playing = player.isPlaying();
+player.stop();
+console.log(JSON.stringify({ told, playing }));
+"""
+    )
+    assert out == {"told": 1, "playing": True}
