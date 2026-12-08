@@ -1072,3 +1072,40 @@ console.log(JSON.stringify({ first, again, starts: starts() }));
     assert out["first"] == {"held": False, "starts": 1}
     assert out["again"] == {"held": False, "starts": 2}
     assert out["starts"] == 2
+
+
+# The mic switch and another session's audio
+# ---------------------------------------------------------------------------
+
+
+def test_other_audio_ending_does_not_open_a_muted_mic() -> None:
+    out = _run(
+        _STARTS
+        + """
+loop.enable();
+loop.setMuted(true);
+const other = {};
+loop.onOtherPlayback(other);
+loop.onOtherPlaybackDone(other);
+console.log(JSON.stringify({ starts: starts(), muted: loop.muted, status: calls[calls.length - 1] }));
+"""
+    )
+    assert out == {"starts": 1, "muted": True, "status": ["status", "muted"]}
+
+
+def test_unmuting_under_other_audio_waits_for_that_audio() -> None:
+    out = _run(
+        _STARTS
+        + """
+loop.enable();
+const other = {};
+loop.onOtherPlayback(other);
+loop.setMuted(true);
+loop.setMuted(false);
+const mid = { starts: starts(), status: calls[calls.length - 1] };
+loop.onOtherPlaybackDone(other);
+console.log(JSON.stringify({ mid, starts: starts() }));
+"""
+    )
+    assert out["mid"] == {"starts": 1, "status": ["status", "waiting"]}
+    assert out["starts"] == 2
