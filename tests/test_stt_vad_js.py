@@ -508,3 +508,131 @@ console.log(JSON.stringify({ during, fetches: log.fetches.length, toasts: log.to
     assert out["during"] == [0, 0, True]
     assert out["fetches"] == 1
     assert out["toasts"] == []
+
+
+# ---------------------------------------------------------------------------
+# onAutoStop: whether the detector is watching this recording
+# ---------------------------------------------------------------------------
+
+# One recording with auto-stop on; `mk(extra)` builds the mic, `armed` is every
+# report it made.
+_ARM = """
+const armed = [];
+const composer = makeComposer();
+const mk = (extra) => createMicController(Object.assign({
+  composer, base: "", wsId: "w",
+  sttConfig: { auto_stop: true, silence_ms: 900, vad_threshold: 0.5 },
+  onAutoStop: (on) => armed.push(on),
+}, extra));
+"""
+
+
+def _armed(setup: str) -> Any:
+    return _run(
+        _VAD_FAKE
+        + _ARM
+        + setup
+        + """
+m.button.click(); await tick();
+console.log(JSON.stringify({ armed, recording: m.isRecording(), toasts: log.toasts }));
+"""
+    )
+
+
+def test_each_recording_the_detector_watches_reports_armed_once() -> None:
+    out = _run(
+        _VAD_FAKE
+        + _ARM
+        + """
+const m = mk({ loadVad: async () => vad });
+m.button.click(); await tick();
+const first = armed.slice();
+m.stop(true); await tick();
+m.button.click(); await tick();
+console.log(JSON.stringify({ first, armed, handles: handles.length }));
+"""
+    )
+    assert out == {"first": [True], "armed": [True, True], "handles": 2}
+
+
+def test_a_recording_the_detector_does_not_watch_reports_unarmed() -> None:
+    """A hands-free pane leaves the end of a clip to the detector, so it has
+    to hear when there is none.  The recording itself carries on as before."""
+    unarmed = {"armed": [False], "recording": True, "toasts": []}
+    # The detector did not load.
+    assert _armed("const m = mk({ loadVad: async () => null });") == unarmed
+    assert (
+        _armed("const m = mk({ loadVad: async () => { throw new Error('no module'); } });")
+        == unarmed
+    )
+    # It loaded and could not start on this stream.
+    assert (
+        _armed(
+            "vad.watch = () => { throw new Error('no audio graph'); };\nconst m = mk({ loadVad: async () => vad });"
+        )
+        == unarmed
+    )
+    assert _armed("vad.watch = () => null;\nconst m = mk({ loadVad: async () => vad });") == unarmed
+    # The mic's own read of the setting says off, whatever the pane believes.
+    assert (
+        _armed(
+            "const m = mk({ sttConfig: { auto_stop: false, silence_ms: 900, vad_threshold: 0.5 }, loadVad: async () => vad });"
+        )
+        == unarmed
+    )
+
+
+def test_a_failed_settings_probe_reports_unarmed() -> None:
+    out = _run(
+        _VAD_FAKE
+        + """
+fake.sttConfig = "error";
+const armed = [];
+const composer = makeComposer();
+const m = createMicController({
+  composer, base: "", wsId: "w",
+  loadVad: async () => vad,
+  onAutoStop: (on) => armed.push(on),
+});
+m.button.click(); await tick();
+console.log(JSON.stringify({ armed, recording: m.isRecording() }));
+"""
+    )
+    assert out == {"armed": [False], "recording": True}
+
+
+def test_a_recording_that_ends_before_the_detector_settles_reports_nothing() -> None:
+    out = _run(
+        _VAD_FAKE
+        + _ARM
+        + """
+let give;
+const m = mk({ loadVad: () => new Promise((resolve) => { give = resolve; }) });
+m.button.click(); await tick();
+m.stop(true); await tick();              // the recording is over
+give(vad); await tick();
+const late = armed.slice();
+give = null;
+const n = mk({ loadVad: () => new Promise((resolve) => { give = resolve; }) });
+n.button.click(); await tick();
+n.stop(true); await tick();
+give(null); await tick();                // ... and so is one whose detector never came
+console.log(JSON.stringify({ late, armed, stopped: handles.map((h) => h.stopped) }));
+"""
+    )
+    assert out == {"late": [], "armed": [], "stopped": []}
+
+
+def test_a_throwing_hook_is_told_once_and_does_not_disturb_the_recording() -> None:
+    out = _run(
+        _VAD_FAKE
+        + _ARM
+        + """
+const m = mk({ loadVad: async () => vad,
+  onAutoStop: (on) => { armed.push(on); throw new Error("pane bug"); } });
+m.button.click(); await tick();
+console.log(JSON.stringify({ armed, recording: m.isRecording(), handles: handles.length,
+  stopped: handles.map((h) => h.stopped) }));
+"""
+    )
+    assert out == {"armed": [True], "recording": True, "handles": 1, "stopped": [False]}

@@ -864,7 +864,7 @@ them.
 |---------|---------|-------|--------|
 | `coordinator.voice_max_agents_per_turn` | `1` | 0–10 | Child agents one spoken turn may start. A spawn call past the cap is refused with a note telling the model what the turn can still start. `0` stops voice sessions starting agents at all. |
 | `coordinator.voice_max_requested_agents` | `4` | 0–10 | Ceiling on the budget a turn may take from a count you name; the budget is that count, never more than this and never less than `coordinator.voice_max_agents_per_turn`. |
-| `coordinator.voice_child_model` | `deepseek-flash-high` | any model alias; empty means the normal default | Model an agent starts on when the voice coordinator names none. |
+| `coordinator.voice_child_model` | empty | any model alias; empty means the normal default | Model an agent starts on when the voice coordinator names none. |
 
 The default cap is one because spoken asides are easy to mistake for
 requests: an agent-minded coordinator that researches first will act on "I
@@ -897,11 +897,12 @@ names no count, so the same batch is refused again after it. One more agent
 needs no number, because your go-ahead opens a new turn.
 
 `coordinator.voice_child_model` keeps a spoken spawn from waiting on a model
-that is not loaded. The default is a fast model suited to background work.
-Change it when your deployment uses a different alias or when that work should
-run on a stronger model; leave it empty to fall back to the normal default.
-An alias the registry does not know fails the spawn the same way it would for
-a text coordinator.
+that is not loaded. It is empty by default, so an agent starts on the normal
+default model, as it does for a text coordinator. Set it to a fast alias your
+deployment keeps loaded when background work should not wait on the default
+model, or to a stronger one when that work needs it. An alias the registry
+does not know fails the spawn the same way it would for a text coordinator, so
+name only an alias the deployment has.
 
 Edit all three in Admin › Settings, section **Coordinator**. They are read
 when a spawn is prepared, so a saved change applies to the next spawn without
@@ -1040,6 +1041,11 @@ The detector ships with the application, so a normal deployment has it. If the
 browser cannot load it — an older build without the files, or a browser that
 refuses the module — dictation falls back to click-to-stop and
 `audio.stt_auto_stop` has no effect. Nothing else about dictation changes.
+
+Hands-free [voice mode](#voice-mode) with auto-stop on is the one place that
+cannot fall back, because the mic button is its mic switch there and nothing
+else ends a spoken turn. It turns itself off instead and says so on its status
+line.
 
 The mic reads these three settings when it first needs them on a page, so a
 saved change reaches recordings started after a page reload.
@@ -1188,6 +1194,14 @@ not appear. It is also meant to run with dictation's auto-stop on
 With auto-stop off the mode still works, but a turn ends only when you press
 the mic button, so a spoken reply needs two clicks instead of none.
 
+With auto-stop on, the mode depends on the
+[silence detector](#when-the-detector-is-unavailable). If the detector cannot
+watch a recording — it did not load, or it could not start on the microphone —
+the mode turns itself off, throws that recording away, and the status line
+reads **Voice mode stopped — this page cannot tell when you stop talking.
+Reload to try again.** The detector is loaded once per page, so reloading is
+what gives it another chance; dictation with the mic button works meanwhile.
+
 ### Turning the mic off without leaving voice mode
 
 With auto-stop on, the mic button becomes the session's mic switch while voice
@@ -1200,7 +1214,9 @@ the room while you wait, without the session taking it as your next turn.
 Press the mic button again to start listening.
 
 The switch works while the coordinator is thinking or speaking too: muting
-then only stops the mic from reopening when the turn ends. Turning voice mode
+then only stops the mic from reopening when the turn ends. It also works while
+a clip is being transcribed: muting then throws that clip away, so it is not
+sent when you unmute. Turning voice mode
 off clears it, so the next session starts listening. With auto-stop off the
 mic button keeps its dictation job (it is how a spoken turn ends), so there
 is no mute switch.
@@ -1237,9 +1253,26 @@ reopen. Barge-in — cutting the reply off by talking — is not part of this mo
 Use the Stop button to cut a reply short; the microphone reopens as soon as the
 turn settles.
 
-A transcript that arrives while a turn is already running is dropped rather
-than queued. The mic should not have been open at that moment, and replaying a
-stale clip later would send a turn you have moved past.
+The same holds for audio you start yourself. Pressing the speaker on an
+earlier reply while the mode is on closes the microphone for that read-aloud
+and reopens it when the read-aloud ends, or when you press the speaker again
+to stop it. Pressing a speaker while a reply is being read replaces that
+reply, and the microphone stays closed until the new read-aloud is over. A
+read-aloud already playing when you turn the mode on is waited for in the same
+way: the microphone opens when it ends.
+
+A clip that is still recording or being transcribed when the microphone
+closes is abandoned, not queued. That covers a typed turn starting, a speaker
+press, and turning the mode off. Its upload is stopped. Words it had already
+put in the composer are taken out again as long as you have not edited the
+composer since; once you have typed on after them they stay, because they can
+no longer be told from yours. Replaying a stale clip later would send a turn
+you have moved past.
+
+A spoken turn sends everything in the composer, not only the words of the
+clip. Text you typed before speaking goes out with the sentence, so you can
+type a path or a name and say the rest. Clear the composer first when the
+typed text is not meant for this turn.
 
 ### The button and the status line
 
@@ -1260,6 +1293,13 @@ Below the composer, a short status line says what the loop is doing:
 The line is the only place the state is visible, and it is the answer to "why
 is the microphone not picking me up?" — it is closed on purpose until the turn
 is over.
+
+The mic button follows the same rule. With auto-stop off it is how a spoken
+turn ends, so it is live while the mode listens. It is disabled while the
+coordinator is thinking and while anything is read aloud, and comes back
+together with the microphone, so a press cannot record the reply. With
+auto-stop on it is the [mic switch](#turning-the-mic-off-without-leaving-voice-mode)
+instead, and stays live the whole time the mode is on.
 
 Pressing **Voice** again turns the mode off immediately. A recording in flight
 is discarded rather than transcribed, playback stops, and nothing else fires.
@@ -1297,6 +1337,19 @@ The strip only does work while something is speaking or settling and the tab
 is visible, and it is removed when voice mode ends. With reduced motion
 turned on in your system settings, the bars give way to a single level meter
 that still falls when the audio stops.
+
+### One session at a time
+
+Voice mode is on in one coordinator session per browser page. A session keeps
+running when you bring another one to the front, so a session left in the mode
+goes on listening and replying while you read a worker's pane; that is what
+hands-free is for. Two sessions listening at once would both record the same
+sentence and both send it, so turning the mode on in a second session turns it
+off in the first. The first session's status line then reads **Voice mode is
+now on in another session**, until you turn the mode on there again.
+
+Another browser tab or window is a page of its own and is not covered. The
+browser's recording mark on a tab is the sign that its microphone is open.
 
 ### The setting
 
