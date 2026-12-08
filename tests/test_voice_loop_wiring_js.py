@@ -66,6 +66,8 @@ _COORD_FNS = "\n".join(
         "  function _voiceToggle() {",
         "  function _voiceGiveBack() {",
         "  function _voiceTakenOver() {",
+        "  function _voiceOtherRun() {",
+        "  function _voiceHearOther(playing) {",
         "  function _voiceMicClosed() {",
         "  function _voiceRefresh() {",
         "  function _voiceSetup() {",
@@ -92,6 +94,7 @@ _VOICE_STATE = "\n".join(
         _decl(r"let voiceSetup = [^;]*;", "let voiceSetup = undefined;"),
         _decl(r"let voiceDoneProbe = [^;]*;", "let voiceDoneProbe = undefined;"),
         _decl(r"let voiceRelease = [^;]*;", "let voiceRelease = undefined;"),
+        _decl(r"let voiceUnwatch = [^;]*;", "let voiceUnwatch = undefined;"),
         _decl(
             r"const voiceControls = _buildVoiceControls\(\);",
             "const voiceControls = { button: new El('button'), status: new El('div') };",
@@ -216,6 +219,23 @@ const ttsPlayer = {
   play(el, btn) { const r = makeRun(); r.el = el; r.btn = btn; ttsLog.plays.push(r); return r; },
   stop() { ttsLog.stops++; },
 };
+// tts_player.js's page-level calls: the run playing now, and the panes told
+// of every run.  otherPlays() is another session's player starting one, with
+// the module's record: `over` settles after the page has forgotten the run.
+const pageRuns = { watchers: new Set(), playing: null };
+function watchTtsRuns(fn) { pageRuns.watchers.add(fn); return () => pageRuns.watchers.delete(fn); }
+function playingTtsRun() { return pageRuns.playing; }
+function otherPlays(player) {
+  const run = makeRun();
+  const entry = { run, player: player || { other: true }, over: null };
+  pageRuns.playing = entry;
+  entry.over = run.done.then((result) => {
+    if (pageRuns.playing === entry) pageRuns.playing = null;
+    return result;
+  });
+  for (const w of [...pageRuns.watchers]) w(entry);
+  return run;
+}
 const sync = { destroy() {} }, rootListeners = { abort() {} };
 function stopTurnActivity() {}
 let tasksRefreshTimer = null, liveBadgeFlushTimer = null, pruneTimer = null,
@@ -1504,3 +1524,276 @@ console.log(JSON.stringify({
         extra=_BUBBLE,
     )
     assert out == {"shown": "", "mode": True, "state": "listening", "started": 1}
+
+
+# ---------------------------------------------------------------------------
+# Audio another session on the page starts
+# ---------------------------------------------------------------------------
+
+
+_HELD = """
+const held = () => ({
+  state: voiceLoop.state, held: voiceLoop.held, closed: _voiceMicClosed(),
+  status: voiceStatusEl.textContent,
+});
+"""
+_WAITING = "Waiting for another session\u2019s audio\u2026"
+
+
+def test_another_sessions_audio_closes_the_mic_until_it_ends() -> None:
+    """Each pane has its own player.  A speaker pressed in another session
+    played into this pane's open mic, and the read-aloud was sent as a turn."""
+    out = _run(
+        _VOICE_ON
+        + _HELD
+        + """
+const before = { state: voiceLoop.state, started: mic.started, stopped: mic.stopped };
+const run = otherPlays();
+const during = { ...held(), stopped: mic.stopped - before.stopped, started: mic.started - before.started };
+run.resolve({ reason: "finished", heard: ["the other session's reply"] });
+await tick();
+console.log(JSON.stringify({
+  before: before.state, during, after: held(), started: mic.started - before.started,
+}));
+"""
+    )
+    assert out["before"] == "listening"
+    # The mic button is closed with it: a press would record the read-aloud.
+    assert out["during"] == {
+        "state": "listening",
+        "held": True,
+        "closed": True,
+        "status": _WAITING,
+        "stopped": 1,
+        "started": 0,
+    }
+    assert out["after"] == {
+        "state": "listening",
+        "held": False,
+        "closed": False,
+        "status": "Listening\u2026",
+    }
+    assert out["started"] == 1
+
+
+def test_a_failure_while_closing_the_mic_still_ends_the_hold() -> None:
+    """The end of the other audio is the only edge that reopens the mic.  It
+    was hooked up after the mic was closed, so a failure in between left the
+    pane waiting until the mode was turned off."""
+    out = _run(
+        _VOICE_ON
+        + _HELD
+        + """
+const before = mic.started;
+const stop = mic.stop;
+mic.stop = function () { mic.stop = stop; throw new Error("the mic would not stop"); };
+let threw = false;
+try { otherPlays(); } catch (_e) { threw = true; }
+const during = voiceLoop.held;
+pageRuns.playing.run.resolve({ reason: "finished", heard: ["the other session's reply"] });
+await tick();
+console.log(JSON.stringify({ threw, during, after: held(), started: mic.started - before }));
+"""
+    )
+    assert out["threw"] is True and out["during"] is True
+    assert out["after"] == {
+        "state": "listening",
+        "held": False,
+        "closed": False,
+        "status": "Listening\u2026",
+    }
+    assert out["started"] == 1
+
+
+def test_another_sessions_audio_over_a_spoken_reply_keeps_the_mic_closed() -> None:
+    """Starting a run stops every other player on the page, so this pane's
+    reply reports `cancelled` and the turn is over.  The mic opened there,
+    under the other session's audio."""
+    out = _run(
+        _VOICE_ON
+        + """
+composer.value = "hello";
+mic.opts.onTranscript("hello");
+_feedTtsStream("the reply. ");
+_endTtsStream();
+setBusy(false);                                 // the turn settled; the reply is still read
+const before = mic.started;
+const other = otherPlays();                     // the page stops this pane's player
+ttsLog.streams[0].resolve({ reason: "cancelled", heard: ["the"] });
+await tick();
+const mid = { state: voiceLoop.state, held: voiceLoop.held, started: mic.started - before };
+other.resolve({ reason: "cancelled", heard: [] });   // stopped by hand: the mic is due back
+await tick();
+console.log(JSON.stringify({ mid, after: voiceLoop.state, started: mic.started - before }));
+"""
+    )
+    assert out["mid"] == {"state": "listening", "held": True, "started": 0}
+    assert out["after"] == "listening" and out["started"] == 1
+
+
+def test_a_reply_that_starts_over_another_sessions_audio_is_still_waited_for() -> None:
+    """The reply's run exists before its first clip.  A speaker pressed in
+    another session in that window is stopped by the reply when it starts to
+    speak; that end must not pass for the end of the reply."""
+    out = _run(
+        _VOICE_ON
+        + """
+composer.value = "hello";
+mic.opts.onTranscript("hello");
+const before = mic.started;
+_feedTtsStream("the reply. ");                  // the run exists; nothing spoken yet
+const other = otherPlays();
+other.resolve({ reason: "cancelled", heard: [] });   // the reply's first clip took the page
+await tick();
+_endTtsStream();
+setBusy(false);                                 // the turn settles; the reply is still read
+const mid = { state: voiceLoop.state, started: mic.started - before };
+ttsLog.streams[0].resolve({ reason: "finished", heard: ["the reply."] });
+await tick();
+console.log(JSON.stringify({ mid, after: voiceLoop.state, started: mic.started - before }));
+"""
+    )
+    assert out["mid"] == {"state": "speaking", "started": 0}
+    assert out["after"] == "listening" and out["started"] == 1
+
+
+def test_a_turn_stopped_under_another_sessions_audio_gets_its_mic_back() -> None:
+    """The turn ended while the other session's read-aloud played on.  The
+    mic was refused for that audio, and nothing opened it when the audio
+    ended: the status read Listening with the mic shut."""
+    out = _run(
+        _VOICE_ON
+        + """
+composer.value = "hello";
+mic.opts.onTranscript("hello");
+const before = mic.started;
+const other = otherPlays();
+_feedTtsStream("the reply. ");
+ttsLog.streams[0].resolve({ reason: "cancelled", heard: [] });   // Stop, in this pane
+await tick();
+setBusy(false);
+const mid = { state: voiceLoop.state, held: voiceLoop.held, started: mic.started - before };
+other.resolve({ reason: "finished", heard: ["the other session's reply"] });
+await tick();
+console.log(JSON.stringify({
+  mid, after: voiceLoop.state, started: mic.started - before, status: voiceStatusEl.textContent,
+}));
+"""
+    )
+    assert out["mid"] == {"state": "listening", "held": True, "started": 0}
+    assert out["after"] == "listening" and out["started"] == 1
+    assert out["status"] == "Listening\u2026"
+
+
+def test_a_run_replaced_in_another_session_does_not_reopen_the_mic_when_it_ends() -> None:
+    """A second press over there replaces the first run, which reports
+    `cancelled` a moment later.  That is not the end of what is playing."""
+    out = _run(
+        _VOICE_ON
+        + """
+const before = mic.started;
+const first = otherPlays(), second = otherPlays();
+first.resolve({ reason: "cancelled", heard: [] });
+await tick();
+const mid = { held: voiceLoop.held, started: mic.started - before };
+second.resolve({ reason: "finished", heard: ["the second read-aloud"] });
+await tick();
+console.log(JSON.stringify({ mid, held: voiceLoop.held, started: mic.started - before }));
+"""
+    )
+    assert out["mid"] == {"held": True, "started": 0}
+    assert out["held"] is False and out["started"] == 1
+
+
+def test_voice_turned_on_under_another_sessions_audio_waits_for_it() -> None:
+    """The run was announced before this pane was watching."""
+    out = _run(
+        """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+const other = otherPlays();
+voiceBtn.click();
+const mid = { held: voiceLoop.held, started: mic.started, stopped: mic.stopped };
+other.resolve({ reason: "finished", heard: ["the other session's reply"] });
+await tick();
+console.log(JSON.stringify({ mid, after: { held: voiceLoop.held, started: mic.started } }));
+"""
+    )
+    # Never opened under the audio, so there was nothing to close either.
+    assert out["mid"] == {"held": True, "started": 0, "stopped": 0}
+    assert out["after"] == {"held": False, "started": 1}
+
+
+def test_another_sessions_audio_that_ended_does_not_hold_the_mic_shut() -> None:
+    out = _run(
+        """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+const other = otherPlays();
+other.resolve({ reason: "finished", heard: ["over before the mode came on"] });
+await tick();
+voiceBtn.click();
+console.log(JSON.stringify({ held: voiceLoop.held, started: mic.started }));
+"""
+    )
+    assert out == {"held": False, "started": 1}
+
+
+def test_a_run_of_this_panes_own_player_is_left_to_the_pane() -> None:
+    """The pane reports its own runs itself (a reply's speech, a speaker
+    press), and the page names this pane's run too while it plays.  Held on
+    its own run, the pane would wait on audio nobody else will report."""
+    out = _run(
+        _VOICE_ON
+        + """
+const before = { started: mic.started, stopped: mic.stopped };
+otherPlays(ttsPlayer);                          // announced by the page like any other
+const told = { held: voiceLoop.held, stopped: mic.stopped - before.stopped };
+_voiceTurnOff();
+voiceBtn.click();                               // on again while the page still names that run
+console.log(JSON.stringify({ told, held: voiceLoop.held, started: mic.started - before.started }));
+"""
+    )
+    assert out["told"] == {"held": False, "stopped": 0}
+    assert out["held"] is False and out["started"] == 1
+
+
+def test_only_the_pane_in_voice_mode_watches_the_page() -> None:
+    out = _run(
+        """
+const off = pageRuns.watchers.size;
+"""
+        + _VOICE_ON
+        + """
+const on = pageRuns.watchers.size;
+_voiceTurnOff();
+const offAgain = pageRuns.watchers.size;
+voiceBtn.click();
+claimVoiceMode(() => {});                       // another pane takes the mode
+const taken = pageRuns.watchers.size;
+voiceBtn.click();
+destroy();
+console.log(JSON.stringify({ off, on, offAgain, taken, destroyed: pageRuns.watchers.size }));
+"""
+    )
+    assert out == {"off": 0, "on": 1, "offAgain": 0, "taken": 0, "destroyed": 0}
+
+
+def test_a_late_end_from_the_other_session_does_not_reach_a_pane_out_of_the_mode() -> None:
+    out = _run(
+        _VOICE_ON
+        + """
+const other = otherPlays();
+_voiceTurnOff();
+other.resolve({ reason: "finished", heard: [] });
+await tick();
+console.log(JSON.stringify({ state: voiceLoop.state, mode: voiceModeOn, started: mic.started }));
+"""
+    )
+    assert out == {"state": "off", "mode": False, "started": 1}

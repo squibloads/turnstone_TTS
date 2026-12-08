@@ -1074,6 +1074,47 @@ async function _requestStyle(base) {
 // every way of ending a run goes through.
 const _activeTtsRuns = new Set();
 
+// Every run is also announced to the page, with the player it belongs to.
+// The pane in hands-free mode needs that: another session's read-aloud would
+// play into its open mic and be sent as a turn, and nothing in that pane saw
+// the press.  Each run has one record, { run, player, over }: `over` settles
+// to the run's result once the page has forgotten the run, so whoever reopens
+// a mic on it is never told the run is still playing.  watchTtsRuns(listener)
+// is handed the record as the run starts and returns the call that stops the
+// watching; playingTtsRun() is the record of the run holding the page now,
+// for a pane that starts watching while something is already playing.
+const _runWatchers = new Set();
+let _playingRun = null;
+
+export function watchTtsRuns(listener) {
+  _runWatchers.add(listener);
+  return () => {
+    _runWatchers.delete(listener);
+  };
+}
+
+export function playingTtsRun() {
+  return _playingRun;
+}
+
+function _announceRun(run, player) {
+  const entry = { run, player, over: null };
+  _playingRun = entry;
+  // A run that was replaced ends late and must not forget its successor.
+  entry.over = run.done.then((result) => {
+    if (_playingRun === entry) _playingRun = null;
+    return result;
+  });
+  for (const listener of [..._runWatchers]) {
+    try {
+      listener(entry);
+    } catch (_e) {
+      // A watcher that cannot take the news (a pane torn down mid-way) must
+      // not cost the run its audio or the other watchers their call.
+    }
+  }
+}
+
 // One pane's read-aloud player.  Options:
 //   base            transport prefix ("" or "/node/{id}"), or a function
 //                   returning it when the pane's base can change after
@@ -1172,6 +1213,7 @@ export function createTtsPlayer(opts) {
     run.catch(() => finish("cancelled"));
     run.heard = heard;
     run.done = done;
+    _announceRun(run, api);
     return run;
   }
 
@@ -1577,6 +1619,9 @@ export function createTtsPlayer(opts) {
       streamRun = null;
       for (const other of [..._activeTtsRuns]) other();
       _activeTtsRuns.add(stop);
+      // Announced here, not when the run was created: this is where it takes
+      // the page and where there is something to hear.
+      _announceRun(run, api);
       token = ++seq;
       abort = new AbortController();
       abortCtl = abort;
@@ -1664,7 +1709,8 @@ export function createTtsPlayer(opts) {
     return run;
   }
 
-  return {
+  // Named so a run can be announced with the player it belongs to.
+  const api = {
     play,
     stop,
     stream,
@@ -1672,4 +1718,5 @@ export function createTtsPlayer(opts) {
     activeButton: () => activeBtn,
     audio: () => audioEl,
   };
+  return api;
 }
