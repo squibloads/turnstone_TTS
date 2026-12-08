@@ -1060,6 +1060,11 @@ The line is the only place the state is visible, and it is the answer to "why
 is the microphone not picking me up?" — it is closed on purpose until the turn
 is over.
 
+The mic button follows the same rule. With auto-stop off it is how a spoken
+turn ends, so it is live while the mode listens. It is disabled while the
+coordinator is thinking and while anything is read aloud, and comes back
+together with the microphone, so a press cannot record the reply.
+
 Pressing **Voice** again turns the mode off immediately. A recording in flight
 is discarded rather than transcribed, playback stops, and nothing else fires.
 Closing the pane does the same.

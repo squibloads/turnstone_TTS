@@ -66,6 +66,7 @@ _COORD_FNS = "\n".join(
         "  function _voiceToggle() {",
         "  function _voiceGiveBack() {",
         "  function _voiceTakenOver() {",
+        "  function _voiceMicClosed() {",
         "  function _voiceRefresh() {",
         "  function _voiceSetup() {",
         "  function _watchVoiceRun(run, replyEl) {",
@@ -174,11 +175,13 @@ _FAKES = """
 function createMicController(opts) {
   return {
     button: new El("button"), opts,
-    started: 0, stopped: 0, cancelled: 0,
+    started: 0, stopped: 0, cancelled: 0, synced: [],
     start() { this.started++; },
     stop(discard) { this.stopped++; this.lastDiscard = discard; },
     cancelUpload() { this.cancelled++; return true; },
-    setAvailable() {}, syncBusy() {}, destroy() { this.destroyed = true; },
+    // What the real controller reads on every sync: the pane's isBusy.
+    syncBusy() { this.synced.push(!!opts.isBusy()); },
+    setAvailable() {}, destroy() { this.destroyed = true; },
   };
 }
 let voiceSetting = true;          // audio.voice_mode_enabled on the STT config probe
@@ -1299,3 +1302,83 @@ console.log(JSON.stringify({ state: voiceLoop.state, stopped: mic.stopped }));
 """
     )
     assert out == {"state": "thinking", "stopped": 1}
+
+
+# ---------------------------------------------------------------------------
+# The mic button while the loop keeps the mic shut
+# ---------------------------------------------------------------------------
+
+
+def test_the_mic_button_is_closed_while_a_reply_is_read() -> None:
+    """A turn usually goes idle long before its read-aloud ends, and the mic
+    button followed only the turn: live during Speaking, so a press recorded
+    the reply."""
+    out = _run(
+        _VOICE_ON
+        + """
+const listening = mic.opts.isBusy();
+composer.value = "hello";
+mic.opts.onTranscript("hello");
+_feedTtsStream("the reply. ");
+_endTtsStream();
+setBusy(false);                                 // the turn settled; the reply is still read
+const speaking = {
+  state: voiceLoop.state, busy, closed: mic.opts.isBusy(),
+  lastSync: mic.synced[mic.synced.length - 1],
+};
+const syncs = mic.synced.length;
+ttsLog.streams[0].resolve({ reason: "finished", heard: ["the reply."] });
+await tick();
+const after = {
+  state: voiceLoop.state, closed: mic.opts.isBusy(),
+  resynced: mic.synced.length > syncs, lastSync: mic.synced[mic.synced.length - 1],
+};
+_voiceTurnOff();
+console.log(JSON.stringify({ listening, speaking, after, off: mic.opts.isBusy() }));
+"""
+    )
+    assert out["listening"] is False
+    assert out["speaking"] == {"state": "speaking", "busy": False, "closed": True, "lastSync": True}
+    # The button comes back with the mic, not at the next turn edge.
+    assert out["after"] == {
+        "state": "listening",
+        "closed": False,
+        "resynced": True,
+        "lastSync": False,
+    }
+    assert out["off"] is False
+
+
+def test_the_mic_button_is_closed_during_a_read_aloud_the_user_started() -> None:
+    out = _run(
+        _VOICE_ON
+        + """
+const el = bubble();
+const run = _playReply(el, el.querySelector(".msg-tts-btn"));
+const during = { closed: mic.opts.isBusy(), lastSync: mic.synced[mic.synced.length - 1] };
+run.resolve({ reason: "finished", heard: ["x"] });
+await tick();
+console.log(JSON.stringify({ during, after: mic.opts.isBusy() }));
+""",
+        extra=_BUBBLE,
+    )
+    assert out["during"] == {"closed": True, "lastSync": True}
+    assert out["after"] is False
+
+
+def test_outside_voice_mode_the_mic_button_follows_the_turn_alone() -> None:
+    out = _run(
+        """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+const idle = mic.opts.isBusy();
+setBusy(true);
+const turn = mic.opts.isBusy();
+setBusy(false);
+console.log(JSON.stringify({ idle, turn, after: mic.opts.isBusy() }));
+"""
+    )
+    assert out == {"idle": False, "turn": True, "after": False}

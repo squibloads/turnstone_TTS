@@ -73,6 +73,7 @@ let ttsStream = null;
 // only the pane state the sliced functions touch.
 function _voiceRefresh() {}
 let voiceLoop = null;
+let voiceModeOn = false;
 """
 
 _COORD_FNS = "\n".join(
@@ -80,6 +81,8 @@ _COORD_FNS = "\n".join(
     for sig in (
         "  function _applyVoiceRoles(roles) {",
         "  function setBusy(b, source) {",
+        # The mic declaration asks it whether the voice loop holds the mic shut.
+        "  function _voiceMicClosed() {",
     )
 )
 
@@ -102,7 +105,6 @@ let tasksRefreshTimer = null, liveBadgeFlushTimer = null, pruneTimer = null,
   unmountTranscriptPresentation = null;
 const _childObserver = null, unregisterTranscriptScroller = () => {};
 const scrollFollow = { destroy() {} };
-let voiceModeOn = false;
 const voiceBtn = new El("button"), voiceStatusEl = new El("div");
 """
 

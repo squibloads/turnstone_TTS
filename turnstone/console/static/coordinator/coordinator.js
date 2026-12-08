@@ -584,7 +584,9 @@ function createCoordinatorPane(root, wsId, opts) {
     composer: composer,
     base: "",
     wsId: () => wsId,
-    isBusy: () => busy,
+    // Busy for the mic is a running turn, or the voice loop holding the mic
+    // shut for a reply: the button must not open a mic the loop closed.
+    isBusy: () => busy || _voiceMicClosed(),
     onTranscript: (text) => {
       if (voiceLoop) voiceLoop.onTranscript(text);
     },
@@ -5962,6 +5964,20 @@ function createCoordinatorPane(root, wsId, opts) {
     voiceStatusEl.textContent = label;
     voiceStatusEl.hidden = !label;
     voiceStatusEl.setAttribute("data-state", state || "off");
+    // The mic button is closed for as long as the loop holds the mic shut
+    // (see _voiceMicClosed), so it is brought in line on every transition of
+    // the loop, not only on the turn's own edges.
+    mic.syncBusy();
+  }
+
+  // Whether the loop is holding the mic shut: a reply is on its way or is
+  // being read.  The mic button otherwise follows the coordinator's turn
+  // alone, and a turn usually goes idle long before its read-aloud ends, so
+  // the button was live while the reply played and a press recorded it.
+  function _voiceMicClosed() {
+    if (!voiceModeOn || !voiceLoop) return false;
+    const s = voiceLoop.state;
+    return s === "thinking" || s === "speaking";
   }
 
   function _voiceShow(on) {
