@@ -51,5 +51,7 @@ def test_max_agents_per_turn_setting() -> None:
 
 def test_child_model_setting() -> None:
     d = validate_key("coordinator.voice_child_model")
-    assert (d.type, d.section, d.default) == ("str", "coordinator", "deepseek-flash-high")
+    # Empty by default, like every other model-role setting: a default that
+    # names an alias fails every unnamed voice spawn on a deployment without it.
+    assert (d.type, d.section, d.default) == ("str", "coordinator", "")
     assert d.help and d.reference_url.startswith(VOICE_DOCS_URL + "#")
