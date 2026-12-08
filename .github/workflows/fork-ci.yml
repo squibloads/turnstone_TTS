@@ -1,0 +1,155 @@
+name: Fork CI
+
+# Upstream's CI jobs (lint, type check, tests on SQLite and PostgreSQL), run
+# against the voice branches of this fork.  Upstream's own ci.yml is on every
+# code branch but only triggers for main and stable/*, which this fork does
+# not have.  This file lives on fork-guide so the code branches carry nothing
+# upstream does not have.
+#
+# Start it by hand:  gh workflow run fork-ci.yml -f branches="feat/voice-loop"
+# With no branches given it checks every branch in .github/fork-ci/branches.txt.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branches:
+        description: "Branches to check, space separated, lowest first. Empty: all of them."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      branches: ${{ steps.list.outputs.branches }}
+      top: ${{ steps.list.outputs.top }}
+      known: ${{ steps.list.outputs.known }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - id: list
+        env:
+          ASKED: ${{ inputs.branches }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ASKED// /}" ]; then
+            names="$(printf '%s\n' $ASKED)"
+          else
+            names="$(grep -v '^#' .github/fork-ci/branches.txt | grep .)"
+          fi
+          # Only names the list knows: an input is not a free checkout ref.
+          known_branches="$(grep -v '^#' .github/fork-ci/branches.txt | grep .)"
+          while read -r name; do
+            grep -qxF "$name" <<< "$known_branches" || { echo "not in branches.txt: $name"; exit 1; }
+          done <<< "$names"
+          echo "branches=$(jq -R . <<< "$names" | jq -sc .)" >> "$GITHUB_OUTPUT"
+          echo "top=$(tail -1 <<< "$names")" >> "$GITHUB_OUTPUT"
+          {
+            echo "known<<KNOWN_EOF"
+            grep -v '^#' .github/fork-ci/known-failures.txt | grep . || true
+            echo "KNOWN_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  lint:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJSON(needs.plan.outputs.branches) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ matrix.branch }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.14"
+      - run: pip install pre-commit
+      - run: pre-commit run --all-files
+
+  typecheck:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJSON(needs.plan.outputs.branches) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ matrix.branch }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.14"
+      - run: pip install mypy
+      - run: pip install -e ".[all]"
+      - run: mypy turnstone/
+
+  test:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJSON(needs.plan.outputs.branches) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ matrix.branch }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.14"
+      # The JS suites run the shipped modules in Node and skip without it.
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: "26"
+      - run: pip install -e ".[test,discord]"
+      - name: pytest (SQLite)
+        env:
+          KNOWN: ${{ needs.plan.outputs.known }}
+        run: |
+          args=()
+          while read -r id; do [ -n "$id" ] && args+=(--deselect "$id"); done <<< "$KNOWN"
+          pytest tests/ -m "not live and not e2e_recovery" -v "${args[@]}"
+
+  # Production runs PostgreSQL 17, so the top branch is run on it as well.
+  test-postgres:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: turnstone_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.plan.outputs.top }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: "26"
+      - run: pip install -e ".[test,discord]"
+      - name: pytest (PostgreSQL 17)
+        env:
+          KNOWN: ${{ needs.plan.outputs.known }}
+          TURNSTONE_TEST_PG_URL: postgresql+psycopg://postgres:postgres@localhost:5432/turnstone_test
+        run: |
+          args=()
+          while read -r id; do [ -n "$id" ] && args+=(--deselect "$id"); done <<< "$KNOWN"
+          pytest tests/ -m "not live and not e2e_recovery" --storage-backend=postgresql -v "${args[@]}"

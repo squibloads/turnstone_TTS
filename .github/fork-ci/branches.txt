@@ -1,0 +1,17 @@
+# One branch per line, lowest layer first. The last one is also run on PostgreSQL.
+feat/tts-speakable-text
+feat/tts-segmented-playback
+feat/tts-every-message
+feat/tts-coordinator
+feat/stt-coordinator
+feat/voice-admin-page
+feat/voice-tuning
+feat/voice-persona
+feat/voice-reports
+feat/voice-loop
+feat/voice-mic-mute
+feat/voice-report-announce
+feat/voice-r6
+feat/voice-r7
+turnstone/1442-voice-open-preview
+feat/voice-safety

@@ -30,6 +30,16 @@ Each branch is stacked on the one above it and merged in this order. "Own diff" 
 
 `docs/voice.md` on `feat/voice-r7` describes voice mode as shipped, including every voice setting.
 
+## Checks
+
+`Fork CI` (`.github/workflows/fork-ci.yml` on this branch) runs upstream's lint, type check and test jobs against the code branches, and the top branch on PostgreSQL 17 as well. It is started by hand:
+
+```
+gh workflow run fork-ci.yml -f branches="feat/voice-loop feat/voice-safety"
+```
+
+With no `branches` it checks every branch listed in `.github/fork-ci/branches.txt`. Tests that already fail on the upstream commit the branches are built on are listed in `.github/fork-ci/known-failures.txt` and left out, so a red job means this fork.
+
 ## Taking pieces from here
 
 Any of it, in any form, is fine to take, rewrite or ignore. The lower branches are the most self-contained. From `feat/voice-tuning` up, the work assumes everything below it.
