@@ -5680,6 +5680,8 @@ function createCoordinatorPane(root, wsId, opts) {
   // attempt, so a reply with nothing to say spends it once and ends the turn —
   // it can never bounce between the stream path and the fallback.
   let voiceAwaitingReply = null;
+  // The read-aloud a speaker press started, for as long as it plays.
+  let ttsManualRun = null;
 
   // Streaming read-aloud inside Voice mode: content deltas go to one feeder
   // per reply, which hands the player only completed sentences.  The `voice`
@@ -5824,18 +5826,23 @@ function createCoordinatorPane(root, wsId, opts) {
   // is nothing to register: the stopped run reports its own end.
   function _playReply(el, btn) {
     const run = ttsPlayer.play(el, btn);
-    if (!run || !voiceModeOn || !voiceLoop) return run;
+    if (!run) return run;
+    const inMode = voiceModeOn && !!voiceLoop;
     if (!run.done || typeof run.done.then !== "function") {
       // Audio may be starting with no way to hear its end: the same
       // stand-down as a reply run without `done`.
-      _voiceNoDone();
+      if (inMode) _voiceNoDone();
       return run;
     }
-    voiceLoop.onManualPlayback(run);
+    // Kept while it plays, mode on or off: Voice mode turned on under this
+    // audio has to wait for it too (see _voiceTurnOn).
+    ttsManualRun = run;
+    if (inMode) voiceLoop.onManualPlayback(run);
     let settled = false;
     const finish = (result) => {
       if (settled) return;
       settled = true;
+      if (ttsManualRun === run) ttsManualRun = null;
       if (voiceModeOn && voiceLoop) {
         voiceLoop.onPlaybackDone(result || { reason: "finished", heard: [] }, run);
       }
@@ -5995,7 +6002,9 @@ function createCoordinatorPane(root, wsId, opts) {
       // (false) lets the loop defer the start to the idle edge instead of
       // silently sitting in `listening` with a closed mic.
       startListening: () => {
-        if (busy) return false;
+        // A read-aloud the user started is refused like a running turn: the
+        // mode came on under it, and the loop is told of that run next.
+        if (busy || ttsManualRun) return false;
         mic.start();
         return true;
       },
@@ -6045,6 +6054,9 @@ function createCoordinatorPane(root, wsId, opts) {
     // out.  Without this edge it would sit in `listening`, ignore that reply's
     // speech and open the mic at the idle edge, under the audio.
     if (busy) voiceLoop.onBusy(true);
+    // A speaker pressed before the mode came on is still playing.  The loop
+    // waits for it as for a press inside the mode; _playReply reports its end.
+    if (ttsManualRun) voiceLoop.onManualPlayback(ttsManualRun);
   }
 
   function _voiceTurnOff() {

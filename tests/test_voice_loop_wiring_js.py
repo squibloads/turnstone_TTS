@@ -143,6 +143,7 @@ let voiceRoles = { stt: false, tts: false };
 let ttsStream = null;
 let currentAssistantEl = null;
 let voiceAwaitingReply = null;
+let ttsManualRun = null;
 const ttsLog = { streams: [], plays: [], stops: 0 };
 const tick = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)); };
 function makeRun() {
@@ -1407,3 +1408,99 @@ console.log(JSON.stringify({
 """
     )
     assert out == {"state": "thinking", "started": 0, "stopped": 0, "cancelled": 0}
+
+
+def test_voice_turned_on_under_a_read_aloud_waits_for_it_to_end() -> None:
+    """A speaker pressed before the mode came on is still playing: the mic
+    opened under it, heard the read-aloud and sent it as a turn."""
+    out = _run(
+        """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+const el = bubble();
+const run = _playReply(el, el.querySelector(".msg-tts-btn"));    // plain playback
+voiceBtn.click();                               // Voice comes on under it
+const during = {
+  state: voiceLoop.state, started: mic.started, stopped: mic.stopped, cancelled: mic.cancelled,
+};
+run.resolve({ reason: "finished", heard: ["an earlier reply"] });
+await tick();
+console.log(JSON.stringify({ during, after: { state: voiceLoop.state, started: mic.started } }));
+""",
+        extra=_BUBBLE,
+    )
+    assert out["during"] == {"state": "speaking", "started": 0, "stopped": 0, "cancelled": 0}
+    assert out["after"] == {"state": "listening", "started": 1}
+
+
+def test_a_read_aloud_that_has_ended_does_not_hold_the_mic_shut() -> None:
+    out = _run(
+        """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+const el = bubble();
+const run = _playReply(el, el.querySelector(".msg-tts-btn"));
+run.resolve({ reason: "finished", heard: ["an earlier reply"] });
+await tick();
+voiceBtn.click();
+console.log(JSON.stringify({ state: voiceLoop.state, started: mic.started }));
+""",
+        extra=_BUBBLE,
+    )
+    assert out == {"state": "listening", "started": 1}
+
+
+def test_a_read_aloud_replaced_before_voice_came_on_is_not_the_one_waited_for() -> None:
+    """Two presses with the mode off: the second replaced the first, whose
+    late end must not be taken for the end of the one still playing."""
+    out = _run(
+        """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+const a = bubble(), b = bubble();
+const first = _playReply(a, a.querySelector(".msg-tts-btn"));
+const second = _playReply(b, b.querySelector(".msg-tts-btn"));
+first.resolve({ reason: "cancelled", heard: [] });   // the replaced run ends late
+await tick();
+voiceBtn.click();
+const mid = { state: voiceLoop.state, started: mic.started };
+second.resolve({ reason: "finished", heard: ["b"] });
+await tick();
+console.log(JSON.stringify({ mid, after: { state: voiceLoop.state, started: mic.started } }));
+""",
+        extra=_BUBBLE,
+    )
+    assert out["mid"] == {"state": "speaking", "started": 0}
+    assert out["after"] == {"state": "listening", "started": 1}
+
+
+def test_a_plain_press_whose_run_cannot_report_its_end_leaves_the_offer_alone() -> None:
+    """Outside the mode nothing waits on the run, so there is nothing to stand
+    down: the Voice button stays where it was."""
+    out = _run(
+        """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+const el = bubble();
+ttsPlayer.play = () => ({});                    // an older player: a run with no `done`
+_playReply(el, el.querySelector(".msg-tts-btn"));
+voiceBtn.click();                               // and the mode still comes on
+console.log(JSON.stringify({
+  shown: voiceBtn.style.display, mode: voiceModeOn, state: voiceLoop.state, started: mic.started,
+}));
+""",
+        extra=_BUBBLE,
+    )
+    assert out == {"shown": "", "mode": True, "state": "listening", "started": 1}

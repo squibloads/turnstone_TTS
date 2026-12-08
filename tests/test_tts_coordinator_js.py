@@ -88,6 +88,7 @@ function _voiceRefresh() {}
 function _voiceSpeakAwaiting() {}
 let voiceModeOn = false;
 let voiceLoop = null;
+let ttsManualRun = null;
 """
 
 _HELPERS = r"""

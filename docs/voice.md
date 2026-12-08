@@ -1026,7 +1026,9 @@ The same holds for audio you start yourself. Pressing the speaker on an
 earlier reply while the mode is on closes the microphone for that read-aloud
 and reopens it when the read-aloud ends, or when you press the speaker again
 to stop it. Pressing a speaker while a reply is being read replaces that
-reply, and the microphone stays closed until the new read-aloud is over.
+reply, and the microphone stays closed until the new read-aloud is over. A
+read-aloud already playing when you turn the mode on is waited for in the same
+way: the microphone opens when it ends.
 
 A clip that is still recording or being transcribed when the microphone
 closes is abandoned, not queued. That covers a typed turn starting, a speaker
