@@ -72,6 +72,11 @@ const voiceBtn = new El("button");
 const voiceLoopStub = { enable() {}, disable() {}, onBusy() {}, muted: false, setMuted() {} };
 function _voicePaintMute() {}
 function _voiceRefreshShown() {}
+// One Voice mode per page (covered by test_voice_loop_wiring_js) is inert here.
+let voiceRelease = null; let ttsManualRun = null;
+function claimVoiceMode() { return () => {}; }
+function _voiceGiveBack() {}
+function _voiceTakenOver() {}
 // The stream run the mode owns; turn-off cancels it.  Stubbed as the pane has it.
 let ttsStream = null;
 function _cancelTtsStream() { ttsStream = null; }

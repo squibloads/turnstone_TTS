@@ -79,7 +79,7 @@ import {
 } from "/shared/tts_player.js";
 import { createMicController } from "/shared/stt_mic.js";
 import { createSpectrumStrip } from "/shared/voice_viz.js";
-import { createVoiceLoop } from "/shared/voice_loop.js";
+import { claimVoiceMode, createVoiceLoop } from "/shared/voice_loop.js";
 import {
   acceptUserTurnEvent,
   clientSendMaySettleForViewer,
@@ -582,11 +582,16 @@ function createCoordinatorPane(root, wsId, opts) {
   // the mic button becomes voice mode's mic on/off switch; with it off the
   // press is still how a spoken turn ends, so dictation keeps it.
   let voiceAutoStop = false;
+  // This pane's hold on the page's one Voice mode (see claimVoiceMode), from
+  // turning the mode on until it goes off; calling it gives the mode back.
+  let voiceRelease = null;
   const mic = createMicController({
     composer: composer,
     base: "",
     wsId: () => wsId,
-    isBusy: () => busy,
+    // Busy for the mic is a running turn, or the voice loop holding the mic
+    // shut for a reply: the button must not open a mic the loop closed.
+    isBusy: () => busy || _voiceMicClosed(),
     onTranscript: (text) => {
       if (voiceLoop) voiceLoop.onTranscript(text);
     },
@@ -606,9 +611,15 @@ function createCoordinatorPane(root, wsId, opts) {
       else voiceViz.detach("user");
     },
     onToggle: () => _voiceMicToggle(),
+    onAutoStop: (armed) => {
+      if (!armed) _voiceNoDetector();
+    },
     // The same condition under which the press is the switch's, so the
     // recording timer does not write "activate to stop" over the mute label.
     ownsLabel: () => voiceModeOn && voiceAutoStop,
+    // And the switch has to work at any moment, most of all while a turn runs
+    // or a clip is on its way, so the mic leaves it enabled then.
+    keepPressable: () => voiceModeOn && voiceAutoStop,
   });
   // The Voice button joins the mic in the composer action row; the status
   // line sits under the row.  Built once and reused for the pane's lifetime.
@@ -2713,15 +2724,10 @@ function createCoordinatorPane(root, wsId, opts) {
     busy = next;
     reconcileSendBlock();
     if (edge && !next) queue.onIdleEdge();
-    // The mic produces composer input the user can only send when idle.
+    // The mic produces composer input the user can only send when idle.  In
+    // voice mode with auto-stop the button is the mute switch instead, and the
+    // mic keeps it pressable (keepPressable above).
     mic.syncBusy();
-    // In voice mode the button is the mute switch, which matters most while
-    // a turn runs, so it stays pressable (the press never records then).  A
-    // microphone the browser blocked is not a switch: its button stays
-    // disabled, with the guidance the mic controller put on it.
-    if (voiceModeOn && voiceAutoStop && mic.button && !mic.isDenied()) {
-      mic.button.disabled = false;
-    }
     // Voice mode follows the turn: a busy edge closes the mic (half-duplex)
     // and a quiet edge is one of the two conditions for listening again.
     if (voiceLoop) voiceLoop.onBusy(next);
@@ -5719,6 +5725,8 @@ function createCoordinatorPane(root, wsId, opts) {
   // attempt, so a reply with nothing to say spends it once and ends the turn —
   // it can never bounce between the stream path and the fallback.
   let voiceAwaitingReply = null;
+  // The read-aloud a speaker press started, for as long as it plays.
+  let ttsManualRun = null;
 
   // Streaming read-aloud inside Voice mode: content deltas go to one feeder
   // per reply, which hands the player only completed sentences.  The `voice`
@@ -5864,9 +5872,48 @@ function createCoordinatorPane(root, wsId, opts) {
   // (_refreshRetryButton, via finishAssistantStream) picks it up.
   function _addTtsActions() {
     if (!voiceRoles.tts) return;
-    addTtsActionsToFinished(messagesEl, currentAssistantEl, (el, btn) =>
-      ttsPlayer.play(el, btn),
-    );
+    addTtsActionsToFinished(messagesEl, currentAssistantEl, _playReply);
+  }
+
+  // Every speaker press goes through here.  Outside Voice mode it is plain
+  // playback.  Inside it the loop is told, because the press plays audio the
+  // loop did not start: with the mic open the detector would hear the
+  // read-aloud and send it as a turn, and a press during a spoken reply ends
+  // that reply, whose `cancelled` would reopen the mic under the new
+  // playback.  Registered, the playback is waited for like a reply's own
+  // speech.  A press that only stops what is playing starts no run, so there
+  // is nothing to register: the stopped run reports its own end.
+  function _playReply(el, btn) {
+    const run = ttsPlayer.play(el, btn);
+    if (!run) return run;
+    const inMode = voiceModeOn && !!voiceLoop;
+    if (!run.done || typeof run.done.then !== "function") {
+      // Audio may be starting with no way to hear its end: the same
+      // stand-down as a reply run without `done`.
+      if (inMode) _voiceNoDone();
+      return run;
+    }
+    // Kept while it plays, mode on or off: Voice mode turned on under this
+    // audio has to wait for it too (see _voiceTurnOn).
+    ttsManualRun = run;
+    if (inMode) voiceLoop.onManualPlayback(run);
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      // Through the player's idle, like every other run: `done` settles at
+      // the run's last clip, which can be before the audio has ended.  The
+      // run is kept until then too, so Voice mode turned on over the rest of
+      // that clip still waits for it.
+      const forget = () => {
+        if (ttsManualRun === run) ttsManualRun = null;
+      };
+      if (typeof ttsPlayer.idle === "function") ttsPlayer.idle().then(forget);
+      else forget();
+      _voiceReportDone(result || { reason: "finished", heard: [] }, run);
+    };
+    run.done.then(finish, () => finish({ reason: "cancelled", heard: [] }));
+    return run;
   }
 
   // The roles resolve after the first history paint, so the bubbles it built
@@ -5986,6 +6033,11 @@ function createCoordinatorPane(root, wsId, opts) {
       thinking: "Thinking\u2026",
       speaking: "Speaking\u2026",
       muted: "Mic off \u2014 replies still play",
+      // Another pane turned the mode on, which turned it off here.
+      moved: "Voice mode is now on in another session",
+      // The silence detector could not watch a recording (_voiceNoDetector).
+      "no-detector":
+        "Voice mode stopped \u2014 this page cannot tell when you stop talking. Reload to try again.",
     };
     const label = labels[state] || "";
     voiceStatusEl.textContent = label;
@@ -5997,6 +6049,20 @@ function createCoordinatorPane(root, wsId, opts) {
     // cancel, error), so the warm colour is cleared from the one place every
     // loop transition passes through.
     if (state !== "thinking") voiceViz.setPending(false);
+    // The mic button is closed for as long as the loop holds the mic shut
+    // (see _voiceMicClosed), so it is brought in line on every transition of
+    // the loop, not only on the turn's own edges.
+    mic.syncBusy();
+  }
+
+  // Whether the loop is holding the mic shut: a reply is on its way or is
+  // being read.  The mic button otherwise follows the coordinator's turn
+  // alone, and a turn usually goes idle long before its read-aloud ends, so
+  // the button was live while the reply played and a press recorded it.
+  function _voiceMicClosed() {
+    if (!voiceModeOn || !voiceLoop) return false;
+    const s = voiceLoop.state;
+    return s === "thinking" || s === "speaking";
   }
 
   function _voiceShow(on) {
@@ -6014,13 +6080,23 @@ function createCoordinatorPane(root, wsId, opts) {
       // (false) lets the loop defer the start to the idle edge instead of
       // silently sitting in `listening` with a closed mic.
       startListening: () => {
-        if (busy) return false;
+        // A read-aloud the user started is refused like a running turn: the
+        // mode came on under it, and the loop is told of that run next.
+        if (busy || ttsManualRun) return false;
         mic.start();
         return true;
       },
       // Discard, not send: leaving listening for any reason other than a
-      // transcript (disable, a typed turn) must not post a half clip.
-      stopListening: () => mic.stop(true),
+      // transcript (disable, a typed turn) must not post a half clip.  stop()
+      // discards a clip that is still recording; one already uploading is
+      // abandoned by cancelUpload(), or its transcript would arrive later, to
+      // be sent if the mic is open again by then or left in the composer for
+      // the next spoken turn to carry.  The call the loop makes as it accepts
+      // a transcript finds that clip delivered and leaves it alone.
+      stopListening: () => {
+        mic.stop(true);
+        if (typeof mic.cancelUpload === "function") mic.cancelUpload();
+      },
       // stt_mic already inserted the transcript into the composer, so send
       // what is there; `text` is the fallback for a mic that does not.
       send: (text) => _sendVoiceText(text),
@@ -6048,6 +6124,10 @@ function createCoordinatorPane(root, wsId, opts) {
   function _voiceTurnOn() {
     if (!voiceOffer || voiceModeOn || !_voiceHooksReady()) return;
     voiceModeOn = true;
+    // One Voice mode per page: a pane keeps running when another is in front,
+    // so two in the mode would both record a sentence and both send it.
+    // Turning it on here turns it off in the pane that had it.
+    voiceRelease = claimVoiceMode(_voiceTakenOver);
     voiceBtn.classList.add("is-on");
     voiceBtn.setAttribute("aria-pressed", "true");
     voiceBtn.title = "Hands-free voice mode is on \u2014 activate to stop";
@@ -6058,6 +6138,9 @@ function createCoordinatorPane(root, wsId, opts) {
     // out.  Without this edge it would sit in `listening`, ignore that reply's
     // speech and open the mic at the idle edge, under the audio.
     if (busy) voiceLoop.onBusy(true);
+    // A speaker pressed before the mode came on is still playing.  The loop
+    // waits for it as for a press inside the mode; _playReply reports its end.
+    if (ttsManualRun) voiceLoop.onManualPlayback(ttsManualRun);
     _voicePaintMute();
     // Shown here, after the mode is live, so a strip never appears for a mode
     // that did not start.  The resume is a best-effort: a refused resume only
@@ -6069,6 +6152,7 @@ function createCoordinatorPane(root, wsId, opts) {
   function _voiceTurnOff() {
     if (!voiceModeOn) return;
     voiceModeOn = false;
+    _voiceGiveBack();
     voiceBtn.classList.remove("is-on");
     voiceBtn.setAttribute("aria-pressed", "false");
     voiceBtn.title = "Hands-free voice mode";
@@ -6090,6 +6174,19 @@ function createCoordinatorPane(root, wsId, opts) {
     voiceViz.hide();
     _voiceSetStatus("off");
     _voicePaintMute();
+  }
+
+  // With auto-stop on, the silence detector is the only thing that ends a
+  // spoken turn: the mic button is the mute switch, not a stop.  A recording
+  // the detector is not watching would run until the mode went off, with the
+  // status line saying "Listening" throughout, so the mode goes off now and
+  // says why.  The detector is loaded once per page, which is why the way
+  // back is a reload.  With auto-stop off the press ends the turn and the
+  // detector is not needed.
+  function _voiceNoDetector() {
+    if (!voiceModeOn || !voiceAutoStop) return;
+    _voiceTurnOff();
+    _voiceSetStatus("no-detector");
   }
 
   // The mic button inside voice mode: mute/unmute the mic without leaving
@@ -6128,6 +6225,21 @@ function createCoordinatorPane(root, wsId, opts) {
   function _voiceToggle() {
     if (voiceModeOn) _voiceTurnOff();
     else _voiceTurnOn();
+  }
+
+  // Give the page's Voice mode back.  A no-op once another pane has taken it.
+  function _voiceGiveBack() {
+    const release = voiceRelease;
+    voiceRelease = null;
+    if (release) release();
+  }
+
+  // Another pane turned Voice mode on.  This one stops listening and says
+  // why, so a Voice button found off on the way back is not a puzzle.
+  function _voiceTakenOver() {
+    if (!voiceModeOn) return;
+    _voiceTurnOff();
+    _voiceSetStatus("moved");
   }
 
   // Re-derive the offer from the three inputs (roles, setting, persona).  The
@@ -6661,6 +6773,7 @@ function createCoordinatorPane(root, wsId, opts) {
     // Leaving the pane ends hands-free mode: the loop stops asking the mic for
     // turns (and discards a clip in flight) before the mic itself is released.
     voiceModeOn = false;
+    _voiceGiveBack();
     if (voiceLoop) voiceLoop.disable();
     ttsStream = null;
     ttsPlayer.stop();
