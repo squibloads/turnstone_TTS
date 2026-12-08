@@ -1022,6 +1022,12 @@ reopen. Barge-in — cutting the reply off by talking — is not part of this mo
 Use the Stop button to cut a reply short; the microphone reopens as soon as the
 turn settles.
 
+The same holds for audio you start yourself. Pressing the speaker on an
+earlier reply while the mode is on closes the microphone for that read-aloud
+and reopens it when the read-aloud ends, or when you press the speaker again
+to stop it. Pressing a speaker while a reply is being read replaces that
+reply, and the microphone stays closed until the new read-aloud is over.
+
 A transcript that arrives while a turn is already running is dropped rather
 than queued. The mic should not have been open at that moment, and replaying a
 stale clip later would send a turn you have moved past.

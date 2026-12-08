@@ -32,6 +32,12 @@
 //  when a clip was discarded, failed or was empty).  It is additive to the
 //  required surface; a pane that does not call it still runs the cycle,
 //  because the transcript itself moves listening -> thinking.
+//
+//  onManualPlayback(run) is for audio the loop did not start: the user pressed
+//  a reply's speaker while the mode is on.  The mic has to be shut for that
+//  playback all the same, so the loop waits on the run exactly as it waits on
+//  a reply's.  The pane reports the run's end through onPlaybackDone(result,
+//  run) as for any other run.
 // ===========================================================================
 
 // The status strings live in the pane: this module only names the states.
@@ -202,12 +208,30 @@ export function createVoiceLoop(opts) {
   }
 
   function onReplyStarted(run) {
-    // Only a turn this loop is waiting on can start speaking; a manual speaker
-    // press while idle is not ours.
+    // Only a turn this loop is waiting on can start speaking.  A speaker press
+    // has its own entry, onManualPlayback, which also covers the open mic.
     if (state !== "thinking" && state !== "speaking") return;
     // A later run in the same turn takes the turn over.  An end already
     // reported belongs to the run before it, so it is dropped: the mic stays
     // shut until this run has ended too.
+    replyRun = true;
+    replyRef = run;
+    doneResult = null;
+    if (state !== "speaking") enter("speaking");
+  }
+
+  // A speaker press inside the mode.  Mid-turn the run takes the turn's
+  // speech over, as a later segment would: the press replaced whatever was
+  // playing, so the end of the replaced run must not reopen the mic, and an
+  // idle edge must wait for this playback.  From the mic-open window it closes
+  // the mic first.  A clip in flight is dropped with it: the user turned to
+  // listen, and what the mic caught after the press would be the read-aloud.
+  function onManualPlayback(run) {
+    if (state === "off") return;
+    if (state === "listening" || state === "transcribing") {
+      leaveListening();
+      resetTurn();
+    }
     replyRun = true;
     replyRef = run;
     doneResult = null;
@@ -267,6 +291,7 @@ export function createVoiceLoop(opts) {
     onTranscript,
     onBusy,
     onReplyStarted,
+    onManualPlayback,
     onPlaybackDone,
     // Additive bridge for the mic's onState; see the header.
     onMicState,

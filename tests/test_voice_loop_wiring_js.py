@@ -69,6 +69,7 @@ _COORD_FNS = "\n".join(
         "  function _watchVoiceRun(run, replyEl) {",
         "  function _voiceSpeakAwaiting() {",
         "  function _voicePlayFinished(replyEl) {",
+        "  function _playReply(el, btn) {",
         "  function _refreshRetryButton() {",
         "  function _feedTtsStream(text) {",
         "  function _endTtsStream() {",
@@ -1044,3 +1045,130 @@ console.log(JSON.stringify({ plays: ttsLog.plays.length }));
         extra=_BUBBLE,
     )
     assert out == {"plays": 0}
+
+
+# ---------------------------------------------------------------------------
+# A speaker press while the mode is on
+# ---------------------------------------------------------------------------
+
+
+def test_a_speaker_press_while_listening_closes_the_mic_until_the_playback_ends() -> None:
+    """Pressing the speaker on an earlier reply played it with the mic open:
+    the detector heard the read-aloud and it was sent as a new turn."""
+    out = _run(
+        _VOICE_ON
+        + """
+const el = bubble();
+const before = { state: voiceLoop.state, started: mic.started, stopped: mic.stopped };
+const run = _playReply(el, el.querySelector(".msg-tts-btn"));
+const during = {
+  state: voiceLoop.state, stopped: mic.stopped - before.stopped,
+  sameRun: run === ttsLog.plays[0], played: ttsLog.plays[0].el === el,
+};
+run.resolve({ reason: "finished", heard: ["an earlier reply"] });
+await tick();
+console.log(JSON.stringify({
+  before, during, after: voiceLoop.state, started: mic.started - before.started,
+}));
+""",
+        extra=_BUBBLE,
+    )
+    assert out["before"]["state"] == "listening"
+    assert out["during"] == {"state": "speaking", "stopped": 1, "sameRun": True, "played": True}
+    assert out["after"] == "listening" and out["started"] == 1
+
+
+def test_a_speaker_press_during_a_spoken_reply_does_not_reopen_the_mic_under_it() -> None:
+    """The press replaces the reply being read, which then reports
+    `cancelled`.  That end is not the end of what is playing now."""
+    out = _run(
+        _VOICE_ON
+        + """
+const el = bubble();
+composer.value = "hello";
+mic.opts.onTranscript("hello");
+_feedTtsStream("the reply. ");
+_endTtsStream();
+setBusy(false);                                 // the turn settled; the reply is still read
+const before = mic.started;
+const manual = _playReply(el, el.querySelector(".msg-tts-btn"));    // replaces it
+ttsLog.streams[0].resolve({ reason: "cancelled", heard: ["the"] });
+await tick();
+const mid = { state: voiceLoop.state, started: mic.started - before };
+manual.resolve({ reason: "finished", heard: ["an earlier reply"] });
+await tick();
+console.log(JSON.stringify({ mid, after: voiceLoop.state, started: mic.started - before }));
+""",
+        extra=_BUBBLE,
+    )
+    assert out["mid"] == {"state": "speaking", "started": 0}
+    assert out["after"] == "listening" and out["started"] == 1
+
+
+def test_a_speaker_press_that_only_stops_playback_starts_nothing() -> None:
+    """Pressing the playing button again stops it and starts no run; the
+    stopped run reports its own end."""
+    out = _run(
+        _VOICE_ON
+        + """
+const el = bubble();
+ttsPlayer.play = () => undefined;
+const run = _playReply(el, el.querySelector(".msg-tts-btn"));
+console.log(JSON.stringify({
+  run: run === undefined, mode: voiceModeOn, state: voiceLoop.state, stopped: mic.stopped,
+}));
+""",
+        extra=_BUBBLE,
+    )
+    assert out == {"run": True, "mode": True, "state": "listening", "stopped": 0}
+
+
+def test_a_speaker_press_outside_voice_mode_is_plain_playback() -> None:
+    out = _run(
+        """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+const el = bubble();
+const run = _playReply(el, el.querySelector(".msg-tts-btn"));
+run.resolve({ reason: "finished", heard: ["x"] });
+await tick();
+console.log(JSON.stringify({
+  played: ttsLog.plays.length, sameRun: run === ttsLog.plays[0], mode: voiceModeOn,
+  loop: voiceLoop === null, started: mic.started, stopped: mic.stopped,
+}));
+""",
+        extra=_BUBBLE,
+    )
+    assert out == {
+        "played": 1,
+        "sameRun": True,
+        "mode": False,
+        "loop": True,
+        "started": 0,
+        "stopped": 0,
+    }
+
+
+def test_a_speaker_press_whose_run_cannot_report_its_end_stands_voice_mode_down() -> None:
+    out = _run(
+        _VOICE_ON
+        + """
+const el = bubble();
+ttsPlayer.play = () => ({});                    // an older player: a run with no `done`
+_playReply(el, el.querySelector(".msg-tts-btn"));
+console.log(JSON.stringify({
+  mode: voiceModeOn, state: voiceLoop.state, shown: voiceBtn.style.display,
+}));
+""",
+        extra=_BUBBLE,
+    )
+    assert out == {"mode": False, "state": "off", "shown": "none"}
+
+
+def test_every_speaker_button_plays_through_the_voice_aware_path() -> None:
+    add = _body("  function _addTtsActions() {")
+    assert "_playReply" in add
+    assert "ttsPlayer.play(" not in add

@@ -520,3 +520,127 @@ console.log(JSON.stringify({ end: state() }));
 """
     )
     assert out["end"] == "listening"
+
+
+# ---------------------------------------------------------------------------
+# A speaker press inside the mode
+# ---------------------------------------------------------------------------
+
+
+def test_a_speaker_press_while_listening_closes_the_mic_until_it_ends() -> None:
+    """The loop did not start this playback, but an open mic would hear it and
+    the read-aloud would be sent as a turn."""
+    out = _run(
+        """
+loop.enable();
+const run = {};
+loop.onManualPlayback(run);
+const during = { state: state(), stops: calls.filter((c) => c === "stop").length };
+loop.onPlaybackDone({ reason: "finished", heard: ["an earlier reply"] }, run);
+console.log(JSON.stringify({ during, state: state(), calls }));
+"""
+    )
+    assert out["during"] == {"state": "speaking", "stops": 1}
+    assert out["state"] == "listening"
+    assert out["calls"] == [
+        ["status", "listening"],
+        "start",
+        "stop",
+        ["status", "speaking"],
+        ["status", "listening"],
+        "start",
+    ]
+
+
+def test_a_clip_in_flight_is_dropped_by_a_speaker_press() -> None:
+    out = _run(
+        """
+loop.enable();
+loop.onMicState("recording");
+loop.onMicState("transcribing");
+const run = {};
+loop.onManualPlayback(run);
+loop.onTranscript("the clip that was uploading");
+loop.onMicState("idle");                 // the abandoned upload settles
+const during = state();
+loop.onPlaybackDone({ reason: "cancelled", heard: [] }, run);   // pressed again to stop
+console.log(JSON.stringify({ during, state: state(), calls }));
+"""
+    )
+    assert out["during"] == "speaking"
+    assert out["state"] == "listening"
+    assert not [c for c in out["calls"] if isinstance(c, list) and c[0] == "send"]
+    assert out["calls"].count("stop") == 1
+
+
+def test_a_speaker_press_during_a_spoken_reply_takes_the_turn_over() -> None:
+    """The press replaces the reply being read.  The replaced run reports
+    `cancelled`, which must not reopen the mic under the new playback."""
+    out = _run(
+        """
+loop.enable();
+loop.onTranscript("hello");
+loop.onBusy(true);
+const reply = {}, manual = {};
+loop.onReplyStarted(reply);
+loop.onBusy(false);
+loop.onManualPlayback(manual);
+loop.onPlaybackDone({ reason: "cancelled", heard: ["the"] }, reply);
+const afterReplaced = { state: state(), starts: calls.filter((c) => c === "start").length };
+loop.onPlaybackDone({ reason: "finished", heard: ["an earlier reply"] }, manual);
+console.log(JSON.stringify({ afterReplaced, state: state(), starts: calls.filter((c) => c === "start").length }));
+"""
+    )
+    assert out["afterReplaced"] == {"state": "speaking", "starts": 1}
+    assert out["state"] == "listening"
+    assert out["starts"] == 2
+
+
+def test_a_speaker_press_while_thinking_is_waited_for_at_the_idle_edge() -> None:
+    """A turn that says nothing ends on the idle edge alone.  With a read-aloud
+    the user started still playing, that edge must not open the mic."""
+    out = _run(
+        """
+loop.enable();
+loop.onTranscript("hello");
+loop.onBusy(true);
+const manual = {};
+loop.onManualPlayback(manual);
+loop.onBusy(false);                      // a tool-only turn: no reply run
+const atIdle = { state: state(), starts: calls.filter((c) => c === "start").length };
+loop.onPlaybackDone({ reason: "finished", heard: ["x"] }, manual);
+console.log(JSON.stringify({ atIdle, state: state() }));
+"""
+    )
+    assert out["atIdle"] == {"state": "speaking", "starts": 1}
+    assert out["state"] == "listening"
+
+
+def test_the_turns_own_reply_takes_over_from_a_speaker_press() -> None:
+    out = _run(
+        """
+loop.enable();
+loop.onTranscript("hello");
+loop.onBusy(true);
+const manual = {}, reply = {};
+loop.onManualPlayback(manual);
+loop.onReplyStarted(reply);              // the reply starts and replaces the read-aloud
+loop.onPlaybackDone({ reason: "cancelled", heard: [] }, manual);
+loop.onBusy(false);
+const waiting = state();
+loop.onPlaybackDone({ reason: "finished", heard: ["hi"] }, reply);
+console.log(JSON.stringify({ waiting, state: state() }));
+"""
+    )
+    assert out["waiting"] == "speaking"
+    assert out["state"] == "listening"
+
+
+def test_a_speaker_press_with_the_mode_off_is_not_the_loops() -> None:
+    out = _run(
+        """
+loop.onManualPlayback({});
+console.log(JSON.stringify({ state: state(), calls }));
+"""
+    )
+    assert out == {"state": "off", "calls": []}

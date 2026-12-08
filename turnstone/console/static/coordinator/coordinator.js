@@ -5806,9 +5806,37 @@ function createCoordinatorPane(root, wsId, opts) {
   // (_refreshRetryButton, via finishAssistantStream) picks it up.
   function _addTtsActions() {
     if (!voiceRoles.tts) return;
-    addTtsActionsToFinished(messagesEl, currentAssistantEl, (el, btn) =>
-      ttsPlayer.play(el, btn),
-    );
+    addTtsActionsToFinished(messagesEl, currentAssistantEl, _playReply);
+  }
+
+  // Every speaker press goes through here.  Outside Voice mode it is plain
+  // playback.  Inside it the loop is told, because the press plays audio the
+  // loop did not start: with the mic open the detector would hear the
+  // read-aloud and send it as a turn, and a press during a spoken reply ends
+  // that reply, whose `cancelled` would reopen the mic under the new
+  // playback.  Registered, the playback is waited for like a reply's own
+  // speech.  A press that only stops what is playing starts no run, so there
+  // is nothing to register: the stopped run reports its own end.
+  function _playReply(el, btn) {
+    const run = ttsPlayer.play(el, btn);
+    if (!run || !voiceModeOn || !voiceLoop) return run;
+    if (!run.done || typeof run.done.then !== "function") {
+      // Audio may be starting with no way to hear its end: the same
+      // stand-down as a reply run without `done`.
+      _voiceNoDone();
+      return run;
+    }
+    voiceLoop.onManualPlayback(run);
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (voiceModeOn && voiceLoop) {
+        voiceLoop.onPlaybackDone(result || { reason: "finished", heard: [] }, run);
+      }
+    };
+    run.done.then(finish, () => finish({ reason: "cancelled", heard: [] }));
+    return run;
   }
 
   // The roles resolve after the first history paint, so the bubbles it built
