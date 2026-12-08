@@ -816,7 +816,7 @@ them.
 | Setting | Default | Range | Effect |
 |---------|---------|-------|--------|
 | `coordinator.voice_max_agents_per_turn` | `1` | 0–10 | Child agents one spoken turn may start. A further spawn call is refused with a note telling the model to ask you first. `0` stops voice sessions starting agents at all. |
-| `coordinator.voice_child_model` | `deepseek-flash-high` | any model alias; empty means the normal default | Model an agent starts on when the voice coordinator names none. |
+| `coordinator.voice_child_model` | empty | any model alias; empty means the normal default | Model an agent starts on when the voice coordinator names none. |
 
 The default cap is one because spoken asides are easy to mistake for
 requests: an agent-minded coordinator that researches first will act on "I
@@ -827,11 +827,12 @@ researcher and one engineer"); set it to `0` for a conversation-only session,
 such as while driving.
 
 `coordinator.voice_child_model` keeps a spoken spawn from waiting on a model
-that is not loaded. The default is a fast model suited to background work.
-Change it when your deployment uses a different alias or when that work should
-run on a stronger model; leave it empty to fall back to the normal default.
-An alias the registry does not know fails the spawn the same way it would for
-a text coordinator.
+that is not loaded. It is empty by default, so an agent starts on the normal
+default model, as it does for a text coordinator. Set it to a fast alias your
+deployment keeps loaded when background work should not wait on the default
+model, or to a stronger one when that work needs it. An alias the registry
+does not know fails the spawn the same way it would for a text coordinator, so
+name only an alias the deployment has.
 
 Edit both in Admin › Settings, section **Coordinator**. They are read when a
 spawn is prepared, so a saved change applies to the next spawn without
@@ -1038,9 +1039,26 @@ reopen. Barge-in — cutting the reply off by talking — is not part of this mo
 Use the Stop button to cut a reply short; the microphone reopens as soon as the
 turn settles.
 
-A transcript that arrives while a turn is already running is dropped rather
-than queued. The mic should not have been open at that moment, and replaying a
-stale clip later would send a turn you have moved past.
+The same holds for audio you start yourself. Pressing the speaker on an
+earlier reply while the mode is on closes the microphone for that read-aloud
+and reopens it when the read-aloud ends, or when you press the speaker again
+to stop it. Pressing a speaker while a reply is being read replaces that
+reply, and the microphone stays closed until the new read-aloud is over. A
+read-aloud already playing when you turn the mode on is waited for in the same
+way: the microphone opens when it ends.
+
+A clip that is still recording or being transcribed when the microphone
+closes is abandoned, not queued. That covers a typed turn starting, a speaker
+press, and turning the mode off. Its upload is stopped. Words it had already
+put in the composer are taken out again as long as you have not edited the
+composer since; once you have typed on after them they stay, because they can
+no longer be told from yours. Replaying a stale clip later would send a turn
+you have moved past.
+
+A spoken turn sends everything in the composer, not only the words of the
+clip. Text you typed before speaking goes out with the sentence, so you can
+type a path or a name and say the rest. Clear the composer first when the
+typed text is not meant for this turn.
 
 ### The button and the status line
 
@@ -1062,9 +1080,27 @@ The line is the only place the state is visible, and it is the answer to "why
 is the microphone not picking me up?" — it is closed on purpose until the turn
 is over.
 
+The mic button follows the same rule. With auto-stop off it is how a spoken
+turn ends, so it is live while the mode listens. It is disabled while the
+coordinator is thinking and while anything is read aloud, and comes back
+together with the microphone, so a press cannot record the reply.
+
 Pressing **Voice** again turns the mode off immediately. A recording in flight
 is discarded rather than transcribed, playback stops, and nothing else fires.
 Closing the pane does the same.
+
+### One session at a time
+
+Voice mode is on in one coordinator session per browser page. A session keeps
+running when you bring another one to the front, so a session left in the mode
+goes on listening and replying while you read a worker's pane; that is what
+hands-free is for. Two sessions listening at once would both record the same
+sentence and both send it, so turning the mode on in a second session turns it
+off in the first. The first session's status line then reads **Voice mode is
+now on in another session**, until you turn the mode on there again.
+
+Another browser tab or window is a page of its own and is not covered. The
+browser's recording mark on a tab is the sign that its microphone is open.
 
 ### The setting
 

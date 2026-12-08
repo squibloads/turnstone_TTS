@@ -65,6 +65,7 @@ _COORD_FNS = "\n".join(
     _fn(sig)
     for sig in (
         "  function _addTtsActions() {",
+        "  function _playReply(el, btn) {",
         "  function _applyVoiceRoles(roles) {",
         "  function finishAssistantStream() {",
         "  function _refreshRetryButton() {",
@@ -85,6 +86,9 @@ const mic = { setAvailable() {}, syncBusy() {}, destroy() {} };
 // the settle edge calls both, so both must exist.
 function _voiceRefresh() {}
 function _voiceSpeakAwaiting() {}
+let voiceModeOn = false;
+let voiceLoop = null;
+let ttsManualRun = null;
 """
 
 _HELPERS = r"""
@@ -255,12 +259,11 @@ console.log(JSON.stringify({ first, stopped, switched, paused: log.audios.map((x
 _DESTROY_STUBS = """
 const sync = { destroy() {} }, rootListeners = { abort() {} };
 function stopTurnActivity() {}
+function _voiceGiveBack() {}
 let tasksRefreshTimer = null, liveBadgeFlushTimer = null, pruneTimer = null,
   unmountTranscriptPresentation = null;
 const _childObserver = null, unregisterTranscriptScroller = () => {};
 const scrollFollow = { destroy() {} };
-let voiceModeOn = false;
-let voiceLoop = null;
 const voiceBtn = new El("button"), voiceStatusEl = new El("div");
 """
 
