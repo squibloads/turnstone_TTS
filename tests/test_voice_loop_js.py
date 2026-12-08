@@ -892,3 +892,183 @@ console.log(JSON.stringify(calls.filter((c) => c === "start" || c === "stop")));
 """
     )
     assert out == ["start", "stop"]
+
+
+# ---------------------------------------------------------------------------
+# Audio another session on the page plays
+# ---------------------------------------------------------------------------
+# It holds the mic shut without touching the turn: the loop keeps waiting on
+# its own reply, and the hold has its own edge to open the mic on.
+
+_STARTS = 'const starts = () => calls.filter((c) => c === "start").length;'
+
+
+def test_other_audio_while_listening_closes_the_mic_and_waits() -> None:
+    out = _run(
+        """
+loop.enable();
+const other = {};
+loop.onOtherPlayback(other);
+const during = { state: state(), held: loop.held };
+loop.onOtherPlaybackDone(other);
+console.log(JSON.stringify({ during, held: loop.held, calls }));
+"""
+    )
+    assert out["during"] == {"state": "listening", "held": True}
+    assert out["held"] is False
+    assert out["calls"] == [
+        ["status", "listening"],
+        "start",
+        "stop",
+        ["status", "waiting"],
+        ["status", "listening"],
+        "start",
+    ]
+
+
+def test_other_audio_does_not_take_the_turns_reply() -> None:
+    """The reply's run exists before its first clip.  A speaker pressed in
+    another session in that window was taken for the turn's speech; the reply
+    then stopped it, its end finished the turn, and the mic opened under the
+    reply."""
+    out = _run(
+        _STARTS
+        + """
+loop.enable();
+loop.onTranscript("a question");
+loop.onBusy(true);
+const reply = {}, other = {};
+loop.onReplyStarted(reply);                     // created; nothing spoken yet
+loop.onOtherPlayback(other);
+loop.onOtherPlaybackDone(other);                // the reply's first clip stopped it
+loop.onBusy(false);                             // the turn settles; the reply is still read
+const mid = { state: state(), starts: starts() };
+loop.onPlaybackDone({ reason: "finished", heard: ["the reply"] }, reply);
+console.log(JSON.stringify({ mid, state: state(), starts: starts() }));
+"""
+    )
+    assert out["mid"] == {"state": "speaking", "starts": 1}
+    assert out["state"] == "listening" and out["starts"] == 2
+
+
+def test_a_turn_that_ends_under_other_audio_waits_for_that_audio() -> None:
+    """The turn was stopped while another session's read-aloud played on.  The
+    mic was refused for that audio and nothing opened it afterwards."""
+    out = _run(
+        _STARTS
+        + """
+loop.enable();
+loop.onTranscript("a question");
+loop.onBusy(true);
+const reply = {}, other = {};
+loop.onOtherPlayback(other);
+loop.onReplyStarted(reply);
+loop.onPlaybackDone({ reason: "cancelled", heard: [] }, reply);
+loop.onBusy(false);
+const mid = { state: state(), held: loop.held, starts: starts(), status: calls[calls.length - 1] };
+loop.onOtherPlaybackDone(other);
+console.log(JSON.stringify({ mid, starts: starts(), status: calls[calls.length - 2] }));
+"""
+    )
+    assert out["mid"] == {
+        "state": "listening",
+        "held": True,
+        "starts": 1,
+        "status": ["status", "waiting"],
+    }
+    assert out["starts"] == 2 and out["status"] == ["status", "listening"]
+
+
+def test_other_audio_that_was_replaced_ends_late_without_opening_the_mic() -> None:
+    out = _run(
+        _STARTS
+        + """
+loop.enable();
+const first = {}, second = {};
+loop.onOtherPlayback(first);
+loop.onOtherPlayback(second);
+loop.onOtherPlaybackDone(first);                // replaced; it reports its end late
+const mid = { held: loop.held, starts: starts() };
+loop.onOtherPlaybackDone(second);
+console.log(JSON.stringify({ mid, held: loop.held, starts: starts(),
+  stops: calls.filter((c) => c === "stop").length }));
+"""
+    )
+    assert out["mid"] == {"held": True, "starts": 1}
+    assert out["held"] is False and out["starts"] == 2
+    # The mic was open once, so it was closed once.
+    assert out["stops"] == 1
+
+
+def test_an_idle_edge_does_not_open_the_mic_under_other_audio() -> None:
+    out = _run(
+        _STARTS
+        + """
+loop.enable();
+const other = {};
+loop.onOtherPlayback(other);
+loop.onBusy(false);
+const idle = starts();
+loop.onOtherPlaybackDone(other);
+console.log(JSON.stringify({ idle, after: starts() }));
+"""
+    )
+    assert out == {"idle": 1, "after": 2}
+
+
+def test_a_transcript_that_arrives_under_other_audio_is_dropped() -> None:
+    """The mic is shut, so this can only be the clip that was abandoned when
+    the audio started."""
+    out = _run(
+        """
+loop.enable();
+loop.onOtherPlayback({});
+loop.onTranscript("heard before the press");
+console.log(JSON.stringify({ state: state(), sent: calls.filter((c) => Array.isArray(c) && c[0] === "send") }));
+"""
+    )
+    assert out == {"state": "listening", "sent": []}
+
+
+def test_the_mic_closing_for_other_audio_does_not_reopen_it() -> None:
+    """The stopped recording reports idle with nothing uploaded, which is the
+    edge that restarts an empty clip."""
+    out = _run(
+        _STARTS
+        + """
+loop.enable();
+loop.onMicState("recording");
+const other = {};
+loop.onOtherPlayback(other);
+loop.onMicState("idle");
+const held = starts();
+loop.onOtherPlaybackDone(other);
+const opened = starts();
+loop.onMicState("recording");
+loop.onMicState("idle");                        // and an empty clip is restarted as before
+console.log(JSON.stringify({ held, opened, restarted: starts() }));
+"""
+    )
+    assert out == {"held": 1, "opened": 2, "restarted": 3}
+
+
+def test_turning_the_mode_off_forgets_other_audio() -> None:
+    out = _run(
+        _STARTS
+        + """
+const early = {};
+loop.onOtherPlayback(early);                    // before the mode is on: not the loop's concern
+loop.enable();
+const first = { held: loop.held, starts: starts() };
+const other = {};
+loop.onOtherPlayback(other);
+loop.disable();
+loop.enable();
+const again = { held: loop.held, starts: starts() };
+loop.onOtherPlaybackDone(other);                // the old run ends late
+console.log(JSON.stringify({ first, again, starts: starts() }));
+"""
+    )
+    assert out["first"] == {"held": False, "starts": 1}
+    assert out["again"] == {"held": False, "starts": 2}
+    assert out["starts"] == 2
