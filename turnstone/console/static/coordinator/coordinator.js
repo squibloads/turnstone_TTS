@@ -605,6 +605,9 @@ function createCoordinatorPane(root, wsId, opts) {
     // The same condition under which the press is the switch's, so the
     // recording timer does not write "activate to stop" over the mute label.
     ownsLabel: () => voiceModeOn && voiceAutoStop,
+    // And the switch has to work at any moment, most of all while a turn runs
+    // or a clip is on its way, so the mic leaves it enabled then.
+    keepPressable: () => voiceModeOn && voiceAutoStop,
   });
   // The Voice button joins the mic in the composer action row; the status
   // line sits under the row.  Built once and reused for the pane's lifetime.
@@ -2702,15 +2705,10 @@ function createCoordinatorPane(root, wsId, opts) {
     busy = next;
     reconcileSendBlock();
     if (edge && !next) queue.onIdleEdge();
-    // The mic produces composer input the user can only send when idle.
+    // The mic produces composer input the user can only send when idle.  In
+    // voice mode with auto-stop the button is the mute switch instead, and the
+    // mic keeps it pressable (keepPressable above).
     mic.syncBusy();
-    // In voice mode the button is the mute switch, which matters most while
-    // a turn runs, so it stays pressable (the press never records then).  A
-    // microphone the browser blocked is not a switch: its button stays
-    // disabled, with the guidance the mic controller put on it.
-    if (voiceModeOn && voiceAutoStop && mic.button && !mic.isDenied()) {
-      mic.button.disabled = false;
-    }
     // Voice mode follows the turn: a busy edge closes the mic (half-duplex)
     // and a quiet edge is one of the two conditions for listening again.
     if (voiceLoop) voiceLoop.onBusy(next);

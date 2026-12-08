@@ -181,6 +181,12 @@ export function loadVad() {
 //              itself (hands-free voice mode's mic switch).  The recording
 //              timer then leaves the tooltip alone: its "activate to stop"
 //              would describe a press that the pane has claimed.
+//   keepPressable  optional () => boolean; true while the button is the pane's
+//              own switch (onToggle claims every press).  The button is then
+//              left enabled through a busy pane and through an upload, when
+//              it would otherwise be disabled: a switch that goes dead while
+//              a clip is transcribed cannot mute the session at the moment
+//              the user turns away.  A blocked microphone stays disabled.
 //   loadVad    optional detector loader (tests / a pane with its own source);
 //              resolves to { watch(stream, onProbability) -> { stop() } } or
 //              null.  Defaults to the vendored build.
@@ -196,6 +202,8 @@ export function createMicController(opts) {
   const composer = opts.composer;
   const announce = opts.announce || _announceMic;
   const isBusy = opts.isBusy || (() => false);
+  const pressable = () =>
+    typeof opts.keepPressable === "function" && opts.keepPressable() === true;
   const baseOf = () =>
     typeof opts.base === "function" ? opts.base() : opts.base || "";
   const wsIdOf = () =>
@@ -407,13 +415,13 @@ export function createMicController(opts) {
     const fd = new FormData();
     fd.append("audio", blob, "speech." + ext);
     if (btn) {
-      btn.disabled = true;
+      btn.disabled = !pressable();
       btn.classList.add("is-busy");
     }
     announce("Transcribing…");
     const resetMic = () => {
       if (btn && !denied) {
-        btn.disabled = !!isBusy();
+        btn.disabled = !!isBusy() && !pressable();
         btn.classList.remove("is-busy");
       }
     };
@@ -675,8 +683,8 @@ export function createMicController(opts) {
       if (!btn || denied) return;
       if (isBusy()) {
         stop(true); // abandon any in-flight recording
-        btn.disabled = true;
-      } else if (!btn.classList.contains("is-busy")) {
+        btn.disabled = !pressable();
+      } else if (!btn.classList.contains("is-busy") || pressable()) {
         btn.disabled = false;
       }
     },

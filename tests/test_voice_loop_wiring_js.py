@@ -938,17 +938,62 @@ console.log(JSON.stringify({ claimed: mic.opts.onToggle() }));
 
 
 def test_the_mute_switch_stays_usable_while_a_turn_runs() -> None:
+    """The mic controller disables its button for a busy pane and for an
+    upload unless the pane says the button is its switch (keepPressable)."""
+    probe = """
+setBusy(true);
+const turn = mic.opts.keepPressable();
+setBusy(false);
+mic.opts.onState("recording");
+mic.opts.onState("transcribing");
+const clip = mic.opts.keepPressable();
+voiceBtn.click();                       // voice mode off
+console.log(JSON.stringify({ turn, clip, off: mic.opts.keepPressable() }));
+"""
+    assert _run(_voice_on() + probe) == {"turn": True, "clip": True, "off": False}
+    # Without auto-stop the press ends the spoken turn: an ordinary mic button.
+    assert _run("autoStop = false;\n" + _voice_on() + probe) == {
+        "turn": False,
+        "clip": False,
+        "off": False,
+    }
+
+
+def test_the_pane_leaves_the_mic_buttons_disabled_state_to_the_mic() -> None:
+    """One owner: the pane used to re-enable the button after syncBusy, which
+    a later sync (every status change makes one) undid."""
     out = _run(
         _voice_on()
         + """
-mic.button.disabled = false;
-mic.syncBusy = function () { this.button.disabled = busy; };
+mic.button.disabled = true;
 setBusy(true);
-const during = mic.button.disabled;
-console.log(JSON.stringify({ during }));
+setBusy(false);
+console.log(JSON.stringify({ disabled: mic.button.disabled }));
 """
     )
-    assert out["during"] is False
+    assert out == {"disabled": True}
+
+
+def test_muting_while_a_clip_is_transcribed_throws_the_clip_away() -> None:
+    """The clip was delivered after an unmute and sent as a turn."""
+    out = _run(
+        _voice_on()
+        + """
+mic.opts.onState("recording");
+mic.opts.onState("transcribing");
+const before = { cancelled: mic.cancelled, started: mic.started };
+mic.opts.onToggle();                    // mute: the clip is abandoned
+const muted = { cancelled: mic.cancelled - before.cancelled, status: voiceStatusEl.attrs["data-state"] };
+mic.opts.onState("idle");               // the abandoned upload settles
+mic.opts.onToggle();                    // unmute
+console.log(JSON.stringify({ muted, reopened: mic.started - before.started,
+  state: voiceLoop.state, sent: sent.length }));
+"""
+    )
+    assert out["muted"] == {"cancelled": 1, "status": "muted"}
+    assert out["reopened"] == 1
+    assert out["state"] == "listening"
+    assert out["sent"] == 0
 
 
 def test_turning_voice_mode_off_clears_the_mute_paint() -> None:

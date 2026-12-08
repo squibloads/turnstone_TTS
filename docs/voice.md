@@ -1022,7 +1022,9 @@ the room while you wait, without the session taking it as your next turn.
 Press the mic button again to start listening.
 
 The switch works while the coordinator is thinking or speaking too: muting
-then only stops the mic from reopening when the turn ends. Turning voice mode
+then only stops the mic from reopening when the turn ends. It also works while
+a clip is being transcribed: muting then throws that clip away, so it is not
+sent when you unmute. Turning voice mode
 off clears it, so the next session starts listening. With auto-stop off the
 mic button keeps its dictation job (it is how a spoken turn ends), so there
 is no mute switch.
@@ -1083,7 +1085,9 @@ is over.
 The mic button follows the same rule. With auto-stop off it is how a spoken
 turn ends, so it is live while the mode listens. It is disabled while the
 coordinator is thinking and while anything is read aloud, and comes back
-together with the microphone, so a press cannot record the reply.
+together with the microphone, so a press cannot record the reply. With
+auto-stop on it is the [mic switch](#turning-the-mic-off-without-leaving-voice-mode)
+instead, and stays live the whole time the mode is on.
 
 Pressing **Voice** again turns the mode off immediately. A recording in flight
 is discarded rather than transcribed, playback stops, and nothing else fires.
