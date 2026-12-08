@@ -16,8 +16,8 @@ It is not an official Turnstone project, and the Turnstone maintainers have not 
 This page is only a guide. **The code is not in the file list above**; it lives on its own branch.
 
 - **[Browse the code](https://github.com/squibloads/turnstone_TTS/tree/feat/voice-safety)** (the `feat/voice-safety` branch, which contains everything)
-- **[See only what this fork changes](https://github.com/squibloads/turnstone_TTS/compare/e950910a...feat/voice-safety)** compared with stock Turnstone
-- **[Download it as a zip](https://github.com/squibloads/turnstone_TTS/archive/refs/tags/voice-2026-12-08.zip)** (the `voice-2026-12-08` snapshot)
+- **[See only what this fork changes](https://github.com/squibloads/turnstone_TTS/compare/a937935d...feat/voice-safety)** compared with stock Turnstone
+- **[Download it as a zip](https://github.com/squibloads/turnstone_TTS/archive/refs/tags/voice-2026-12-08.2.zip)** (the `voice-2026-12-08.2` snapshot)
 - **[Read the voice documentation](https://github.com/squibloads/turnstone_TTS/blob/feat/voice-safety/docs/voice.md)**
 
 Good places to start reading:
@@ -39,7 +39,7 @@ Good places to start reading:
 
 ## Try it
 
-The branch `feat/voice-safety` holds everything. It is upstream `main` as of 2026-12-05 (commit `e950910a`, v1.9.4 plus 32 commits) with the voice work on top. The tag `voice-2026-12-08` is a fixed copy of it.
+The branch `feat/voice-safety` holds everything. It is upstream `main` as of 2026-12-08 (commit `a937935d`, v1.9.4 plus 38 commits) with the voice work on top. The tag `voice-2026-12-08.2` is a fixed copy of it.
 
 ```bash
 git clone --branch feat/voice-safety https://github.com/squibloads/turnstone_TTS
