@@ -584,7 +584,7 @@ Delegate general-purpose tasks to autonomous sub-agents.
 
 | Parameter  | Type   | Required | Description |
 |------------|--------|----------|-------------|
-| `children` | array  | yes      | Up to 10 child specs. Each takes spawn_workstream's arguments except `project`. An empty `initial_message` creates an idle child that waits for send_to_workstream. |
+| `children` | array  | yes      | Up to 10 child specs. Each takes spawn_workstream's arguments except `project` and `user_requested_count` (set that one beside `children`). An empty `initial_message` creates an idle child that waits for send_to_workstream. |
 
 - **What it does**: Create up to 10 child workstreams in one call. The children
   are created concurrently, so their creation order can differ from the input

@@ -26107,10 +26107,10 @@ class ChatSession:
         Reading the body must happen in the turn the user agreed to hear it,
         so the body comes back as a tool result and the model speaks a
         short version.  The tool is only ever offered to a voice
-        coordinator; the kind/persona check here is belt-and-braces for a
-        resumed transcript whose tool list was built by an older build, and
-        it keeps a stray call from a text coordinator from reading a voice
-        user's reports.
+        coordinator, and dispatch refuses a call its request did not offer;
+        the kind/persona check here is belt-and-braces, so this preparer
+        alone also keeps a text coordinator from reading a voice user's
+        reports.
 
         No coordinator-client lookup: reports are storage rows in this
         process, like ``tasks(list)``.
