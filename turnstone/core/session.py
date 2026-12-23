@@ -20028,7 +20028,22 @@ class ChatSession:
         error it always has. A tool that only needs loading is logged and raises a notice, not
         an error, saying that the model was told to load it first: the model reached for a tool
         it may have, one step early. These lookups word the refusal and decide nothing.
+
+        A voice session answers a call to ``wait_for_workstream`` in its own words. It is never
+        offered the wait, but a skill or an older transcript can still name it, and a model told
+        only that the tool is not available may poll the agent while the user waits to hear an
+        answer. The page gets no separate error line for it; the call's own row still shows as
+        refused.
         """
+        if func_name == "wait_for_workstream" and self._voice_spawn_guard_active():
+            log.info("tool_dispatch.not_offered", tool=func_name, ws_id=self._ws_id)
+            return self._refused_tool_item(
+                call_id,
+                func_name,
+                "not available in a voice session",
+                f"Tool '{func_name}' is not available in a voice session. A finished agent's "
+                "report is offered on the user's next turn; answer the user now.",
+            )
         if self._tool_search_can_load(func_name, offer):
             log.info("tool_dispatch.not_loaded", tool=func_name, ws_id=self._ws_id)
             self.ui.on_info(

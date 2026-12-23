@@ -538,10 +538,13 @@ def test_voice_wait_call_is_refused_before_it_blocks(storage: Any) -> None:
     A voice turn that parks in ``wait_for_workstream`` is the exact failure
     this slice exists to remove.  A voice request never offers the tool, so
     dispatch refuses the call before a preparer sees it - the client is never
-    asked to block.
+    asked to block.  The refusal says what to do instead: told only that the
+    tool is not available, the model may poll the agent while the user waits.
+    The user did nothing wrong, so their page gets no separate error line.
     """
     session = _voice_session()
     session._coord_client = MagicMock()
+    session.ui = MagicMock()
     item = prepare_call(
         session,
         {
@@ -553,10 +556,24 @@ def test_voice_wait_call_is_refused_before_it_blocks(storage: Any) -> None:
             },
         },
     )
-    assert "error" in item
-    assert "is not available now" in item["error"]
+    assert "not available in a voice session" in item["error"]
+    assert "answer the user now" in item["error"]
     assert "execute" not in item
     session._coord_client.wait_for_workstream.assert_not_called()
+    session.ui.on_error.assert_not_called()
+
+
+def test_other_calls_voice_did_not_offer_keep_the_general_refusal(storage: Any) -> None:
+    """Only the wait has a voice answer; every other stray call reads and reports as usual."""
+    session = _voice_session()
+    session.ui = MagicMock()
+    item = prepare_call(
+        session,
+        {"id": "call-b", "type": "function", "function": {"name": "bash", "arguments": "{}"}},
+    )
+    assert "is not available now" in item["error"]
+    assert "voice session" not in item["error"]
+    session.ui.on_error.assert_called_once()
 
 
 def test_a_text_coordinator_can_still_prepare_the_wait(storage: Any) -> None:
