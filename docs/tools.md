@@ -89,6 +89,10 @@ model.
   naming the call. The one exception is a tool that the request's own tool
   search can load: the model is told to load it first, and the operator is
   shown a notice saying so instead of an error.
+  A [voice session](voice.md#agent-reports) answers a call to
+  `wait_for_workstream` in its own words and shows no separate error line: the
+  model is told to answer the user now, because the agent's report comes with
+  their next turn.
   The rule holds for a built-in tool the session's kind does not send, one a
   persona hides, one left out for lack of a backend, an MCP tool that tool
   search has not loaded, and a task agent's call for another task agent. A

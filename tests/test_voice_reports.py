@@ -407,15 +407,18 @@ class TestCapture:
 # ---------------------------------------------------------------------------
 
 
-def _voice_session(*, ws_id: str = _COORD, registered: bool = False) -> Any:
+def _voice_session(
+    *, ws_id: str = _COORD, registered: bool = False, tools: frozenset[str] | None = None
+) -> Any:
     """*registered* gives the session a durable workstream row, which a test
-    needs before it can read back what the session stored."""
+    needs before it can read back what the session stored.  *tools* is the
+    persona's fixed tool list; the seeded voice persona has none."""
     kwargs: dict[str, Any] = dict(
         ws_id=ws_id,
         user_id="u1",
         kind=WorkstreamKind.COORDINATOR,
         persona_snapshot=PersonaSnapshot(
-            name="voice", prompt="", tools=None, mcp=True, memory=True
+            name="voice", prompt="", tools=tools, mcp=True, memory=True
         ),
     )
     session = (make_registered_session if registered else make_session)(**kwargs)
@@ -630,10 +633,13 @@ def test_voice_wait_call_is_refused_before_it_blocks(storage: Any) -> None:
     A voice turn that parks in ``wait_for_workstream`` is the exact failure
     this slice exists to remove.  A voice request never offers the tool, so
     dispatch refuses the call before a preparer sees it - the client is never
-    asked to block.
+    asked to block.  The refusal says what to do instead: told only that the
+    tool is not available, the model may poll the agent while the user waits.
+    The user did nothing wrong, so their page gets no separate error line.
     """
     session = _voice_session()
     session._coord_client = MagicMock()
+    session.ui = MagicMock()
     item = prepare_call(
         session,
         {
@@ -645,10 +651,24 @@ def test_voice_wait_call_is_refused_before_it_blocks(storage: Any) -> None:
             },
         },
     )
-    assert "error" in item
-    assert "is not available now" in item["error"]
+    assert "not available in a voice session" in item["error"]
+    assert "answer the user now" in item["error"]
     assert "execute" not in item
     session._coord_client.wait_for_workstream.assert_not_called()
+    session.ui.on_error.assert_not_called()
+
+
+def test_other_calls_voice_did_not_offer_keep_the_general_refusal(storage: Any) -> None:
+    """Only the wait has a voice answer; every other stray call reads and reports as usual."""
+    session = _voice_session()
+    session.ui = MagicMock()
+    item = prepare_call(
+        session,
+        {"id": "call-b", "type": "function", "function": {"name": "bash", "arguments": "{}"}},
+    )
+    assert "is not available now" in item["error"]
+    assert "voice session" not in item["error"]
+    session.ui.on_error.assert_called_once()
 
 
 def test_a_text_coordinator_can_still_prepare_the_wait(storage: Any) -> None:
@@ -714,6 +734,39 @@ class TestVoiceReportTool:
             storage.list_voice_reports(_COORD, ("dismissed",))[0]["report_id"]
             == (report["report_id"])
         )
+
+    def test_a_fixed_tool_list_keeps_the_report_tool(self, storage: Any) -> None:
+        """The report note tells the model to call ``voice_report``.
+
+        A persona can allow a fixed list of tools, and its editor does not
+        offer this one as a choice.  Dispatch refuses a tool the request did
+        not send, so a report could then be offered but never read or
+        dismissed, and the note would come back on every turn.
+        """
+        report = _report(storage, body="The market grew 12%.")
+        picked = frozenset({"spawn_workstream"})
+        session = _voice_session(tools=picked)
+        assert _names(session._get_active_tools()) == {"spawn_workstream", "voice_report"}
+
+        _user_turn(session)
+        assert "voice_report(" in _notes(session)[-1]
+        item = self._prepared(session, "read", report["report_id"])
+        _call_id, output = item["execute"](item)
+        assert json.loads(output)["body"] == "The market grew 12%."
+
+        # A persona set to no tools sends none, and starts no agents to report.
+        assert _voice_session(tools=frozenset())._get_active_tools() == []
+
+        # The list stays exact for everyone else.
+        text = make_session(
+            ws_id=_COORD,
+            user_id="u1",
+            kind=WorkstreamKind.COORDINATOR,
+            persona_snapshot=PersonaSnapshot(
+                name="executive", prompt="", tools=picked, mcp=True, memory=True
+            ),
+        )
+        assert _names(text._get_active_tools()) == picked
 
     def test_an_unknown_report_is_refused(self, storage: Any) -> None:
         session = _voice_session()
