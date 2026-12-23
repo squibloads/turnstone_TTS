@@ -1,10 +1,10 @@
 # Voice for Turnstone (a personal fork)
 
-This is a personal fork of [turnstonelabs/turnstone](https://github.com/turnstonelabs/turnstone) that adds voice to the browser UI:
+[Turnstone](https://github.com/turnstonelabs/turnstone) is a self-hosted system for running AI agents that use tools, with a browser UI. It already has basic voice in ordinary ("interactive") sessions: a microphone button for dictation and a play button on replies. This is a personal fork that extends that, and brings voice to "coordinator" sessions, where one agent hands work to others:
 
 - **Read-aloud.** A speaker button on every reply. Text is cleaned up for speech first (units, numbers, code, Markdown), and long replies start playing in segments.
 - **Dictation.** A microphone button on the composer, with optional auto-stop when you go quiet.
-- **Voice mode.** A hands-free loop on the coordinator: listen, reply, speak, listen again. It has its own persona, short spoken replies, and spoken reports when background agents finish.
+- **Voice mode.** A hands-free loop on the coordinator: listen, reply, speak, listen again. A voice session has its own persona with short spoken replies, and it offers you the results of finished background agents: the next time you speak, or on its own if you turn that on.
 - **A Voice admin page.** Voices, speaking styles, playback speed, per-model pacing, text-cleanup rules and a pronunciation dictionary.
 
 It is not an official Turnstone project, and the Turnstone maintainers have not reviewed most of it.
@@ -41,6 +41,14 @@ Good places to start reading:
 
 The branch `feat/voice-safety` holds everything. It is upstream `main` as of 2026-12-23 (commit `3f3adc8c`, v1.9.5 plus 10 commits) with the voice work on top. The tag `voice-2026-12-23` is a fixed copy of it.
 
+**If you already run Turnstone from a clone on the same machine, read this first.** Both copies use the same Compose project name (`turnstone`), the same image name (`turnstone:local`) and the same ports, so the commands below would replace your image and take over your containers and database. To keep the two apart:
+
+1. Stop your own stack: `docker compose stop` in your clone.
+2. After cloning this fork, replace `turnstone:local` with `turnstone:voice` everywhere in its `compose.yaml`.
+3. In the commands below, write `docker compose -p turnstone-voice` instead of `docker compose`.
+
+This copy then has its own image and its own, empty database. To go back, stop it and start your own stack again. Do not point it at a database you want to keep: this branch adds its own migrations, and a database it has touched will not go back to stock Turnstone cleanly.
+
 ```bash
 git clone --branch feat/voice-safety https://github.com/squibloads/turnstone_TTS
 cd turnstone_TTS
@@ -50,16 +58,14 @@ docker compose up
 
 This is the same local stack as upstream's Docker quickstart, built from this branch: PostgreSQL, the console and ten server nodes. Building the image first, as a separate step, avoids a failure on some Docker versions where every service tries to build the same image at once.
 
-Open https://localhost:8443 and create the first account when prompted; the first user gets full admin access.
-
-**If you already run Turnstone from a clone on the same machine, stop here.** This stack uses the same Compose project name (`turnstone`) and ports, so it would take over your existing containers and database. Give it its own project name and port, for example `CONSOLE_HTTPS_PORT=18443 docker compose -p turnstone-voice up`, and do not point it at a database you want to keep: this branch adds its own migrations, and a database it has touched will not go back to stock Turnstone cleanly.
+Open https://localhost:8443. The browser warns about the certificate, because the stack makes its own; accept it for this address. Create the first account when prompted; the first user gets full admin access.
 
 Then turn voice on:
 
-1. **Models.** Add your chat model as usual. Add one model for speech synthesis (for example OpenAI `gpt-4o-mini-tts`, or a local Kokoro or vLLM-Omni endpoint) and one for transcription (a Whisper-style model).
+1. **Models.** Add your chat model as usual. Add one model for speech synthesis (for example OpenAI `gpt-4o-mini-tts`, or a local Kokoro or vLLM-Omni endpoint) and one for transcription (a Whisper-style model). If a model's name does not show what it does (`kokoro`, for example), tick **Speech (TTS)** or **Transcription (STT)** among its capabilities, or the next step will not offer it.
 2. **Models → Roles.** Set the text-to-speech role and the speech-to-text role to those two models. Each feature stays hidden until its role is set.
-3. **Admin → Voice.** Set the voice name your speech model expects. Everything else has a working default.
-4. **Use it.** The speaker button reads a reply. The microphone button dictates. On the coordinator, the Voice button starts a hands-free session.
+3. **Admin → Voice.** Set the voice name your speech model expects. For hands-free use, also turn on **Stop dictation automatically when you stop talking**: without it, a spoken turn ends only when you press the microphone button. Then reload the page. The other settings have working defaults.
+4. **Use it.** The speaker button reads a reply. The microphone button dictates. For a hands-free session, choose **Voice** when you start a new session. In a coordinator session that is already open, the **Voice** button turns on the hands-free loop, but without the voice persona and its agent reports.
 
 `docs/voice.md` on the branch documents every setting.
 
@@ -69,8 +75,8 @@ The work is a stack of 16 branches. Each one is built on the one above it in thi
 
 | Branch | Adds | Own diff |
 |---|---|---|
-| `feat/tts-speakable-text` | Text clean-up before speech: units, numbers, symbols, code, Markdown | +806 / 7 files |
-| `feat/tts-segmented-playback` | Long replies read in segments that start sooner; diagrams and media skipped | +1,702 / 5 |
+| `feat/tts-speakable-text` | Text clean-up before speech: units, numbers, dates, versions, symbols, abbreviations, custom pronunciations | +806 / 7 files |
+| `feat/tts-segmented-playback` | Long replies read in segments that start sooner; code blocks and diagrams become a short spoken marker, images and media are skipped | +1,702 / 5 |
 | `feat/tts-every-message` | A read-aloud button on every finished reply | +344 / 7 |
 | `feat/tts-coordinator` | Shared player module; read-aloud in coordinator sessions | +2,207 / 19 |
 | `feat/stt-coordinator` | Shared microphone module; dictation in the coordinator composer | +2,377 / 16 |
@@ -88,13 +94,13 @@ The work is a stack of 16 branches. Each one is built on the one above it in thi
 
 ## Checks
 
-Every branch passes upstream's lint, type check and test suite, and the top branch also passes on PostgreSQL 17. `Fork CI` (`.github/workflows/fork-ci.yml` on this branch) runs those jobs by hand:
+Every branch passes upstream's lint, type check and test suite (Python 3.14, Node 26), and the top branch also passes on PostgreSQL 17. `Fork CI` (`.github/workflows/fork-ci.yml` on this branch) runs those jobs by hand:
 
 ```
 gh workflow run fork-ci.yml -f branches="feat/voice-loop feat/voice-safety"
 ```
 
-Tests that already fail on the upstream commit underneath are listed in `.github/fork-ci/known-failures.txt` and left out, so a red job means this fork.
+Tests that always fail on the upstream commit underneath would be listed in `.github/fork-ci/known-failures.txt` and left out; right now there are none. A red job therefore usually means this fork, but a few of upstream's own tests fail now and then on a busy machine, so run it again before you conclude anything.
 
 ## Taking pieces from here
 
@@ -104,4 +110,4 @@ Please do not report problems with this code to upstream Turnstone: it is not th
 
 ## License
 
-Same as upstream: Apache License 2.0. The `LICENSE` file is on every code branch.
+Same as upstream: Apache License 2.0. The `LICENSE` file is on every code branch. From `feat/voice-reports` up, the code also contains a third-party speech detector (Silero VAD, with vad-web and onnxruntime-web); its licenses are in `THIRD-PARTY-NOTICES`.

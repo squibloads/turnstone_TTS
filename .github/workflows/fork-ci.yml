@@ -2,9 +2,10 @@ name: Fork CI
 
 # Upstream's CI jobs (lint, type check, tests on SQLite and PostgreSQL), run
 # against the voice branches of this fork.  Upstream's own ci.yml is on every
-# code branch but only triggers for main and stable/*, which this fork does
-# not have.  This file lives on fork-guide so the code branches carry nothing
-# upstream does not have.
+# code branch but does not run for them: it triggers for main and stable/*,
+# which this fork does not have, and for tags that start with "v" (so also for
+# this fork's voice-* tags).  This file lives on fork-guide so the code
+# branches carry nothing upstream does not have.
 #
 # Start it by hand:  gh workflow run fork-ci.yml -f branches="feat/voice-loop"
 # With no branches given it checks every branch in .github/fork-ci/branches.txt.
