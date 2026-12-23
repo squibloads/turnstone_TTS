@@ -220,12 +220,12 @@ def test_voice_unbacked_flag_is_told_how_a_count_has_to_be_said(
     coord.spawn.return_value = _spawn_result()
     _append_user_turn(sess, "go ahead")
 
-    first = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "one"}))
+    first = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "one"}))
     assert "error" not in first
     sess._exec_spawn_workstream(first)
 
-    second = sess._prepare_tool(
-        _tc("spawn_workstream", {"initial_message": "two", "user_requested_count": True})
+    second = prepare_call(
+        sess, _tc("spawn_workstream", {"initial_message": "two", "user_requested_count": True})
     )
     assert "error" in second
     assert "has already started 1" in second["error"]
@@ -237,7 +237,7 @@ def test_voice_unbacked_flag_is_told_how_a_count_has_to_be_said(
     assert coord.spawn.call_count == 1
 
     _append_user_turn(sess, "yes")
-    third = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "two"}, "call-3"))
+    third = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "two"}, "call-3"))
     assert "error" not in third
 
 
@@ -748,7 +748,7 @@ def test_voice_four_agent_batch_without_the_flag_is_refused(monkeypatch):
     assert "with the word agents" not in batch["error"]
     assert coord.spawn.call_count == 0
 
-    retry = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), "call-2"))
+    retry = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True), "call-2"))
     assert "error" not in retry
 
 
@@ -759,7 +759,7 @@ def test_voice_spawn_four_agents_batch_is_allowed(monkeypatch: pytest.MonkeyPatc
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
     _append_user_turn(sess, "spawn four agents")
 
-    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+    batch = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True)))
 
     assert "error" not in batch
     sess._exec_spawn_batch(batch)
@@ -776,12 +776,13 @@ def test_voice_one_agent_request_caps_every_spawn_in_the_turn(
     _append_user_turn(sess, "one agent is enough for that")
 
     for idx in range(4):
-        item = sess._prepare_tool(
+        item = prepare_call(
+            sess,
             _tc(
                 "spawn_workstream",
                 {"initial_message": f"task {idx}", "user_requested_count": True},
                 f"call-{idx}",
-            )
+            ),
         )
         if idx == 0:
             assert "error" not in item
@@ -799,7 +800,7 @@ def test_voice_four_kids_each_is_not_a_request(monkeypatch: pytest.MonkeyPatch) 
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     _append_user_turn(sess, "my four kids, each one wants a snack")
 
-    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+    batch = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True)))
 
     assert "error" in batch
     assert "at most 1 agent" in batch["error"]
@@ -815,13 +816,13 @@ def test_voice_three_agents_with_a_five_minute_budget_is_three(
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
     _append_user_turn(sess, "use three agents each with five minute budget")
 
-    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(3, requested=True)))
+    batch = prepare_call(sess, _tc("spawn_batch", _batch_args(3, requested=True)))
     assert "error" not in batch
     sess._exec_spawn_batch(batch)
     assert coord.spawn.call_count == 3
 
-    denied = sess._prepare_tool(
-        _tc("spawn_workstream", {"initial_message": "another", "user_requested_count": True})
+    denied = prepare_call(
+        sess, _tc("spawn_workstream", {"initial_message": "another", "user_requested_count": True})
     )
     assert "error" in denied
     assert "at most 3 agents" in denied["error"]
@@ -1034,7 +1035,7 @@ def test_voice_flag_count_below_the_batch_size_is_refused(monkeypatch):
     assert '"4 agents"' in batch["error"]
     assert coord.spawn.call_count == 0
 
-    two = sess._prepare_tool(_tc("spawn_batch", _batch_args(2, requested=True), "call-2"))
+    two = prepare_call(sess, _tc("spawn_batch", _batch_args(2, requested=True), "call-2"))
     assert "error" not in two
 
 
@@ -1107,13 +1108,13 @@ def test_voice_non_numeric_requested_ceiling_falls_back_to_the_default(
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
     _append_user_turn(sess, "spawn four agents")
 
-    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(default, requested=True)))
+    batch = prepare_call(sess, _tc("spawn_batch", _batch_args(default, requested=True)))
     assert "error" not in batch
     sess._exec_spawn_batch(batch)
     assert coord.spawn.call_count == default
 
-    denied = sess._prepare_tool(
-        _tc("spawn_workstream", {"initial_message": "more", "user_requested_count": True})
+    denied = prepare_call(
+        sess, _tc("spawn_workstream", {"initial_message": "more", "user_requested_count": True})
     )
     assert "error" in denied
     assert f"at most {default} agents" in denied["error"]
@@ -1354,19 +1355,19 @@ def test_a_batch_over_the_cap_is_told_what_can_start_now(monkeypatch):
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
     _append_user_turn(sess, "start one researcher and one engineer")
 
-    refused = sess._prepare_tool(_tc("spawn_batch", _batch_args(2)))
+    refused = prepare_call(sess, _tc("spawn_batch", _batch_args(2)))
 
     assert "error" in refused
     assert "At most 1 can start now." in refused["error"]
     assert '"2 agents"' in refused["error"]
     assert "Ask the user before starting another" not in refused["error"]
 
-    one = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "research"}, "call-2"))
+    one = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "research"}, "call-2"))
     assert "error" not in one
     sess._exec_spawn_workstream(one)
 
     _append_user_turn(sess, "yes, two agents")
-    both = sess._prepare_tool(_tc("spawn_batch", _batch_args(2, requested=True), "call-3"))
+    both = prepare_call(sess, _tc("spawn_batch", _batch_args(2, requested=True), "call-3"))
     assert "error" not in both
 
 
@@ -1377,19 +1378,19 @@ def test_a_refusal_counts_the_agents_the_turn_already_started(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
     _append_user_turn(sess, "start four agents")
-    first = sess._prepare_tool(
-        _tc("spawn_workstream", {"initial_message": "one", "user_requested_count": True})
+    first = prepare_call(
+        sess, _tc("spawn_workstream", {"initial_message": "one", "user_requested_count": True})
     )
     sess._exec_spawn_workstream(first)
 
-    refused = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), "call-2"))
+    refused = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True), "call-2"))
 
     assert "error" in refused
     assert "at most 4 agents this turn and has already started 1" in refused["error"]
     assert "At most 3 can start now, in a call that sets user_requested_count." in refused["error"]
     assert '"4 agents"' not in refused["error"]
 
-    rest = sess._prepare_tool(_tc("spawn_batch", _batch_args(3, requested=True), "call-3"))
+    rest = prepare_call(sess, _tc("spawn_batch", _batch_args(3, requested=True), "call-3"))
     assert "error" not in rest
 
 
@@ -1402,14 +1403,14 @@ def test_a_batch_past_the_named_count_is_told_what_that_count_starts(monkeypatch
     )
     _append_user_turn(sess, "use two agents")
 
-    refused = sess._prepare_tool(_tc("spawn_batch", _batch_args(3, requested=True)))
+    refused = prepare_call(sess, _tc("spawn_batch", _batch_args(3, requested=True)))
 
     assert "error" in refused
     assert "At most 2 can start now, in a call that sets user_requested_count." in refused["error"]
     assert "The most one turn can start is 2." in refused["error"]
     assert "with the word agents" not in refused["error"]
 
-    two = sess._prepare_tool(_tc("spawn_batch", _batch_args(2, requested=True), "call-2"))
+    two = prepare_call(sess, _tc("spawn_batch", _batch_args(2, requested=True), "call-2"))
     assert "error" not in two
 
 
@@ -1420,10 +1421,10 @@ def test_a_used_up_turn_tells_a_batch_what_the_next_turn_needs(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
     _append_user_turn(sess, "start four agents")
-    first = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+    first = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True)))
     sess._exec_spawn_batch(first)
 
-    refused = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), "call-2"))
+    refused = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True), "call-2"))
 
     assert "error" in refused
     assert (
