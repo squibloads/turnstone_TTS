@@ -10183,7 +10183,12 @@ class ChatSession:
         - an explicit set is exact, EXCEPT tools the model already loaded
           through ``tool_search`` (the session's discovered set unions with
           the allowlist — the escape hatch stays honest: once advertised as
-          loaded, a tool doesn't vanish from the wire).
+          loaded, a tool doesn't vanish from the wire);
+        - a voice session whose set holds any tool also has ``voice_report``:
+          the note that offers a finished agent's report tells the model to
+          call it, dispatch refuses a tool the request did not send, and the
+          persona editor does not list it as a choice.  An empty set stays
+          empty.
 
         The discovered-set union is **per-process only**: ``ToolSearchManager``
         holds the expanded names in memory and they are not stamped into
@@ -10198,6 +10203,8 @@ class ChatSession:
         if self._persona_tools is None:
             return True
         if name in self._persona_tools:
+            return True
+        if name == "voice_report" and self._persona_tools and self._voice_spawn_guard_active():
             return True
         ts = self._tool_search
         return ts is not None and ts.is_expanded(name)
@@ -20028,7 +20035,22 @@ class ChatSession:
         error it always has. A tool that only needs loading is logged and raises a notice, not
         an error, saying that the model was told to load it first: the model reached for a tool
         it may have, one step early. These lookups word the refusal and decide nothing.
+
+        A voice session answers a call to ``wait_for_workstream`` in its own words. It is never
+        offered the wait, but a skill or an older transcript can still name it, and a model told
+        only that the tool is not available may poll the agent while the user waits to hear an
+        answer. The page gets no separate error line for it; the call's own row still shows as
+        refused.
         """
+        if func_name == "wait_for_workstream" and self._voice_spawn_guard_active():
+            log.info("tool_dispatch.not_offered", tool=func_name, ws_id=self._ws_id)
+            return self._refused_tool_item(
+                call_id,
+                func_name,
+                "not available in a voice session",
+                f"Tool '{func_name}' is not available in a voice session. A finished agent's "
+                "report is offered on the user's next turn; answer the user now.",
+            )
         if self._tool_search_can_load(func_name, offer):
             log.info("tool_dispatch.not_loaded", tool=func_name, ws_id=self._ws_id)
             self.ui.on_info(
