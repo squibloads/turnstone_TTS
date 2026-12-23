@@ -6,23 +6,10 @@
   padding: 0 12px 10px;
 }
 
-.settings-input textarea {
-  background: var(--bg);
-  color: var(--fg);
-  border: 1px solid var(--border);
-  border-radius: 3px;
+/* Only what differs from style.css's settings textarea, and only on this row:
+   the Settings page has a full-width textarea of its own. */
+.settings-input textarea[data-setting-key="audio.tts_pronunciations"] {
   padding: 6px 8px;
-  font-family: var(--font-mono);
-  font-size: 12px;
   line-height: 1.5;
-  width: 100%;
   max-width: 480px;
-  box-sizing: border-box;
-  resize: vertical;
-}
-
-.settings-input textarea:focus {
-  border-color: var(--accent);
-  outline: none;
-  box-shadow: 0 0 0 3px var(--accent-dim);
 }
