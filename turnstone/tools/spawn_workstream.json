@@ -40,5 +40,6 @@
     "required": []
   },
   "coordinator": true,
+  "only_with_tool": {"wait_for_workstream": "`wait_for_workstream(ws_ids=[...])` and the other "},
   "primary_key": "initial_message"
 }

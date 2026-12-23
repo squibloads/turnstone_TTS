@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests._session_helpers import prepare_call
 from turnstone.core.personas import PersonaSnapshot
 from turnstone.core.session import (
     ChatSession,
@@ -109,6 +110,9 @@ class _FakeConfigStore:
         defn = SETTINGS.get(key)
         return defn.default if defn is not None else default
 
+    def stored_keys(self) -> frozenset[str]:
+        return frozenset(self._values)
+
 
 def _voice_persona() -> PersonaSnapshot:
     return PersonaSnapshot(name="voice", prompt="", tools=None, mcp=True, memory=True)
@@ -186,11 +190,11 @@ def test_voice_second_spawn_in_same_turn_is_denied(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.return_value = _spawn_result()
 
-    first = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "one"}))
+    first = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "one"}))
     assert "error" not in first
     sess._exec_spawn_workstream(first)
 
-    second = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "two"}))
+    second = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "two"}))
     assert "error" in second
     assert "at most 1 agent" in second["error"]
     assert "Ask the user" in second["error"]
@@ -203,14 +207,14 @@ def test_voice_budget_resets_on_a_genuine_user_turn(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.return_value = _spawn_result()
 
-    first = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "one"}))
+    first = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "one"}))
     sess._exec_spawn_workstream(first)
-    denied = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "two"}))
+    denied = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "two"}))
     assert "error" in denied
 
     _append_user_turn(sess)
 
-    allowed = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "three"}))
+    allowed = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "three"}))
     assert "error" not in allowed
     sess._exec_spawn_workstream(allowed)
     assert coord.spawn.call_count == 2
@@ -221,12 +225,12 @@ def test_voice_wake_turn_does_not_reset_the_budget(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.return_value = _spawn_result()
 
-    first = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "one"}))
+    first = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "one"}))
     sess._exec_spawn_workstream(first)
 
     sess._append_user_turn("", (), from_wake=True, deferred_persistence=[])
 
-    denied = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "two"}))
+    denied = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "two"}))
     assert "error" in denied
     assert coord.spawn.call_count == 1
 
@@ -237,8 +241,8 @@ def test_voice_exec_guard_catches_two_calls_prepared_before_any_exec(monkeypatch
     sess, coord, ui = _make_session(monkeypatch, voice=True)
     coord.spawn.return_value = _spawn_result()
 
-    first = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "one"}, "call-1"))
-    second = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "two"}, "call-2"))
+    first = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "one"}, "call-1"))
+    second = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "two"}, "call-2"))
     assert "error" not in first and "error" not in second
 
     sess._exec_spawn_workstream(first)
@@ -252,11 +256,12 @@ def test_voice_exec_guard_catches_two_calls_prepared_before_any_exec(monkeypatch
 def test_voice_batch_over_cap_is_denied_whole(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
 
-    item = sess._prepare_tool(
+    item = prepare_call(
+        sess,
         _tc(
             "spawn_batch",
             {"children": [{"initial_message": "a"}, {"initial_message": "b"}]},
-        )
+        ),
     )
     assert "error" in item
     assert "at most 1 agent" in item["error"]
@@ -271,13 +276,14 @@ def test_voice_batch_over_cap_at_exec_is_denied_whole(monkeypatch):
     sess, coord, ui = _make_session(monkeypatch, voice=True)
     coord.spawn.return_value = _spawn_result()
 
-    filler = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "one"}))
-    batch = sess._prepare_tool(
+    filler = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "one"}))
+    batch = prepare_call(
+        sess,
         _tc(
             "spawn_batch",
             {"children": [{"initial_message": "a"}]},
             "call-batch",
-        )
+        ),
     )
     assert "error" not in batch
 
@@ -295,18 +301,18 @@ def test_voice_failed_child_releases_its_slot(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.return_value = {"error": "upstream unavailable", "status": 502}
 
-    failed = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "one"}))
+    failed = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "one"}))
     sess._exec_spawn_workstream(failed)
     assert sess._voice_spawns_this_turn == 0
 
     coord.spawn.return_value = _spawn_result("child-2")
-    allowed = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "two"}))
+    allowed = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "two"}))
     assert "error" not in allowed
     _call_id, output = sess._exec_spawn_workstream(allowed)
     assert "child-2" in output
     assert coord.spawn.call_count == 2
 
-    denied = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "three"}))
+    denied = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "three"}))
     assert "error" in denied
 
 
@@ -329,7 +335,7 @@ def _start_one_agent_in_a_new_turn(sess: ChatSession, coord: MagicMock) -> None:
     _append_user_turn(sess)
     coord.spawn.side_effect = None
     coord.spawn.return_value = _spawn_result("child-new")
-    new = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "new turn"}, "call-2"))
+    new = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "new turn"}, "call-2"))
     assert "error" not in new
     sess._exec_spawn_workstream(new)
     assert sess._voice_spawns_this_turn == 1
@@ -342,7 +348,7 @@ def test_voice_spawn_from_an_abandoned_turn_cannot_free_the_next_turns_slot(monk
     turn has taken, or that turn could start one agent more than the cap."""
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     sent, answer = _spawn_that_fails_when_told(coord)
-    old = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "old turn"}))
+    old = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "old turn"}))
     worker = threading.Thread(target=sess._exec_spawn_workstream, args=(old,))
     worker.start()
     assert sent.wait(5)
@@ -353,14 +359,14 @@ def test_voice_spawn_from_an_abandoned_turn_cannot_free_the_next_turns_slot(monk
     worker.join(5)
     assert not worker.is_alive()
     assert sess._voice_spawns_this_turn == 1
-    denied = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "extra"}, "call-3"))
+    denied = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "extra"}, "call-3"))
     assert "error" in denied
 
 
 def test_voice_batch_from_an_abandoned_turn_cannot_free_the_next_turns_slot(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     sent, answer = _spawn_that_fails_when_told(coord)
-    old = sess._prepare_tool(_tc("spawn_batch", {"children": [{"initial_message": "old turn"}]}))
+    old = prepare_call(sess, _tc("spawn_batch", {"children": [{"initial_message": "old turn"}]}))
     assert "error" not in old
     worker = threading.Thread(target=sess._exec_spawn_batch, args=(old,))
     worker.start()
@@ -381,7 +387,7 @@ def test_voice_spawn_from_an_abandoned_turn_cannot_take_the_next_turns_slot(monk
     it used to take the new turn's slot and never give it back."""
     sess, coord, ui = _make_session(monkeypatch, voice=True)
     coord.spawn.return_value = _spawn_result()
-    old = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "old turn"}))
+    old = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "old turn"}))
     assert "error" not in old
 
     _append_user_turn(sess)
@@ -397,7 +403,7 @@ def test_voice_spawn_from_an_abandoned_turn_cannot_take_the_next_turns_slot(monk
 def test_voice_batch_from_an_abandoned_turn_cannot_take_the_next_turns_slot(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.return_value = _spawn_result()
-    old = sess._prepare_tool(_tc("spawn_batch", {"children": [{"initial_message": "old turn"}]}))
+    old = prepare_call(sess, _tc("spawn_batch", {"children": [{"initial_message": "old turn"}]}))
     assert "error" not in old
 
     _append_user_turn(sess)
@@ -424,16 +430,17 @@ def test_voice_batch_releases_slots_for_children_that_never_start(monkeypatch):
         return _spawn_result("child-b")
 
     coord.spawn.side_effect = _spawn
-    batch = sess._prepare_tool(
+    batch = prepare_call(
+        sess,
         _tc(
             "spawn_batch",
             {"children": [{"initial_message": "a"}, {"initial_message": "b"}]},
-        )
+        ),
     )
     sess._exec_spawn_batch(batch)
 
     assert sess._voice_spawns_this_turn == 1
-    allowed = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "third"}))
+    allowed = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "third"}))
     assert "error" not in allowed
 
 
@@ -450,17 +457,18 @@ def test_voice_batch_counts_each_child_against_the_cap(monkeypatch):
         return _spawn_result(f"child-{len(spawned)}")
 
     coord.spawn.side_effect = _spawn
-    batch = sess._prepare_tool(
+    batch = prepare_call(
+        sess,
         _tc(
             "spawn_batch",
             {"children": [{"initial_message": "a"}, {"initial_message": "b"}]},
-        )
+        ),
     )
     assert "error" not in batch
     sess._exec_spawn_batch(batch)
     assert len(spawned) == 2
 
-    denied = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "third"}))
+    denied = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "third"}))
     assert "error" in denied
     assert "at most 2 agents" in denied["error"]
 
@@ -478,16 +486,17 @@ def test_voice_batch_counts_only_children_that_started(monkeypatch):
         return _spawn_result("child-b")
 
     coord.spawn.side_effect = _spawn
-    batch = sess._prepare_tool(
+    batch = prepare_call(
+        sess,
         _tc(
             "spawn_batch",
             {"children": [{"initial_message": "a"}, {"initial_message": "b"}]},
-        )
+        ),
     )
     sess._exec_spawn_batch(batch)
 
     # One child actually started, so one slot remains in this turn.
-    allowed = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "third"}))
+    allowed = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "third"}))
     assert "error" not in allowed
 
 
@@ -498,11 +507,11 @@ def test_voice_cap_zero_denies_single_and_batch(monkeypatch):
         settings={"coordinator.voice_max_agents_per_turn": 0},
     )
 
-    single = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "go"}))
+    single = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "go"}))
     assert "error" in single
     assert "no agents" in single["error"]
 
-    batch = sess._prepare_tool(_tc("spawn_batch", {"children": [{"initial_message": "a"}]}))
+    batch = prepare_call(sess, _tc("spawn_batch", {"children": [{"initial_message": "a"}]}))
     assert "error" in batch
     assert "no agents" in batch["error"]
     assert coord.spawn.call_count == 0
@@ -519,7 +528,7 @@ def test_voice_omitted_model_uses_configured_child_model(monkeypatch):
         voice=True,
         settings={"coordinator.voice_child_model": "voice-child-alias"},
     )
-    item = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "hi"}))
+    item = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "hi"}))
     assert item["model"] == "voice-child-alias"
 
     coord.spawn.return_value = _spawn_result()
@@ -533,7 +542,7 @@ def test_voice_empty_model_arg_uses_configured_child_model(monkeypatch):
         voice=True,
         settings={"coordinator.voice_child_model": "voice-child-alias"},
     )
-    item = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "hi", "model": "   "}))
+    item = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "hi", "model": "   "}))
     assert item["model"] == "voice-child-alias"
 
 
@@ -543,7 +552,7 @@ def test_voice_batch_rows_use_configured_child_model(monkeypatch):
         voice=True,
         settings={"coordinator.voice_child_model": "voice-child-alias"},
     )
-    item = sess._prepare_tool(_tc("spawn_batch", {"children": [{"initial_message": "a"}]}))
+    item = prepare_call(sess, _tc("spawn_batch", {"children": [{"initial_message": "a"}]}))
     assert item["children"][0]["model"] == "voice-child-alias"
 
 
@@ -553,8 +562,8 @@ def test_voice_explicit_model_is_never_overridden(monkeypatch):
         voice=True,
         settings={"coordinator.voice_child_model": "voice-child-alias"},
     )
-    item = sess._prepare_tool(
-        _tc("spawn_workstream", {"initial_message": "hi", "model": "explicit-alias"})
+    item = prepare_call(
+        sess, _tc("spawn_workstream", {"initial_message": "hi", "model": "explicit-alias"})
     )
     assert item["model"] == "explicit-alias"
 
@@ -564,9 +573,9 @@ def test_voice_unset_child_model_setting_leaves_model_unset(monkeypatch):
     # the agent starts on the normal default model instead of one this
     # deployment may not have.
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
-    item = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "hi"}))
+    item = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "hi"}))
     assert item["model"] == ""
-    batch = sess._prepare_tool(_tc("spawn_batch", {"children": [{"initial_message": "a"}]}))
+    batch = prepare_call(sess, _tc("spawn_batch", {"children": [{"initial_message": "a"}]}))
     assert batch["children"][0]["model"] == ""
 
     coord.spawn.return_value = _spawn_result()
@@ -580,7 +589,7 @@ def test_voice_empty_child_model_setting_leaves_model_unset(monkeypatch):
         voice=True,
         settings={"coordinator.voice_child_model": ""},
     )
-    item = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "hi"}))
+    item = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "hi"}))
     assert item["model"] == ""
 
 
@@ -601,8 +610,8 @@ def test_plain_coordinator_is_unaffected_by_the_voice_guard(monkeypatch):
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
 
     for idx, message in enumerate(("one", "two")):
-        item = sess._prepare_tool(
-            _tc("spawn_workstream", {"initial_message": message}, f"call-{idx}")
+        item = prepare_call(
+            sess, _tc("spawn_workstream", {"initial_message": message}, f"call-{idx}")
         )
         assert "error" not in item
         assert item["model"] == ""
@@ -653,7 +662,7 @@ def test_a_pasted_number_does_not_break_a_flagged_spawn(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     _append_user_turn(sess, "what is " + "7" * 5000 + " agents")
 
-    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+    batch = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True)))
 
     assert "at most 1 agent" in batch["error"]
     assert coord.spawn.call_count == 0
@@ -664,7 +673,7 @@ def test_voice_explicit_four_agent_batch_is_allowed(monkeypatch):
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
     _append_user_turn(sess, "chunk it up to four different agents")
 
-    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+    batch = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True)))
 
     assert "error" not in batch
     assert batch["needs_approval"] is True
@@ -676,7 +685,7 @@ def test_voice_four_agent_batch_without_the_flag_is_refused(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     _append_user_turn(sess, "chunk it up to four different agents")
 
-    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(4)))
+    batch = prepare_call(sess, _tc("spawn_batch", _batch_args(4)))
 
     assert "error" in batch
     assert "at most 1 agent" in batch["error"]
@@ -688,7 +697,7 @@ def test_voice_flag_without_a_count_in_the_user_message_is_refused(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     _append_user_turn(sess, "go ahead and chunk it up")
 
-    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+    batch = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True)))
 
     assert "error" in batch
     assert "at most 1 agent" in batch["error"]
@@ -722,11 +731,11 @@ def test_only_a_reply_that_says_the_count_with_agents_passes_the_retry(
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
     _append_user_turn(sess, "go ahead and chunk it up")
-    first = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+    first = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True)))
     assert "error" in first
 
     _append_user_turn(sess, reply)
-    retry = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), call_id="c2"))
+    retry = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True), call_id="c2"))
 
     assert ("error" not in retry) is allowed
 
@@ -738,7 +747,7 @@ def test_a_batch_over_the_ceiling_is_not_asked_for_again(monkeypatch):
     sess, _coord, _ui = _make_session(monkeypatch, voice=True)
     _append_user_turn(sess, "start six agents")
 
-    refused = sess._prepare_tool(_tc("spawn_batch", _batch_args(6, requested=True)))
+    refused = prepare_call(sess, _tc("spawn_batch", _batch_args(6, requested=True)))
 
     assert "error" in refused
     assert '"6 agents"' not in refused["error"]
@@ -747,7 +756,7 @@ def test_a_batch_over_the_ceiling_is_not_asked_for_again(monkeypatch):
     assert "the most is 4" in refused["error"]
     assert "whole batch" in refused["error"]
     # What the refusal allows does start, in the same turn.
-    retry = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), call_id="c2"))
+    retry = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True), call_id="c2"))
     assert "error" not in retry
 
 
@@ -755,7 +764,7 @@ def test_an_unbacked_batch_over_the_ceiling_is_told_the_count_that_works(monkeyp
     sess, _coord, _ui = _make_session(monkeypatch, voice=True)
     _append_user_turn(sess, "go ahead and chunk it up")
 
-    refused = sess._prepare_tool(_tc("spawn_batch", _batch_args(6, requested=True)))
+    refused = prepare_call(sess, _tc("spawn_batch", _batch_args(6, requested=True)))
 
     assert "error" in refused
     assert "at most 1 agent per turn, or 4 when the user names that many" in refused["error"]
@@ -763,7 +772,7 @@ def test_an_unbacked_batch_over_the_ceiling_is_told_the_count_that_works(monkeyp
     assert '"4 agents"' in refused["error"]
 
     _append_user_turn(sess, "four agents then")
-    retry = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), call_id="c2"))
+    retry = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True), call_id="c2"))
     assert "error" not in retry
 
 
@@ -772,22 +781,24 @@ def test_a_single_spawn_at_the_ceiling_is_not_told_to_ask_for_one_more(monkeypat
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
     _append_user_turn(sess, "start six agents")
     for idx in range(4):
-        call = sess._prepare_tool(
+        call = prepare_call(
+            sess,
             _tc(
                 "spawn_workstream",
                 {"initial_message": f"task {idx}", "user_requested_count": True},
                 call_id=f"c{idx}",
-            )
+            ),
         )
         assert "error" not in call
         sess._exec_spawn_workstream(call)
 
-    fifth = sess._prepare_tool(
+    fifth = prepare_call(
+        sess,
         _tc(
             "spawn_workstream",
             {"initial_message": "task 4", "user_requested_count": True},
             call_id="c4",
-        )
+        ),
     )
 
     assert "error" in fifth
@@ -840,7 +851,7 @@ def test_voice_flag_count_below_the_batch_size_is_refused(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     _append_user_turn(sess, "start two agents")
 
-    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+    batch = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True)))
 
     assert "error" in batch
     assert "at most 1 agent" in batch["error"]
@@ -855,7 +866,7 @@ def test_voice_batch_above_the_requested_ceiling_is_refused(monkeypatch):
     )
     _append_user_turn(sess, "start five agents")
 
-    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(5, requested=True)))
+    batch = prepare_call(sess, _tc("spawn_batch", _batch_args(5, requested=True)))
 
     assert "error" in batch
     assert "at most 4 agents" in batch["error"]
@@ -868,12 +879,12 @@ def test_voice_flag_widens_the_single_spawn_budget(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
 
-    first = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "one"}))
+    first = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "one"}))
     sess._exec_spawn_workstream(first)
 
     _append_user_turn(sess, "start one more agent")
-    second = sess._prepare_tool(
-        _tc("spawn_workstream", {"initial_message": "two", "user_requested_count": True})
+    second = prepare_call(
+        sess, _tc("spawn_workstream", {"initial_message": "two", "user_requested_count": True})
     )
     assert "error" not in second
     sess._exec_spawn_workstream(second)
@@ -889,12 +900,12 @@ def test_voice_cap_zero_still_refuses_everything(monkeypatch):
     )
     _append_user_turn(sess, "start four agents")
 
-    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+    batch = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True)))
     assert "error" in batch
     assert "no agents" in batch["error"]
 
-    single = sess._prepare_tool(
-        _tc("spawn_workstream", {"initial_message": "go", "user_requested_count": True})
+    single = prepare_call(
+        sess, _tc("spawn_workstream", {"initial_message": "go", "user_requested_count": True})
     )
     assert "error" in single
     assert "no agents" in single["error"]
@@ -912,7 +923,7 @@ def test_voice_requested_ceiling_zero_refuses_a_wider_batch(monkeypatch):
     )
     _append_user_turn(sess, "start four agents")
 
-    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+    batch = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True)))
 
     assert "error" in batch
     assert "at most 1 agent" in batch["error"]
@@ -930,8 +941,8 @@ def test_voice_requested_ceiling_zero_still_runs_a_flagged_spawn_within_the_cap(
     coord.spawn.return_value = _spawn_result()
     _append_user_turn(sess, "start one agent")
 
-    single = sess._prepare_tool(
-        _tc("spawn_workstream", {"initial_message": "look", "user_requested_count": True})
+    single = prepare_call(
+        sess, _tc("spawn_workstream", {"initial_message": "look", "user_requested_count": True})
     )
 
     assert "error" not in single
@@ -944,17 +955,17 @@ def test_voice_explicit_budget_resets_on_the_next_user_turn(monkeypatch):
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
     _append_user_turn(sess, "start four agents")
 
-    first = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), "call-1"))
+    first = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True), "call-1"))
     assert "error" not in first
     sess._exec_spawn_batch(first)
     assert coord.spawn.call_count == 4
 
-    denied = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), "call-2"))
+    denied = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True), "call-2"))
     assert "error" in denied
     assert "at most 4 agents" in denied["error"]
 
     _append_user_turn(sess, "start four more agents")
-    second = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True), "call-3"))
+    second = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True), "call-3"))
     assert "error" not in second
     sess._exec_spawn_batch(second)
     assert coord.spawn.call_count == 8
@@ -971,7 +982,7 @@ def test_plain_coordinator_ignores_user_requested_count(monkeypatch):
     )
     coord.spawn.side_effect = lambda **kwargs: _spawn_result(f"child-{coord.spawn.call_count}")
 
-    batch = sess._prepare_tool(_tc("spawn_batch", _batch_args(4, requested=True)))
+    batch = prepare_call(sess, _tc("spawn_batch", _batch_args(4, requested=True)))
     assert "error" not in batch
     sess._exec_spawn_batch(batch)
     assert coord.spawn.call_count == 4
@@ -998,7 +1009,8 @@ def test_voice_batch_sent_at_once_releases_every_kind_of_non_start(monkeypatch):
         return _spawn_result("child-ok")
 
     coord.spawn.side_effect = _spawn
-    batch = sess._prepare_tool(
+    batch = prepare_call(
+        sess,
         _tc(
             "spawn_batch",
             {
@@ -1009,7 +1021,7 @@ def test_voice_batch_sent_at_once_releases_every_kind_of_non_start(monkeypatch):
                     {"initial_message": "ok"},
                 ]
             },
-        )
+        ),
     )
     _call_id, output = sess._exec_spawn_batch(batch)
 
@@ -1021,7 +1033,7 @@ def test_voice_single_spawn_without_ws_id_releases_its_slot(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.return_value = {"name": "kid", "node_id": "node-1"}
 
-    item = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "one"}))
+    item = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "one"}))
     _call_id, output = sess._exec_spawn_workstream(item)
 
     assert "no ws_id" in output
@@ -1039,7 +1051,7 @@ def test_voice_child_closed_before_its_first_message_releases_its_slot(monkeypat
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.return_value = _closed_result()
 
-    first = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "one"}))
+    first = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "one"}))
     _call_id, output = sess._exec_spawn_workstream(first)
     reply = json.loads(output)
     assert reply["initial_message_status"] == "refused_closed"
@@ -1047,7 +1059,7 @@ def test_voice_child_closed_before_its_first_message_releases_its_slot(monkeypat
     assert sess._voice_spawns_this_turn == 0
 
     coord.spawn.return_value = _spawn_result("child-2")
-    again = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "one"}))
+    again = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "one"}))
     assert "error" not in again
     _call_id, output = sess._exec_spawn_workstream(again)
     assert "child-2" in output
@@ -1060,11 +1072,11 @@ def test_voice_child_created_without_its_message_keeps_its_slot(monkeypatch):
     sess, coord, _ui = _make_session(monkeypatch, voice=True)
     coord.spawn.return_value = {**_spawn_result(), "initial_message_status": "queue_full"}
 
-    item = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "one"}))
+    item = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "one"}))
     sess._exec_spawn_workstream(item)
 
     assert sess._voice_spawns_this_turn == 1
-    assert "error" in sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "two"}))
+    assert "error" in prepare_call(sess, _tc("spawn_workstream", {"initial_message": "two"}))
 
 
 def test_voice_batch_row_closed_before_its_first_message_releases_its_slot(monkeypatch):
@@ -1080,18 +1092,19 @@ def test_voice_batch_row_closed_before_its_first_message_releases_its_slot(monke
         return _spawn_result("child-b")
 
     coord.spawn.side_effect = _spawn
-    batch = sess._prepare_tool(
+    batch = prepare_call(
+        sess,
         _tc(
             "spawn_batch",
             {"children": [{"initial_message": "a"}, {"initial_message": "b"}]},
-        )
+        ),
     )
     _call_id, output = sess._exec_spawn_batch(batch)
 
     statuses = [row.get("initial_message_status") for row in json.loads(output)["results"].values()]
     assert statuses.count("refused_closed") == 1
     assert sess._voice_spawns_this_turn == 1
-    again = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "a"}))
+    again = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "a"}))
     assert "error" not in again
 
 
@@ -1104,9 +1117,9 @@ def test_voice_skill_refused_at_exec_costs_no_slot(monkeypatch):
         settings={"coordinator.voice_max_agents_per_turn": 2},
     )
     coord.spawn.return_value = _spawn_result()
-    single = sess._prepare_tool(_tc("spawn_workstream", {"initial_message": "one", "skill": "s"}))
-    batch = sess._prepare_tool(
-        _tc("spawn_batch", {"children": [{"initial_message": "a", "skill": "s"}]}, "call-b")
+    single = prepare_call(sess, _tc("spawn_workstream", {"initial_message": "one", "skill": "s"}))
+    batch = prepare_call(
+        sess, _tc("spawn_batch", {"children": [{"initial_message": "a", "skill": "s"}]}, "call-b")
     )
     assert "error" not in single and "error" not in batch
 

@@ -48,5 +48,6 @@
     "required": ["children"]
   },
   "coordinator": true,
+  "only_with_tool": {"wait_for_workstream": " Collect the `child_ws_id` values and pass them as a list to `wait_for_workstream(ws_ids=[...], mode='all')` to synthesise the N outputs once every child has finished."},
   "primary_key": "children"
 }

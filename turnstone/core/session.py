@@ -25790,20 +25790,6 @@ class ChatSession:
         Bad input surfaces at exec time as a normal tool error via the
         ``result.get("error")`` branch below.
         """
-        if self._voice_spawn_guard_active():
-            # Voice never blocks its turn on a child: nothing is listening
-            # to a spoken turn that parks, and the child's result arrives as
-            # a report on the user's next turn instead.  The tool is already
-            # absent from the voice tool list; this refusal covers a replayed
-            # transcript (built by a build that still offered it) and a model
-            # that calls it from memory, so a stray call cannot pin the
-            # worker for up to ten minutes.
-            return self._coord_tool_error(
-                call_id,
-                "wait_for_workstream",
-                "not available in a voice session — a finished agent's report "
-                "is offered on the user's next turn; answer the user now",
-            )
         if self._coord_client is None:
             return self._coord_tool_error(
                 call_id, "wait_for_workstream", "coordinator client unavailable"
