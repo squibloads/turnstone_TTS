@@ -562,6 +562,7 @@ class Pane {
     if (opts.source) el.dataset.source = opts.source;
     const textEl = document.createElement("div");
     textEl.className = "msg-user-text";
+    textEl.dir = "auto";
     textEl.textContent = text;
     el.appendChild(textEl);
     if (Array.isArray(attachments) && attachments.length > 0) {
@@ -2101,6 +2102,7 @@ class Pane {
 
     const textarea = document.createElement("textarea");
     textarea.className = "msg-edit-textarea";
+    textarea.dir = "auto";
     textarea.setAttribute("aria-label", "Edit message text");
     textarea.value = originalText;
     textarea.rows = Math.min(originalText.split("\n").length + 1, 8);
@@ -3978,7 +3980,7 @@ function _loadHls(callback) {
   if (_hlsState === "loading") return;
   _hlsState = "loading";
   const script = document.createElement("script");
-  script.src = "/shared/hls-1.7.4/hls.min.js";
+  script.src = "/shared/hls-1.7.5/hls.min.js";
   script.onload = function () {
     _hlsState = "ready";
     const q = _hlsQueue;
