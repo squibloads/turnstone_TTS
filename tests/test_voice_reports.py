@@ -315,15 +315,18 @@ class TestCapture:
 # ---------------------------------------------------------------------------
 
 
-def _voice_session(*, ws_id: str = _COORD, registered: bool = False) -> Any:
+def _voice_session(
+    *, ws_id: str = _COORD, registered: bool = False, tools: frozenset[str] | None = None
+) -> Any:
     """*registered* gives the session a durable workstream row, which a test
-    needs before it can read back what the session stored."""
+    needs before it can read back what the session stored.  *tools* is the
+    persona's fixed tool list; the seeded voice persona has none."""
     kwargs: dict[str, Any] = dict(
         ws_id=ws_id,
         user_id="u1",
         kind=WorkstreamKind.COORDINATOR,
         persona_snapshot=PersonaSnapshot(
-            name="voice", prompt="", tools=None, mcp=True, memory=True
+            name="voice", prompt="", tools=tools, mcp=True, memory=True
         ),
     )
     session = (make_registered_session if registered else make_session)(**kwargs)
@@ -639,6 +642,39 @@ class TestVoiceReportTool:
             storage.list_voice_reports(_COORD, ("dismissed",))[0]["report_id"]
             == (report["report_id"])
         )
+
+    def test_a_fixed_tool_list_keeps_the_report_tool(self, storage: Any) -> None:
+        """The report note tells the model to call ``voice_report``.
+
+        A persona can allow a fixed list of tools, and its editor does not
+        offer this one as a choice.  Dispatch refuses a tool the request did
+        not send, so a report could then be offered but never read or
+        dismissed, and the note would come back on every turn.
+        """
+        report = _report(storage, body="The market grew 12%.")
+        picked = frozenset({"spawn_workstream"})
+        session = _voice_session(tools=picked)
+        assert _names(session._get_active_tools()) == {"spawn_workstream", "voice_report"}
+
+        _user_turn(session)
+        assert "voice_report(" in _notes(session)[-1]
+        item = self._prepared(session, "read", report["report_id"])
+        _call_id, output = item["execute"](item)
+        assert json.loads(output)["body"] == "The market grew 12%."
+
+        # A persona set to no tools sends none, and starts no agents to report.
+        assert _voice_session(tools=frozenset())._get_active_tools() == []
+
+        # The list stays exact for everyone else.
+        text = make_session(
+            ws_id=_COORD,
+            user_id="u1",
+            kind=WorkstreamKind.COORDINATOR,
+            persona_snapshot=PersonaSnapshot(
+                name="executive", prompt="", tools=picked, mcp=True, memory=True
+            ),
+        )
+        assert _names(text._get_active_tools()) == picked
 
     def test_an_unknown_report_is_refused(self, storage: Any) -> None:
         session = _voice_session()

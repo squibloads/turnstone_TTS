@@ -10183,7 +10183,12 @@ class ChatSession:
         - an explicit set is exact, EXCEPT tools the model already loaded
           through ``tool_search`` (the session's discovered set unions with
           the allowlist — the escape hatch stays honest: once advertised as
-          loaded, a tool doesn't vanish from the wire).
+          loaded, a tool doesn't vanish from the wire);
+        - a voice session whose set holds any tool also has ``voice_report``:
+          the note that offers a finished agent's report tells the model to
+          call it, dispatch refuses a tool the request did not send, and the
+          persona editor does not list it as a choice.  An empty set stays
+          empty.
 
         The discovered-set union is **per-process only**: ``ToolSearchManager``
         holds the expanded names in memory and they are not stamped into
@@ -10198,6 +10203,8 @@ class ChatSession:
         if self._persona_tools is None:
             return True
         if name in self._persona_tools:
+            return True
+        if name == "voice_report" and self._persona_tools and self._voice_spawn_guard_active():
             return True
         ts = self._tool_search
         return ts is not None and ts.is_expanded(name)
