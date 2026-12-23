@@ -33,7 +33,7 @@
       "scope": {
         "type": "string",
         "enum": ["global", "workstream", "user", "coordinator", "voice", "project"],
-        "description": "Where the memory lives: 'global' is shared across everything, 'workstream' is private to this workstream, 'user' follows the acting user across workstreams, 'coordinator' is the acting user's private orchestration store, and 'project' is the shared store of the attached project. Left out, save/get/delete use 'project' when a project is attached and the session kind's own default otherwise, and search/list cover every scope you can see. A scope you name is used exactly."
+        "description": "Where the memory lives: 'global' is shared across everything, 'workstream' is private to this workstream, 'user' follows the acting user across workstreams, 'coordinator' is the acting user's private orchestration store, 'voice' is the acting user's private voice-session store, and 'project' is the shared store of the attached project. Left out, save/get/delete use 'project' when a project is attached and the session kind's own default otherwise, and search/list cover every scope you can see. A scope you name is used exactly."
       },
       "query": {
         "type": "string",
@@ -68,11 +68,11 @@
       }
     },
     "voice": {
-      "description": "Persistent memory for the acting user's voice sessions. The initial prompt contains a complete immutable body-free index, with the active project ID when present; later turns may contain live metadata pointers. Actions: 'save' requires a one-line description of at most 512 characters, 'get' retrieves live full content by name, 'search' and 'list' return body-free metadata, and 'delete' removes a memory. Only 'get' records an access. A successful save may append informational index-health prose; its over-budget notice is opt-in and off by default. Voice memories are separate from text coordinators' memories: they survive across that user's voice sessions and are NOT visible to text coordinators or child workstreams. Any stored project attachment pins unscoped save/get/delete to project: missing, archived, or unauthorized access fails closed without fallback; read-only access permits get but denies mutations, and authorized reactivation restores eligibility. Only no project attachment defaults to voice. Pass the displayed scope explicitly when following a search/list result from another scope.",
+      "description": "Persistent memory for the acting user's voice sessions: it survives across that user's voice sessions and is NOT visible to text coordinators or child workstreams. Actions: 'save' stores or updates a memory and needs name, content and a one-line description (at most 512 characters); 'get' returns one memory's full content by name; 'search' and 'list' return each memory's name, description, type and scope, without its content; 'delete' removes one.",
       "parameter_overrides": {
         "scope": {
           "enum": ["voice", "project"],
-          "description": "'voice' = the acting user's private voice-session namespace, durable across their voice sessions and separate from text coordinators' memories; 'project' = the shared bucket of the project attached to this voice session. Any stored project attachment pins unscoped save/get/delete to project. Missing, archived, revoked, or mutation-denied access fails closed without fallback; read-only access still permits get, and authorized reactivation restores eligibility. Only no project attachment defaults to voice. Search/list without scope use all visible scopes. A valid explicit scope selects exactly that scope."
+          "description": "Where the memory lives: 'voice' is the acting user's private voice-session store, kept across their voice sessions, and 'project' is the shared store of the project this voice session is attached to. Left out, save/get/delete use 'project' when a project is attached and 'voice' otherwise, and search/list cover every scope you can see. A scope you name is used exactly."
         }
       }
     }
