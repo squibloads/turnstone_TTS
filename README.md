@@ -16,8 +16,8 @@ It is not an official Turnstone project, and the Turnstone maintainers have not 
 This page is only a guide. **The code is not in the file list above**; it lives on its own branch.
 
 - **[Browse the code](https://github.com/squibloads/turnstone_TTS/tree/feat/voice-safety)** (the `feat/voice-safety` branch, which contains everything)
-- **[See only what this fork changes](https://github.com/squibloads/turnstone_TTS/compare/a937935d...feat/voice-safety)** compared with stock Turnstone
-- **[Download it as a zip](https://github.com/squibloads/turnstone_TTS/archive/refs/tags/voice-2026-12-08.2.zip)** (the `voice-2026-12-08.2` snapshot)
+- **[See only what this fork changes](https://github.com/squibloads/turnstone_TTS/compare/3f3adc8c...feat/voice-safety)** compared with stock Turnstone
+- **[Download it as a zip](https://github.com/squibloads/turnstone_TTS/archive/refs/tags/voice-2026-12-23.zip)** (the `voice-2026-12-23` snapshot)
 - **[Read the voice documentation](https://github.com/squibloads/turnstone_TTS/blob/feat/voice-safety/docs/voice.md)**
 
 Good places to start reading:
@@ -39,7 +39,7 @@ Good places to start reading:
 
 ## Try it
 
-The branch `feat/voice-safety` holds everything. It is upstream `main` as of 2026-12-08 (commit `a937935d`, v1.9.4 plus 38 commits) with the voice work on top. The tag `voice-2026-12-08.2` is a fixed copy of it.
+The branch `feat/voice-safety` holds everything. It is upstream `main` as of 2026-12-23 (commit `3f3adc8c`, v1.9.5 plus 10 commits) with the voice work on top. The tag `voice-2026-12-23` is a fixed copy of it.
 
 ```bash
 git clone --branch feat/voice-safety https://github.com/squibloads/turnstone_TTS
@@ -65,7 +65,7 @@ Then turn voice on:
 
 ## Branches
 
-The work is a stack of 16 branches. Each one is built on the one above it in this table, so the last row contains everything. "Own diff" is what a branch adds over the one before it, tests and docs included (measured 2026-12-08).
+The work is a stack of 16 branches. Each one is built on the one above it in this table, so the last row contains everything. "Own diff" is what a branch adds over the one before it, tests and docs included (measured 2026-12-23).
 
 | Branch | Adds | Own diff |
 |---|---|---|
@@ -74,16 +74,16 @@ The work is a stack of 16 branches. Each one is built on the one above it in thi
 | `feat/tts-every-message` | A read-aloud button on every finished reply | +344 / 7 |
 | `feat/tts-coordinator` | Shared player module; read-aloud in coordinator sessions | +2,207 / 19 |
 | `feat/stt-coordinator` | Shared microphone module; dictation in the coordinator composer | +2,377 / 16 |
-| `feat/voice-admin-page` | Voice admin page: voices, speaking styles, playback speed | +6,759 / 41 |
+| `feat/voice-admin-page` | Voice admin page: voices, speaking styles, playback speed | +6,746 / 41 |
 | `feat/voice-tuning` | Pacing profiles per speech model, text-cleanup rules, docs | +10,398 / 33 |
-| `feat/voice-persona` | Voice coordinator persona; per-turn agent cap; default agent model | +2,281 / 26 |
-| `feat/voice-reports` | Spoken agent reports; auto-stop on silence (Silero VAD, vendored); read-aloud while the reply streams | +4,798 / 58 |
+| `feat/voice-persona` | Voice coordinator persona; per-turn agent cap; default agent model | +2,345 / 27 |
+| `feat/voice-reports` | Spoken agent reports; auto-stop on silence (Silero VAD, vendored); read-aloud while the reply streams | +4,907 / 68 |
 | `feat/voice-loop` | The hands-free loop and a voice-session launcher | +5,713 / 25 |
 | `feat/voice-mic-mute` | Microphone on/off switch inside voice mode | +1,128 / 11 |
 | `feat/voice-report-announce` | Announce finished agents in an idle voice session | +272 / 5 |
-| `feat/voice-r6` | Voice-frame segmenter; host-path facts for agents | +2,720 / 20 |
-| `feat/voice-r7` | Frame capture; slash commands in coordinator and voice sessions | +8,557 / 62 |
-| `turnstone/1442-voice-open-preview` | Offer the preview tool in voice sessions | +132 / 7 |
+| `feat/voice-r6` | Voice-frame segmenter; host-path facts for agents | +2,759 / 23 |
+| `feat/voice-r7` | Frame capture; slash commands in coordinator and voice sessions | +8,559 / 62 |
+| `turnstone/1442-voice-open-preview` | Offer the preview tool in voice sessions | +133 / 7 |
 | `feat/voice-safety` | Idle auto-mute; voice mode opens listening only for a fresh launch. **Top of the stack: use this one** | +1,001 / 15 |
 
 ## Checks

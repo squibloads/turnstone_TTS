@@ -1,4 +1,4 @@
 # Tests that already fail on the upstream commit the branches are built on.
 # They are left out so a red job here means the fork.
-# One pytest node id per line. Empty since the port to turnstonelabs/turnstone a937935d,
-# where upstream's own test jobs are expected to be green.
+# One pytest node id per line. Empty: upstream's own test jobs are green on the
+# commit the branches sit on now (turnstonelabs/turnstone 3f3adc8c).
