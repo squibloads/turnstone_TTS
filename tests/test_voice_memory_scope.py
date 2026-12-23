@@ -423,7 +423,8 @@ class TestVoiceMemoryToolSchema:
     def test_voice_memory_description_marks_voice_memories_as_separate(self) -> None:
         session = _voice_session()
 
-        assert "separate from text coordinators" in _memory_schema(session)["scope"]["description"]
+        memory = next(t for t in session._tools if t["function"]["name"] == "memory")
+        assert "NOT visible to text coordinators" in memory["function"]["description"]
 
     def test_plain_coordinator_tool_still_offers_coordinator(self) -> None:
         session = _coordinator_session()
