@@ -460,17 +460,12 @@ class CoordinatorIdleObserver:
             return
         if ws.kind is not WorkstreamKind.COORDINATOR:
             return
-        # A voice coordinator gets NEITHER nudge.  Both bodies are written
-        # for a text coordinator: the liveness roster ends by telling the
-        # model to block on ``wait_for_workstream``, a tool voice does not
-        # have (its call would park a spoken turn with nobody listening),
-        # and the advice body carries the same wait call in its
-        # blocked-on-a-child branch.  The wake's purpose is also already
+        # A voice coordinator gets NEITHER nudge.  Their purpose is already
         # served differently there: finished children leave a report row
         # that the next spoken turn offers, so no result is abandoned — and
         # a wake in a voice session would make it speak unprompted, which
-        # its prompt forbids.  Skipping at the event head is smaller than
-        # two body variants, and it keeps the pair consistent.
+        # its prompt forbids.  Skipping at the event head covers both
+        # paths, so the pair stays consistent.
         if is_voice_persona(ws.persona):
             return
         # Bind the non-Optional session — mypy's narrowing from the
