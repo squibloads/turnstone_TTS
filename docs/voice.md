@@ -895,8 +895,10 @@ just as it would be for a typed message.
 
 Voice sessions no longer have `wait_for_workstream`. If the model asks for it
 the call is refused, and the next turn's report offer is how the result
-arrives. Text coordinators are unchanged: they keep the tool and the blocking
-wait.
+arrives. They have `voice_report` instead, which reads or drops a report. A
+voice session keeps it when its persona allows only a fixed list of tools; only
+a persona set to no tools goes without. Text coordinators are unchanged: they
+keep the tool and the blocking wait.
 
 ## Auto-stop
 
