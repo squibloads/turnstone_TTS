@@ -72,7 +72,7 @@
       "parameter_overrides": {
         "scope": {
           "enum": ["global", "workstream", "user", "project"],
-          "description": "Where the memory lives: 'global' is shared across everything, 'workstream' is private to this workstream, 'user' follows the acting user across workstreams, and 'project' is the shared store of the project this voice session is attached to. Left out, save/get/delete use 'project' when a project is attached and 'global' otherwise, and search/list cover every scope you can see. A scope you name is used exactly."
+          "description": "Where the memory lives: 'global' is shared across everything, 'workstream' is private to this workstream, 'user' follows the acting user across workstreams, and 'project' is the shared store of the project this voice session is attached to. A voice session has the same scopes as an interactive session and never reaches 'coordinator'. Left out, save/get/delete use 'project' when a project is attached and 'global' otherwise, and search/list cover every scope you can see. A scope you name is used exactly."
         }
       }
     }

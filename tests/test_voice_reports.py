@@ -13,17 +13,18 @@ fresh session object).
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from tests._session_helpers import make_registered_session, make_session
+from tests._session_helpers import make_registered_session, make_session, prepare_call
 from turnstone.console.coordinator_adapter import CoordinatorAdapter
 from turnstone.core.personas import PersonaSnapshot
 from turnstone.core.storage._registry import init_storage, is_storage_initialized, reset_storage
 from turnstone.core.storage._utils import VOICE_REPORT_BODY_MAX_BYTES
-from turnstone.core.tools import COORDINATOR_TOOLS, VOICE_COORDINATOR_TOOLS
+from turnstone.core.tools import BUILTIN_TOOL_NAMES, COORDINATOR_TOOLS, VOICE_COORDINATOR_TOOLS
 from turnstone.core.voice_config import VOICE_REPORT_STATES
 from turnstone.core.workstream import Workstream, WorkstreamKind
 
@@ -94,7 +95,8 @@ def test_a_voice_session_is_built_with_the_swap(storage: Any) -> None:
 def test_a_voice_session_prepares_a_local_preview(storage: Any) -> None:
     """A voice turn can dispatch the tool without approval or a spinner."""
     session = _voice_session()
-    item = session._prepare_tool(
+    item = prepare_call(
+        session,
         {
             "id": "c1",
             "type": "function",
@@ -102,11 +104,34 @@ def test_a_voice_session_prepares_a_local_preview(storage: Any) -> None:
                 "name": "open_preview",
                 "arguments": '{"target": "chart.png"}',
             },
-        }
+        },
     )
     assert "error" not in item
     assert item["target_kind"] == "path"
     assert item["needs_approval"] is False
+
+
+def test_voice_tool_text_names_only_tools_voice_has() -> None:
+    """The spawn tools tell a text coordinator to wait on its children.
+
+    Voice has no wait, and dispatch refuses a tool the request did not send, so
+    the same sentence would steer a spoken turn into a refused call.
+    """
+    tools = _voice_session()._get_active_tools()
+    # A name that is also a plain word (search, watch) may be meant as the word.
+    lacking = {n for n in BUILTIN_TOOL_NAMES - _names(tools) if "_" in n or n == "bash"}
+    assert "wait_for_workstream" in lacking
+    named = {
+        (tool["function"]["name"], name)
+        for tool in tools
+        for name in lacking
+        if re.search(rf"\b{name}\b", json.dumps(tool["function"]))
+    }
+    assert not named
+
+    plain = {t["function"]["name"]: t["function"] for t in _plainer_session()._get_active_tools()}
+    for spawn in ("spawn_workstream", "spawn_batch"):
+        assert "wait_for_workstream(ws_ids=" in plain[spawn]["description"]
 
 
 def test_voice_surface_is_the_coordinator_surface_plus_the_swap() -> None:
@@ -603,12 +628,14 @@ def test_voice_wait_call_is_refused_before_it_blocks(storage: Any) -> None:
     """The tool is not offered, but a replayed transcript can still call it.
 
     A voice turn that parks in ``wait_for_workstream`` is the exact failure
-    this slice exists to remove, so the preparer refuses it outright - the
-    client is never asked to block.
+    this slice exists to remove.  A voice request never offers the tool, so
+    dispatch refuses the call before a preparer sees it - the client is never
+    asked to block.
     """
     session = _voice_session()
     session._coord_client = MagicMock()
-    item = session._prepare_tool(
+    item = prepare_call(
+        session,
         {
             "id": "call-w",
             "type": "function",
@@ -616,17 +643,19 @@ def test_voice_wait_call_is_refused_before_it_blocks(storage: Any) -> None:
                 "name": "wait_for_workstream",
                 "arguments": json.dumps({"ws_ids": [_CHILD]}),
             },
-        }
+        },
     )
     assert "error" in item
-    assert "not available in a voice session" in item["error"]
+    assert "is not available now" in item["error"]
+    assert "execute" not in item
     session._coord_client.wait_for_workstream.assert_not_called()
 
 
 def test_a_text_coordinator_can_still_prepare_the_wait(storage: Any) -> None:
     session = _plainer_session()
     session._coord_client = MagicMock()
-    item = session._prepare_tool(
+    item = prepare_call(
+        session,
         {
             "id": "call-w",
             "type": "function",
@@ -634,7 +663,7 @@ def test_a_text_coordinator_can_still_prepare_the_wait(storage: Any) -> None:
                 "name": "wait_for_workstream",
                 "arguments": json.dumps({"ws_ids": [_CHILD]}),
             },
-        }
+        },
     )
     assert "error" not in item
     assert item["func_name"] == "wait_for_workstream"
@@ -642,7 +671,8 @@ def test_a_text_coordinator_can_still_prepare_the_wait(storage: Any) -> None:
 
 class TestVoiceReportTool:
     def _prepared(self, session: Any, action: str, report_id: str) -> dict[str, Any]:
-        item = session._prepare_tool(
+        item = prepare_call(
+            session,
             {
                 "id": "call-1",
                 "type": "function",
@@ -650,7 +680,7 @@ class TestVoiceReportTool:
                     "name": "voice_report",
                     "arguments": json.dumps({"action": action, "report_id": report_id}),
                 },
-            }
+            },
         )
         return item
 
@@ -713,9 +743,14 @@ class TestVoiceReportTool:
     def test_a_text_coordinator_is_refused(self, storage: Any) -> None:
         report = _report(storage)
         session = _plainer_session()
+        # Dispatch refuses it, because a text coordinator's request never offers the tool.
         item = self._prepared(session, "read", report["report_id"])
-        assert "error" in item
-        assert "voice session" in item["error"]
+        assert "is not available now" in item["error"]
+        assert "execute" not in item
+        # The preparer holds the same line by itself, so a report stays closed to a text
+        # coordinator whatever its request offered.
+        args = {"action": "read", "report_id": report["report_id"]}
+        assert "voice session" in session._prepare_voice_report("call-1", args)["error"]
 
     def test_bad_arguments_are_refused_at_prepare(self, storage: Any) -> None:
         session = _voice_session()

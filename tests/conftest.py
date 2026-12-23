@@ -765,6 +765,9 @@ def make_config_store():
                 defn = SETTINGS.get(key)
                 return defn.default if defn else None
 
+            def stored_keys(self) -> frozenset[str]:
+                return frozenset(overrides)
+
         return _ConfigStoreDouble()
 
     return _make
