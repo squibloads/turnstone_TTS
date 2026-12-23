@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "turnstone"
-version = "1.9.4"
+version = "1.9.5"
 description = "Multi-node AI orchestration platform with tool use, agent routing, and cluster simulation."
 readme = "README.md"
 license = "Apache-2.0"
@@ -53,7 +53,11 @@ dependencies = [
     # The guarded URL transport supplies a backend that dials screened addresses.
     # Released in lockstep with httpx2, which pins the matching version.
     "httpcore2>=2.16.2,<3",
-    "mcp>=2.3,<3",
+    # From 2.4 the SDK stops checking each list or map at its first invalid item, so an invalid
+    # catalog page reports only what it found in its first invalid entry (and the page's own
+    # fields), and a fix can reveal more; the catalog error's count and its tests are written
+    # for that.
+    "mcp>=2.4,<3",
     # Checks each MCP tool's input schema against its dialect's metaschema before the tool is
     # published. The floor is mcp's own.
     "jsonschema>=4.20",
@@ -91,7 +95,7 @@ Issues = "https://github.com/turnstonelabs/turnstone/issues"
 test = ["pytest>=9.0", "pytest-cov>=6.0", "slack-bolt>=1.18", "aiohttp>=3.9", "fonttools[woff]>=4.66.1,<5"]
 # ruff stays equal to the ruff-pre-commit rev in .pre-commit-config.yaml, which CI's lint job runs,
 # so a local check reports what CI reports.
-dev = ["ruff==0.17.6", "mypy>=1.14"]
+dev = ["ruff==0.17.7", "mypy>=1.14"]
 discord = ["discord.py>=2.4"]
 slack = ["slack-bolt>=1.18", "aiohttp>=3.9"]
 all = ["turnstone[discord,slack]"]
@@ -125,7 +129,7 @@ include = [
   "turnstone/shared_static/katex-0.19.1/**/*",
   "turnstone/shared_static/hljs-11.12.0/**/*",
   "turnstone/shared_static/mermaid-12.4.1/**/*",
-  "turnstone/shared_static/hls-1.7.4/**/*",
+  "turnstone/shared_static/hls-1.7.5/**/*",
   "turnstone/shared_static/inter-4.001.1/**/*",
   "turnstone/shared_static/jetbrains-mono-2.304/**/*",
   "turnstone/shared_static/dejavu-sans-2.37/**/*",
