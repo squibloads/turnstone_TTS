@@ -177,8 +177,8 @@ A user message flows through the system as follows:
      +--- Yes --> _emit_state("running")
                     |
                     v
-                  _execute_tools(tool_calls)  <--- four-phase pipeline (see below)
-                    |
+                  _execute_tools(tool_calls, offer=result.offer)
+                    |                       <--- four-phase pipeline (see below)
                     v
                   append tool results to self.messages
                     |
@@ -205,6 +205,8 @@ Tool execution is a four-phase process:
 Phase 1: PREPARE (serial)
   For each tool_call:
     _prepare_tool(tc)
+      -> refuse a tool the request did not offer, or one an operator revoked
+         (the offer is the tool list that request sent: ModelTurnResult.offer)
       -> parse JSON arguments (with regex fallback for malformed JSON)
       -> dispatch to _prepare_{tool_name}(call_id, args)
       -> validate inputs, build preview text
@@ -354,7 +356,8 @@ class SessionUI(Protocol):
 `on_turn_start` fires at the top of each iteration of the send-loop;
 `on_turn_committed` fires immediately after `messages.append(assistant_msg)`.
 `SessionUIBase` uses both to reset the per-turn inflight buffers
-(`_ws_inflight_content` / `_ws_inflight_reasoning` / `_ws_inflight_seq`)
+(`_ws_inflight_content` / `_ws_inflight_reasoning`, and the
+`_ws_inflight_overflow_from` marks for the text past their cap)
 that fuel the SSE refresh-resume `in_progress_snapshot` event — see
 the per-workstream events stream in
 [`docs/api-reference.md`](api-reference.md#get-v1apiworkstreamsws_idevents).
@@ -878,6 +881,7 @@ turnstone metadata keys:
 | `primary_key` | `str` | Fallback argument name for bare-string JSON recovery |
 | `kind_variants` | `object` | Override descriptions or parameter schemas for a workstream kind |
 | `cwd_note` / `workspace_note` | `str` | Append a session-specific path note without mutating the shared schema constants |
+| `only_with_tool` | `object` | Remove description text that names another tool from a request that does not send that tool |
 
 Example (`read_file.json`):
 
@@ -1034,7 +1038,11 @@ from a healthy connection do not trip the breaker, and neither does a result
 that does not match the protocol's schema or that the client refuses (a 2026-07-28
 request for input). One malformed entry fails its whole
 catalog list, so the connect publishes nothing and the server's status names
-the entry and the field. A static server also withdraws the tools, resources
+the entry and the field. The SDK stops checking each list or map at its first
+malformed item, the catalog list and those inside an entry alike, so the status
+counts only the errors reported for that entry and the page's own fields, and a
+fix can reveal another error in the same entry or the next malformed entry. A
+static server also withdraws the tools, resources
 and prompts kept from its last good connect (syncing its prompt templates), and
 is retried every 5 min rather than on the health loop's reconnect backoff. When
 the cooldown expires (half-open), the next operation attempt triggers automatic
@@ -1155,7 +1163,7 @@ ChatSession
 | `ModelLane` | Frozen per-loop provider/client/model binding, capabilities, sampling knobs, registry reference, and backend-auth seam |
 | `RerankLane` | Frozen per-batch binding to a registry-owned rerank runtime, stable alias admission gate, and registry/config version witnesses |
 | `ResolvedModelBinding` | A `ModelLane`, its immutable `ModelConfig`, and the registry generation read in the same snapshot |
-| `ModelTurnResult` | Canonical assistant `Turn`, tool-call dispatch mirror, serving-lane provenance, usage, and exact lowered wire facts |
+| `ModelTurnResult` | Canonical assistant `Turn`, tool-call dispatch mirror, the offer (`ToolOffer`: the tool list the request sent, which is all its reply may call), serving-lane provenance, usage, and exact lowered wire facts |
 | `ModelCapabilities` | `context_window`, `max_output_tokens`, `supports_temperature`, `token_param`, `thinking_mode`, `supports_effort`, `supports_web_search`, `supports_tool_search`, `supports_vision`, `supports_reasoning_replay`, `supports_verbosity`, `verbosity`, `supports_pro_mode`, `reasoning_mode` |
 | `UsageInfo` | `prompt_tokens`, `completion_tokens`, `total_tokens`, `cache_creation_tokens`, `cache_read_tokens` |
 
@@ -1900,7 +1908,8 @@ ChatSession / SessionManager / HTTP lifecycle
 full-text search). Select via `[database]` in `config.toml`, CLI flags, or
 environment variables (`TURNSTONE_DB_BACKEND`, `TURNSTONE_DB_URL`).
 
-Schema migrations are managed by Alembic and run automatically on startup.
+Schema migrations are managed by Alembic and run automatically on startup;
+a migration that fails stops the start, on SQLite as on PostgreSQL.
 Existing SQLite databases created before the migration system are auto-stamped
 at the baseline revision.
 
@@ -2307,7 +2316,9 @@ degraded ──(any success)─────────────────�
   `turnstone_backend_up` metric. A backend transition sends the event; a
   reload, or the 10-second aggregate tick, sends it when the summary changed,
   so a path that changes it without saying so reaches the console within a
-  tick. The console stores the node's verdict instead of deriving its own.
+  tick. The console stores the node's verdict instead of deriving its own,
+  and sends open pages the node's record as a `node_updated` event when its
+  health, reachability or version changes.
 
 ### Rate Limiting
 
