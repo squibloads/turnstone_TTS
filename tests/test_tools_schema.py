@@ -70,7 +70,7 @@ class TestToolsMetadata:
         assert len(TASK_AGENT_TOOLS) == 13
 
     def test_coordinator_tools_count(self):
-        # 17 = the plain coordinator surface.  voice_report carries
+        # 18 = the plain coordinator surface.  voice_report carries
         # coordinator-kind metadata but is voice-only, and
         # wait_for_workstream is voice-excluded; the two lists trade exactly
         # one tool that way (pinned in test_voice_reports.py).  Voice also
@@ -78,8 +78,8 @@ class TestToolsMetadata:
         # voice is its own surface between coordinator and interactive.
         from turnstone.core.tools import COORDINATOR_TOOLS, VOICE_COORDINATOR_TOOLS
 
-        assert len(COORDINATOR_TOOLS) == 17
-        assert len(VOICE_COORDINATOR_TOOLS) == 18
+        assert len(COORDINATOR_TOOLS) == 18
+        assert len(VOICE_COORDINATOR_TOOLS) == 19
         assert {t["function"]["name"] for t in COORDINATOR_TOOLS} == {
             "spawn_workstream",
             "spawn_batch",
@@ -118,6 +118,12 @@ class TestToolsMetadata:
             # other MCP-backed action.
             "read_resource",
             "use_prompt",
+            # ``recall`` is dual-kind so a coordinator can get back what
+            # compaction truncated: the compaction summary and the resume
+            # nudge point a session at ``recall``, and a tool that is not
+            # in a request cannot be called.  It returns what the acting
+            # user may see, as on an interactive session.
+            "recall",
         }
 
     def test_auto_approve_sets_match(self):
