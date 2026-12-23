@@ -95,7 +95,8 @@ def test_a_voice_session_is_built_with_the_swap(storage: Any) -> None:
 def test_a_voice_session_prepares_a_local_preview(storage: Any) -> None:
     """A voice turn can dispatch the tool without approval or a spinner."""
     session = _voice_session()
-    item = session._prepare_tool(
+    item = prepare_call(
+        session,
         {
             "id": "c1",
             "type": "function",
@@ -103,7 +104,7 @@ def test_a_voice_session_prepares_a_local_preview(storage: Any) -> None:
                 "name": "open_preview",
                 "arguments": '{"target": "chart.png"}',
             },
-        }
+        },
     )
     assert "error" not in item
     assert item["target_kind"] == "path"
