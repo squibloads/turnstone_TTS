@@ -448,12 +448,11 @@ class TestKindFilter:
 
 
 class TestVoiceSkip:
-    """A voice coordinator has no ``wait_for_workstream``.
+    """A voice coordinator gets neither the liveness nor the advice wake.
 
-    Both nudge bodies end by telling the model to block on that tool, so a
-    voice session gets neither the liveness nor the advice wake: finished
-    children leave a report row the next spoken turn offers instead, and an
-    unprompted wake would make a voice session speak on its own.
+    Finished children leave a report row the next spoken turn offers
+    instead, and an unprompted wake would make a voice session speak on
+    its own.
     """
 
     def test_voice_coordinator_gets_no_nudge_at_all(self):
