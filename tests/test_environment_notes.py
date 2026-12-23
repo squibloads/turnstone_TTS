@@ -13,6 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from tests._js_harness_helpers import extract_braced, node_skip, run_node_source
 from tests._session_helpers import make_session
 from tests.test_voice_docs import heading_slugs
 from turnstone.core.settings_registry import SETTINGS_DOCS_URL, validate_key
@@ -121,6 +122,33 @@ def test_environment_notes_setting_is_registered() -> None:
     assert defn.section == "session"
     assert defn.help
     assert defn.reference_url == SETTINGS_DOCS_URL + "#environment-notes"
+
+
+@node_skip
+def test_the_settings_page_keeps_line_breaks_in_the_notes() -> None:
+    """A one-line box drops the line breaks of the text it shows.
+
+    The notes are free text that goes into every prompt as written.  In a
+    one-line box, any edit to them on the Settings page would join the
+    operator's lines into one.
+    """
+    script = _ROOT / "turnstone" / "console" / "static" / "admin.js"
+    render = extract_braced(
+        script.read_text(encoding="utf-8"), "function _renderSettingRow(item) {"
+    )
+    result = run_node_source(
+        render
+        + r"""
+import assert from "node:assert/strict";
+function escapeHtml(s) { return s.replaceAll("<", "&lt;").replaceAll(">", "&gt;"); }
+const html = _renderSettingRow({key: "session.environment_notes", description: "Notes",
+                                type: "str", value: "\nHost files: /host\nScratch: /srv\n"});
+assert.match(html, /<textarea [^>]*data-setting-key="session.environment_notes"/);
+// The HTML parser consumes the first newline after <textarea>, so one is written for it.
+assert.ok(html.includes(">\n\nHost files: /host\nScratch: /srv\n</textarea>"));
+"""
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_environment_notes_docs_anchor_exists() -> None:
