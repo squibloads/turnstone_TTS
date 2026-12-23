@@ -4134,7 +4134,10 @@ function _renderSettingRow(item) {
       '" rows="6" spellcheck="false">' +
       escapeHtml(String(item.value != null ? item.value : "")) +
       "</textarea>";
-  } else if (item.key === "session.instructions") {
+  } else if (
+    item.key === "session.instructions" ||
+    item.key === "session.environment_notes"
+  ) {
     // HTML drops the first newline after <textarea>. Preserve user-entered leading lines.
     html +=
       '<textarea rows="8" data-setting-key="' +
