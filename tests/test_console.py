@@ -4,6 +4,8 @@ import asyncio
 import json
 import logging
 import queue
+import re
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import ANY, MagicMock
@@ -47,6 +49,17 @@ from tests._coord_test_helpers import MockStorage  # noqa: E402, F401
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+_SDK_TS = Path(__file__).resolve().parent.parent / "sdk/typescript/src"
+
+
+def _ts_interface_fields(name: str) -> set[str]:
+    """The field names of ``export interface <name>`` in the TypeScript SDK's types."""
+    types_ts = (_SDK_TS / "types.ts").read_text()
+    match = re.search(r"export interface " + name + r" \{(.*?)\n\}", types_ts, re.S)
+    assert match is not None, name
+    return set(re.findall(r"^\s*(\w+)\??:", match.group(1), re.M))
 
 
 def _make_collector(storage=None, discovery_interval=999):
@@ -946,6 +959,254 @@ class TestCollectorDelta:
         c._apply_delta("node-a", {"type": "health_changed", "backend_status": "degraded"})
 
         assert c._nodes["node-a"].health == {"status": "ok", "backend": {"status": "up"}}
+
+    def test_a_changed_verdict_sends_listeners_the_node_record(self):
+        # Open pages show a node's verdict without a reload (#1667): the event carries the
+        # node's snapshot entry without its workstream list.
+        c = _make_collector()
+        c._nodes["node-a"] = NodeSnapshot(
+            node_id="node-a",
+            server_url="http://a:8080",
+            health={
+                "status": "degraded",
+                "version": "1.9",
+                "backend": {"status": "up"},
+                "default_model": {"alias": "", "loaded": False},
+            },
+            workstreams={"ws1": {"id": "ws1", "name": "test", "state": "idle"}},
+        )
+        q: queue.Queue[dict] = queue.Queue()
+        c.register_listener(q)
+
+        c._apply_delta(
+            "node-a",
+            {
+                "type": "health_changed",
+                "status": "ok",
+                "backend": {"status": "up"},
+                "default_model": {"alias": "m", "loaded": True},
+            },
+        )
+
+        events = [q.get_nowait() for _ in range(q.qsize())]
+        expected = {
+            "type": "node_updated",
+            "node_id": "node-a",
+            "server_url": "http://a:8080",
+            "max_ws": 10,
+            "reachable": True,
+            "reachable_reason": "",
+            "version": "1.9",
+            "health": {
+                "status": "ok",
+                "version": "1.9",
+                "backend": {"status": "up"},
+                "default_model": {"alias": "m", "loaded": True},
+            },
+            "aggregate": {},
+        }
+        assert events == [expected]
+        [entry] = [n for n in c.get_snapshot()["nodes"] if n["node_id"] == "node-a"]
+        del entry["workstreams"]
+        from_snapshot = {"type": "node_updated", **entry}
+        assert from_snapshot == expected
+
+    def test_one_field_list_for_the_record_the_schema_and_the_sdk_types(self):
+        # node_updated carries the snapshot entry minus its workstreams (#1667): the collector's
+        # record, the pydantic schema, the Python SDK event and the TypeScript type list the same
+        # fields, so one can't gain or lose a field alone.
+        from dataclasses import fields
+
+        from turnstone.api.console_schemas import ClusterSnapshotNode
+        from turnstone.sdk.events import NodeUpdatedEvent
+
+        c = _make_collector()
+        with c._lock:
+            record = c._node_record_locked(NodeSnapshot(node_id="node-a"))
+        record_fields = set(record)
+        schema_fields = set(ClusterSnapshotNode.model_fields) - {"workstreams"}
+        event_fields = {f.name for f in fields(NodeUpdatedEvent)} - {"type"}
+        events_ts = (_SDK_TS / "events.ts").read_text()
+        ts_fields = _ts_interface_fields("ClusterSnapshotNode") - {"workstreams"}
+        ts_union = re.search(r"export type ClusterEvent =(.*?);", events_ts, re.S)
+        assert ts_union is not None
+        ts_members = set(re.findall(r"\|\s*(\w+)", ts_union.group(1)))
+
+        assert schema_fields == record_fields
+        assert event_fields == record_fields
+        assert ts_fields == record_fields
+        assert 'NodeUpdatedEvent = Omit<ClusterSnapshotNode, "workstreams">' in events_ts
+        assert "NodeUpdatedEvent" in ts_members
+
+    def test_the_node_list_and_detail_models_declare_what_the_collector_sends(self):
+        # The Python SDK validates these replies into the models and drops any key a model leaves
+        # out, which is how reachable_reason went missing (#1667). The nodes list still sends
+        # three keys its model leaves out; the console server adds metadata to the node detail.
+        from turnstone.api.console_schemas import ClusterNodeInfo, NodeDetailResponse
+
+        c = _make_collector()
+        c._nodes["node-a"] = NodeSnapshot(node_id="node-a", server_url="http://a:8080")
+        rows, _total = c.get_nodes()
+        detail = c.get_node_detail("node-a")
+        assert detail is not None
+        list_model = set(ClusterNodeInfo.model_fields)
+        detail_model = set(NodeDetailResponse.model_fields)
+        sent_not_declared = set(rows[0]) - list_model
+        declared_not_sent = list_model - set(rows[0])
+        detail_served = set(detail) | {"metadata"}
+
+        assert sent_not_declared == {"last_seen", "max_ws", "ws_tokens"}
+        assert declared_not_sent == set()
+        assert detail_model == detail_served
+        assert _ts_interface_fields("ClusterNodeInfo") == list_model
+        assert _ts_interface_fields("NodeDetailResponse") == detail_model - {"metadata"}
+
+    def test_a_snapshot_whose_workstreams_are_malformed_stores_nothing(self):
+        # The workstream list is reconciled before any write, so a snapshot that fails there
+        # leaves the node as it was and sends nothing.
+        c = _make_collector()
+        c._nodes["node-a"] = NodeSnapshot(
+            node_id="node-a",
+            server_url="http://a:8080",
+            reachable=False,
+            reachable_reason="ConnectError",
+            health={"status": "ok", "version": "1.9.5"},
+            workstreams={"ws1": {"id": "ws1", "name": "test", "state": "idle"}},
+        )
+        q: queue.Queue[dict] = queue.Queue()
+        c.register_listener(q)
+        malformed = [None, {"a": 1}, ["x"], [{"id": ["x"]}], [{"id": 1}, {"id": "a"}]]
+
+        for workstreams in malformed:
+            with pytest.raises((TypeError, AttributeError)):
+                c._apply_snapshot(
+                    "node-a",
+                    {
+                        "type": "node_snapshot",
+                        "node_id": "node-a",
+                        "health": {"status": "ok", "version": "1.9.6"},
+                        "aggregate": {"total_tokens": 5},
+                        "workstreams": workstreams,
+                    },
+                )
+
+        node = c._nodes["node-a"]
+        assert (node.reachable, node.reachable_reason) == (False, "ConnectError")
+        assert node.health == {"status": "ok", "version": "1.9.5"}
+        assert node.aggregate == {}
+        assert set(node.workstreams) == {"ws1"}
+        assert q.empty()
+
+    def test_a_snapshot_whose_health_is_not_an_object_is_refused_whole(self):
+        # Every reader of the record (get_snapshot, get_overview, node_updated) takes health
+        # and aggregate as dicts; a value that is not an object would make each of them raise.
+        from turnstone.console.collector import MalformedSnapshotError
+
+        c = _make_collector()
+        c._nodes["node-a"] = NodeSnapshot(
+            node_id="node-a",
+            server_url="http://a:8080",
+            health={"status": "ok"},
+            workstreams={"ws1": {"id": "ws1", "name": "test", "state": "idle"}},
+        )
+        q: queue.Queue[dict] = queue.Queue()
+        c.register_listener(q)
+
+        for health, aggregate in (([], {}), (None, {}), ({}, "x"), ({}, None)):
+            with pytest.raises(MalformedSnapshotError):
+                c._apply_snapshot(
+                    "node-a",
+                    {
+                        "type": "node_snapshot",
+                        "node_id": "node-a",
+                        "health": health,
+                        "aggregate": aggregate,
+                        "workstreams": [],
+                    },
+                )
+
+        node = c._nodes["node-a"]
+        assert node.health == {"status": "ok"}
+        assert node.aggregate == {}
+        assert set(node.workstreams) == {"ws1"}
+        assert q.empty()
+
+    def test_a_verdict_that_changes_nothing_sends_nothing(self):
+        # The node reports every backend transition, a backend its default doesn't use
+        # included; the record stays the same, so the cluster stream hears nothing.
+        c = _make_collector()
+        health = {
+            "status": "ok",
+            "backend": {"status": "up"},
+            "default_model": {"alias": "m", "loaded": True},
+        }
+        c._nodes["node-a"] = NodeSnapshot(
+            node_id="node-a", server_url="http://a:8080", health=dict(health)
+        )
+        q: queue.Queue[dict] = queue.Queue()
+        c.register_listener(q)
+
+        c._apply_delta("node-a", {"type": "health_changed", "backend_status": "degraded", **health})
+
+        assert q.empty()
+
+    def test_aggregate_and_ws_state_deltas_send_no_node_record(self):
+        # Aggregate ticks stay off the cluster stream (#1667): no page shows their numbers, and
+        # the next node-level change carries the latest.
+        c = _make_collector()
+        c._nodes["node-a"] = NodeSnapshot(
+            node_id="node-a",
+            server_url="http://a:8080",
+            health={"status": "ok"},
+            workstreams={"ws1": {"id": "ws1", "name": "test", "state": "idle"}},
+        )
+        q: queue.Queue[dict] = queue.Queue()
+        c.register_listener(q)
+
+        c._apply_delta(
+            "node-a",
+            {
+                "type": "aggregate",
+                "total_tokens": 5000,
+                "total_tool_calls": 42,
+                "active_count": 1,
+                "total_count": 1,
+            },
+        )
+        c._apply_delta("node-a", {"type": "ws_state", "ws_id": "ws1", "state": "running"})
+
+        types = [q.get_nowait()["type"] for _ in range(q.qsize())]
+        assert types == ["cluster_state"]
+
+    def test_a_reconnect_sends_the_node_record_after_its_workstream_events(self):
+        c = _make_collector()
+        c._nodes["node-a"] = NodeSnapshot(
+            node_id="node-a",
+            server_url="http://a:8080",
+            reachable=False,
+            reachable_reason="ConnectError",
+            health={"status": "ok", "version": "1.9.5"},
+        )
+        q: queue.Queue[dict] = queue.Queue()
+        c.register_listener(q)
+
+        c._apply_snapshot(
+            "node-a",
+            {
+                "type": "node_snapshot",
+                "node_id": "node-a",
+                "health": {"status": "ok", "version": "1.9.6"},
+                "aggregate": {},
+                "workstreams": [{"id": "ws1", "name": "one", "state": "idle"}],
+            },
+        )
+
+        events = [q.get_nowait() for _ in range(q.qsize())]
+        types = [e["type"] for e in events]
+        assert types == ["ws_created", "node_updated"]
+        updated = events[1]
+        assert (updated["reachable"], updated["reachable_reason"]) == (True, "")
+        assert updated["version"] == "1.9.6"
 
     def test_apply_delta_aggregate(self):
         c = _make_collector()
@@ -2226,8 +2487,7 @@ class TestConsoleProxy:
 
         sse_client = httpx2.AsyncClient(transport=httpx2.MockTransport(reply))
         client.app.state.proxy_sse_client = sse_client
-        # The relay's headers are already sent when it connects upstream, so an
-        # exception escaping it would still read as an empty 200 unless raised here.
+        # A transport failure must end cleanly, even with server exceptions enabled.
         strict = TestClient(client.app, headers=_TEST_AUTH_HEADERS)
         try:
             resp = strict.get(f"/node/node-a/v1/api/workstreams/{'a' * 32}/events")
@@ -3132,6 +3392,8 @@ class TestSSEProxy:
 
     def test_proxy_sse_preserves_pings_and_events(self):
         """SSE proxy should forward ping comments and events verbatim."""
+        import httpx2
+
         from turnstone.console.server import _proxy_sse
 
         # Simulate an upstream SSE response with a ping comment and a real event
@@ -3147,14 +3409,11 @@ class TestSSEProxy:
             async def aclose(self):
                 pass
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
         class FakeClient:
-            def stream(self, method, url, **kwargs):
+            def build_request(self, method, url, **kwargs):
+                return (method, url, kwargs)
+
+            async def send(self, request, *, stream=False):
                 return FakeResponse()
 
         class FakeRequest:
@@ -3172,12 +3431,10 @@ class TestSSEProxy:
             response = await _proxy_sse(
                 FakeRequest(), "http://fake:8080", "events", api_prefix="v1/api"
             )
-            assert response.media_type == "text/event-stream"
-            # Collect the streamed bytes
-            chunks: list[bytes] = []
-            async for chunk in response.body_iterator:
-                chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode())
-            body = b"".join(chunks)
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=response)) as browser:
+                reply = await browser.get("http://console/events")
+            assert reply.headers["content-type"].startswith("text/event-stream")
+            body = reply.content
             # Ping comment must be preserved (not filtered)
             assert b": ping" in body
             # Real event must be preserved
@@ -3187,7 +3444,12 @@ class TestSSEProxy:
         asyncio.run(_run())
 
     def test_proxy_sse_upstream_error_status(self):
-        """Non-200 upstream status should yield an error event."""
+        """Non-200 upstream status passes through as the browser-facing
+        status (fatal to the browser's EventSource) — not an in-band
+        error frame on a 200 stream, which the browser native-retries
+        forever (see _proxy_sse's docstring)."""
+
+        import httpx2
 
         from turnstone.console.server import _proxy_sse
 
@@ -3201,14 +3463,11 @@ class TestSSEProxy:
             async def aclose(self):
                 pass
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
         class FakeClient:
-            def stream(self, method, url, **kwargs):
+            def build_request(self, method, url, **kwargs):
+                return (method, url, kwargs)
+
+            async def send(self, request, *, stream=False):
                 return FakeResponse()
 
         class FakeRequest:
@@ -3224,20 +3483,17 @@ class TestSSEProxy:
 
         async def _run():
             response = await _proxy_sse(FakeRequest(), "http://fake:8080", "events")
-            chunks: list[bytes] = []
-            async for chunk in response.body_iterator:
-                chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode())
-            body = b"".join(chunks)
-            assert b"event: error" in body
-            assert b"502" in body
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=response)) as browser:
+                reply = await browser.get("http://console/events")
+            assert reply.status_code == 502
+            body = reply.json()
+            assert body["error"] == "Upstream returned status 502"
 
         asyncio.run(_run())
 
-    def test_proxy_sse_closes_an_idle_upstream_through_uvicorn(self):
-        """Through uvicorn and the console's middleware, the relay closes its upstream connection
-        once the browser's connection closes, while the upstream has nothing more to send. This
-        also pins that uvicorn still reports an ASGI spec under which the response listens for
-        the disconnect."""
+    @pytest.mark.parametrize("before_headers", [True, False])
+    def test_proxy_sse_closes_an_idle_upstream_through_uvicorn(self, before_headers):
+        """A browser disconnect releases the node socket even before the first response byte."""
         import httpx2
         import uvicorn
         from starlette.applications import Starlette
@@ -3246,19 +3502,22 @@ class TestSSEProxy:
         from turnstone.console.server import _build_console_middleware, _proxy_sse
 
         async def _run():
+            upstream_connected = asyncio.Event()
             upstream_eof = asyncio.Event()
 
             async def upstream(reader, writer):
                 await reader.readuntil(b"\r\n\r\n")
-                body = b"data: chunk1\n\n"
-                writer.write(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n"
-                    b"transfer-encoding: chunked\r\n\r\n"
-                    + f"{len(body):x}\r\n".encode()
-                    + body
-                    + b"\r\n"
-                )
-                await writer.drain()
+                upstream_connected.set()
+                if not before_headers:
+                    body = b"data: chunk1\n\n"
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n"
+                        b"transfer-encoding: chunked\r\n\r\n"
+                        + f"{len(body):x}\r\n".encode()
+                        + body
+                        + b"\r\n"
+                    )
+                    await writer.drain()
                 await reader.read()  # idle until the relay drops the connection
                 upstream_eof.set()
                 writer.close()
@@ -3293,10 +3552,13 @@ class TestSSEProxy:
                 port = server.servers[0].sockets[0].getsockname()[1]
                 reader, writer = await asyncio.open_connection("127.0.0.1", port)
                 writer.write(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-                received = b""
-                while b"chunk1" not in received:
-                    received += await asyncio.wait_for(reader.read(4096), 5)
-                writer.close()
+                try:
+                    await asyncio.wait_for(upstream_connected.wait(), 5)
+                    if not before_headers:
+                        await asyncio.wait_for(reader.readuntil(b"chunk1"), 5)
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
                 await asyncio.wait_for(upstream_eof.wait(), 2)
             finally:
                 server.should_exit = True
@@ -3307,7 +3569,8 @@ class TestSSEProxy:
 
         asyncio.run(_run())
 
-    def test_proxy_sse_disconnect_handling(self):
+    @pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+    def test_proxy_sse_disconnect_handling(self, spec_version):
         """The relay stops, and closes its upstream stream, once the browser disconnects, even
         while the upstream has nothing more to send."""
 
@@ -3326,14 +3589,14 @@ class TestSSEProxy:
                     # relay.
                     await asyncio.Event().wait()
 
-                async def __aenter__(self):
-                    return self
-
-                async def __aexit__(self, *args):
+                async def aclose(self):
                     upstream_closed.set()
 
             class FakeClient:
-                def stream(self, method, url, **kwargs):
+                def build_request(self, method, url, **kwargs):
+                    return (method, url, kwargs)
+
+                async def send(self, request, *, stream=False):
                     return FakeResponse()
 
             class FakeRequest:
@@ -3359,10 +3622,7 @@ class TestSSEProxy:
                     bodies.append(message["body"])
                     first_sent.set()
 
-            # The ASGI spec version uvicorn reports, under which the response listens for the
-            # disconnect itself (the uvicorn test above checks the real server). Under 2.4 nothing
-            # reads the disconnect, so the relay waits on its idle upstream and this times out.
-            scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+            scope = {"type": "http", "asgi": {"spec_version": spec_version}}
             await asyncio.wait_for(response(scope, receive, send), timeout=5)
             return bodies, upstream_closed.is_set()
 
