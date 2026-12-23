@@ -43,11 +43,11 @@ The branch `feat/voice-safety` holds everything. It is upstream `main` as of 202
 
 **If you already run Turnstone from a clone on the same machine, read this first.** Both copies use the same Compose project name (`turnstone`), the same image name (`turnstone:local`) and the same ports, so the commands below would replace your image and take over your containers and database. To keep the two apart:
 
-1. Stop your own stack: `docker compose stop` in your clone.
+1. Log out of your own Turnstone in the browser, then stop its stack: `docker compose stop` in your clone. Both copies use the same address and, by default, the same sign-in secret, so this copy would accept your old sign-in and never ask you to create an account.
 2. After cloning this fork, replace `turnstone:local` with `turnstone:voice` everywhere in its `compose.yaml`.
 3. In the commands below, write `docker compose -p turnstone-voice` instead of `docker compose`.
 
-This copy then has its own image and its own, empty database. To go back, stop it and start your own stack again. Do not point it at a database you want to keep: this branch adds its own migrations, and a database it has touched will not go back to stock Turnstone cleanly.
+This copy then has its own image and its own, empty database. To go back, log out of it, stop it, and start your own stack again. Do not point it at a database you want to keep: this branch adds its own migrations, and a database it has touched will not go back to stock Turnstone cleanly.
 
 ```bash
 git clone --branch feat/voice-safety https://github.com/squibloads/turnstone_TTS
@@ -62,10 +62,16 @@ Open https://localhost:8443. The browser warns about the certificate, because th
 
 Then turn voice on:
 
-1. **Models.** Add your chat model as usual. Add one model for speech synthesis (for example OpenAI `gpt-4o-mini-tts`, or a local Kokoro or vLLM-Omni endpoint) and one for transcription (a Whisper-style model). If a model's name does not show what it does (`kokoro`, for example), tick **Speech (TTS)** or **Transcription (STT)** among its capabilities, or the next step will not offer it.
-2. **Models → Roles.** Set the text-to-speech role and the speech-to-text role to those two models. Each feature stays hidden until its role is set.
+1. **Admin → Models.** Add your chat model with **+ Add Model**. Then add one model for speech synthesis (for example OpenAI `gpt-4o-mini-tts`, or a local Kokoro or vLLM-Omni endpoint) and one for transcription (a Whisper-style model).
+   - For a model server on this same machine, write `host.docker.internal` instead of `localhost` in the Base URL, because Turnstone runs in containers. On Linux, that server must also listen on more than `127.0.0.1`.
+   - If a model's name does not show what it does (`kokoro`, for example), tick **Speech (TTS)** or **Transcription (STT)** among its capabilities, or the next step will not offer it.
+   - When all the models are in, press **Sync to Nodes** on the same page. Until you do, the server nodes, which run ordinary sessions and background agents, do not have them.
+2. **Admin → Models → Roles.** Set the text-to-speech role and the speech-to-text role to those two models. Each feature stays hidden until its role is set.
 3. **Admin → Voice.** Set the voice name your speech model expects. For hands-free use, also turn on **Stop dictation automatically when you stop talking**: without it, a spoken turn ends only when you press the microphone button. Then reload the page. The other settings have working defaults.
-4. **Use it.** The speaker button reads a reply. The microphone button dictates. For a hands-free session, choose **Voice** when you start a new session. In a coordinator session that is already open, the **Voice** button turns on the hands-free loop, but without the voice persona and its agent reports.
+4. **Use it.** The speaker button reads a reply. The microphone button dictates. For a hands-free session, choose **Voice** when you start a new session.
+   - Talking needs no clicks, but starting a background agent waits for your approval on the screen, and so do that agent's commands, web searches, page fetches and file changes. **Approve all** stops the questions about that tool for the rest of that one session. An agent's prompt has that button only in the agent's own session (click the agent's name to open it).
+   - **Enable Smart Approvals** under **Admin → Judge** (off by default) lets a model approve the calls it judges safe. Unless you choose a judge model, that is the session's own model. It approves only when it is at least 95% confident (`confidence_threshold` on the same page), so starting an agent may still ask.
+   - In a coordinator session that is already open, the **Voice** button turns on the hands-free loop, but without the voice persona and its agent reports.
 
 `docs/voice.md` on the branch documents every setting.
 
