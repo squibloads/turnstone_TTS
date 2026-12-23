@@ -66,6 +66,7 @@ class ClusterNodeInfo(BaseModel):
     total_tokens: int = 0
     started: float = 0.0
     reachable: bool = True
+    reachable_reason: str = ""
     health: dict[str, Any] = Field(default_factory=dict)
     version: str = ""
 
@@ -126,6 +127,7 @@ class NodeDetailResponse(BaseModel):
     workstreams: list[ClusterWorkstreamInfo] = []
     aggregate: dict[str, int] = Field(default_factory=dict)
     reachable: bool = True
+    reachable_reason: str = ""
     metadata: list[NodeMetadataEntry] = Field(default_factory=list)
 
 
@@ -139,6 +141,7 @@ class ClusterSnapshotNode(BaseModel):
     server_url: str = ""
     max_ws: int = 10
     reachable: bool = True
+    reachable_reason: str = ""
     version: str = ""
     health: dict[str, Any] = Field(default_factory=dict)
     aggregate: dict[str, int] = Field(default_factory=dict)
@@ -1446,7 +1449,9 @@ class PersonaInfo(BaseModel):
         default=None,
         description=(
             "Tool visibility set: null = unrestricted, [] = no tools, [names] = "
-            "exact set (include 'tool_search' to keep the set soft/expandable)"
+            "the tools listed (include 'tool_search' to keep the set soft/expandable). "
+            "'bash' brings 'bash_output' and 'kill_shell': they are not chosen "
+            "separately, and a list that names them is returned without them"
         ),
     )
     mcp_enabled: bool = True
@@ -1515,7 +1520,8 @@ class ListPersonasResponse(BaseModel):
         description=(
             "Per-kind builtin tool names (plus the synthetic 'tool_search') "
             "for the visibility checklist — derived server-side so clients "
-            "never hand-mirror the inventory"
+            "never hand-mirror the inventory. A tool that only comes with "
+            "another is not listed ('bash_output' and 'kill_shell' come with 'bash')"
         ),
     )
 
