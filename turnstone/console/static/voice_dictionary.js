@@ -66,9 +66,12 @@
   // heading around us, so the loader replaces this panel, never the host's
   // other children.  The shelf lives outside it (see ensureShelf).
   let _panel = null;
-  let _editIndex = -1;
+  // The entry the form was opened for; null for a new one.  The entry and not its row
+  // number: the list can be loaded again under an open form or dialog.
+  let _editing = null;
   let _kind = "respelling";
   let _shelf = null;
+  let _listSaving = false;
   // Guards against an older GET landing after a newer one (tab re-entry).
   let _loadSeq = 0;
 
@@ -82,6 +85,26 @@
 
   function _caseKey(term) {
     return term.toLowerCase();
+  }
+
+  /** What makes two entries the same one, as voice_config's _entry_key has it: the
+   *  term, whatever its case unless the entry matches case, and match_case. */
+  function _entryKey(entry) {
+    return entry.match_case
+      ? entry.term + "\u0000case"
+      : _caseKey(entry.term) + "\u0000fold";
+  }
+
+  /** Where `entry` is in `entries` now, or -1. */
+  function _indexOfEntry(entries, entry) {
+    const wanted = _entryKey(entry);
+    return entries.findIndex(function (item) {
+      return _entryKey(item) === wanted;
+    });
+  }
+
+  function _goneText(entry) {
+    return "\u201c" + entry.term + "\u201d is no longer in the list";
   }
 
   /** Tolerant read, mirroring parse_dictionary: bad JSON -> [], bad entries
@@ -136,7 +159,7 @@
       if (badPhrase) continue;
       if (!respelling && !ipa && !hears.length) continue;
 
-      const key = _caseKey(term) + (matchCase ? "\u0000case" : "\u0000fold");
+      const key = _entryKey({ term: term, match_case: matchCase });
       if (!out.has(key) && out.size >= MAX_ENTRIES) continue;
       out.delete(key);
       out.set(key, {
@@ -573,6 +596,29 @@
     });
   }
 
+  /** A change sends the whole list, built from the one on the page.  A second change
+   *  built before the first is saved would lack it, and undo it on the server.  So the
+   *  buttons that start one wait for `save`, also when the list is drawn again
+   *  meanwhile (render checks `_listSaving`). */
+  function holdList(save) {
+    const release = function () {
+      _listSaving = false;
+      setListDisabled(false);
+    };
+    _listSaving = true;
+    setListDisabled(true);
+    save.then(release, release);
+    return save;
+  }
+
+  function setListDisabled(disabled) {
+    if (!_panel) return;
+    const buttons = _panel.querySelectorAll(
+      "[data-vd-new], [data-vd-import], [data-vd-edit], [data-vd-delete]",
+    );
+    for (let i = 0; i < buttons.length; i++) buttons[i].disabled = disabled;
+  }
+
   /** Dictionary first, legacy key second: a refused dictionary write leaves
    *  the legacy lines untouched and the import can be retried. */
   function importEntries(entries, legacyRaw) {
@@ -751,7 +797,7 @@
     const shelf = _shelf;
     if (!shelf) return;
     const editing = index >= 0 && index < _entries.length;
-    _editIndex = editing ? index : -1;
+    _editing = editing ? _entries[index] : null;
     const entry = editing
       ? _entries[index]
       : {
@@ -788,7 +834,8 @@
   }
 
   function saveShelf() {
-    const editing = _editIndex >= 0;
+    if (_listSaving) return; // pressed again before the answer
+    const editing = _editing !== null;
     const entry = entryFromFields({
       term: document.getElementById("voice-dict-term").value,
       kind: _kind,
@@ -808,15 +855,19 @@
       showShelfError("The dictionary is limited to " + MAX_ENTRIES + " entries.");
       return;
     }
+    const index = editing ? _indexOfEntry(_entries, _editing) : _entries.length;
+    if (index === -1) {
+      showShelfError(_goneText(_editing));
+      return;
+    }
 
     const next = _entries.slice();
-    if (editing) next[_editIndex] = entry;
-    else next.push(entry);
+    next[index] = entry;
 
     const shelf = _shelf;
     showShelfError("");
     window.TurnstoneHatch.setBusy(shelf, true);
-    putSetting(DICTIONARY_KEY, canonicalJson(next))
+    holdList(putSetting(DICTIONARY_KEY, canonicalJson(next)))
       .then(function () {
         window.TurnstoneHatch.setBusy(shelf, false);
         window.TurnstoneHatch.closeShelf(shelf);
@@ -841,9 +892,14 @@
       "Delete \u201c" + entry.term + "\u201d from the voice dictionary?",
       "Delete",
       function () {
+        const now = _indexOfEntry(_entries, entry);
+        if (now === -1) {
+          showToast(_goneText(entry), "warn");
+          return;
+        }
         const next = _entries.slice();
-        next.splice(index, 1);
-        putSetting(DICTIONARY_KEY, canonicalJson(next))
+        next.splice(now, 1);
+        holdList(putSetting(DICTIONARY_KEY, canonicalJson(next)))
           .then(function () {
             showToast("Entry deleted");
             loadVoiceDictionary(_container);
@@ -857,11 +913,8 @@
 
   function runImport() {
     const button = _panel && _panel.querySelector("[data-vd-import]");
-    if (button) {
-      button.disabled = true;
-      button.textContent = "Importing\u2026";
-    }
-    importEntries(_entries, _legacyRaw)
+    if (button) button.textContent = "Importing\u2026";
+    holdList(importEntries(_entries, _legacyRaw))
       .then(function (result) {
         if (result.imported) {
           showToast(
@@ -908,6 +961,7 @@
     }
     const importButton = _panel.querySelector("[data-vd-import]");
     if (importButton) importButton.addEventListener("click", runImport);
+    if (_listSaving) setListDisabled(true);
 
     const list = _panel.querySelector(".voice-dict-list");
     if (list) {
