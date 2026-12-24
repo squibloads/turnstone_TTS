@@ -9,6 +9,7 @@ every named group/field against them.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -150,3 +151,17 @@ def test_the_voice_mode_setting_is_not_described_as_per_session() -> None:
     headings = [m.group(2) for line in text.splitlines() if (m := _ATX.match(line))]
     assert not [h for h in headings if "for one session" in h.lower()]
     assert "When to turn the setting off" in headings
+
+
+def test_the_half_duplex_section_quotes_the_waiting_lines_the_pane_shows() -> None:
+    """The mic waits for another session's audio or microphone, and the status
+    line is the only thing that says which."""
+    pane = _ROOT / "turnstone" / "console" / "static" / "coordinator" / "coordinator.js"
+    source = pane.read_text(encoding="utf-8")
+    section = _doc_text().split("### Half-duplex", 1)[1].split("\n### ", 1)[0]
+    section = " ".join(section.split())
+    for key in (r"\bwaiting", '"waiting-mic"'):
+        match = re.search(key + r':\s*("[^"\n]+")', source)
+        assert match, f"the pane no longer has a status label for {key}"
+        label = json.loads(match.group(1)).replace("\u2019", "'")
+        assert f"**{label}**" in section
