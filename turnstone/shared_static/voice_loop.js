@@ -33,6 +33,10 @@
 //  required surface; a pane that does not call it still runs the cycle,
 //  because the transcript itself moves listening -> thinking.
 //
+//  stopListening() is called while the loop is still in the state it leaves.
+//  In `transcribing` a clip of the loop's own is on its way and is to be
+//  dropped; in any other state an upload is not the loop's.
+//
 //  setMuted(bool) is the user's mic switch inside the mode.  Muted, the loop
 //  runs every turn exactly as before (replies and worker reports still play)
 //  but never opens the mic: `listening` reports as `muted` instead.  That lets

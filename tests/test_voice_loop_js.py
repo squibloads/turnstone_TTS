@@ -903,6 +903,34 @@ console.log(JSON.stringify(calls.filter((c) => c === "start" || c === "stop")));
 _STARTS = 'const starts = () => calls.filter((c) => c === "start").length;'
 
 
+def test_the_mic_is_closed_before_the_state_moves_on() -> None:
+    """The pane drops an upload only while the loop still says `transcribing`:
+    that is how it tells a clip of the loop's from a dictation made before the
+    mode came on.  So no way out may change the state first."""
+    out = _run(
+        """
+const ways = {
+  off: (l) => l.disable(),
+  typed: (l) => l.onBusy(true),
+  speaker: (l) => l.onManualPlayback({}),
+  other: (l) => l.onOtherPlayback({}),
+  sent: (l) => l.onTranscript("hello"),
+};
+const seen = {};
+for (const [name, leave] of Object.entries(ways)) {
+  seen[name] = [];
+  const l = createVoiceLoop({ stopListening: () => seen[name].push(l.state) });
+  l.enable();
+  l.onMicState("recording");
+  l.onMicState("transcribing");
+  leave(l);
+}
+console.log(JSON.stringify(seen));
+"""
+    )
+    assert out == {name: ["transcribing"] for name in ("off", "typed", "speaker", "other", "sent")}
+
+
 def test_other_audio_while_listening_closes_the_mic_and_waits() -> None:
     out = _run(
         """
