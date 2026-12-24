@@ -467,6 +467,25 @@ console.log(JSON.stringify({ waiting, states, after: look() }));
     assert out["after"] == {"busy": False, "disabled": False}
 
 
+def test_a_recording_that_closes_late_reports_nothing_over_the_next_one() -> None:
+    out = _run(
+        """
+const states = [];
+const m = createMicController({ composer: makeComposer(), base: "", wsId: "w", onState: (s) => states.push(s) });
+m.start(); await tick();
+const old = log.recorders[0], close = old.stop.bind(old);
+old.stop = () => { old.state = "inactive"; };    // it closes later
+m.stop(true); m.stop(true);                      // given up; a busy pane says so twice
+m.start(); await tick();                         // the next recording has begun
+close(); await tick();                           // ... and only now the old one has closed
+const late = states.slice();
+m.stop(false); await tick();
+console.log(JSON.stringify({ late, states }));
+"""
+    )
+    assert out == {"late": ["recording"], "states": ["recording", "transcribing", "idle"]}
+
+
 def test_a_transcript_that_a_newer_recording_overtook_is_not_handed_over() -> None:
     """A dictation still being transcribed when Voice mode opened the mic was sent as a
     turn when it arrived, and the sentence being spoken at that moment was lost."""
