@@ -403,6 +403,27 @@ assert.deepEqual(finds(rules), ["a", "b", "c"], "the input list is not mutated")
 # -- AI prompt --------------------------------------------------------------
 
 
+def test_find_rule_follows_a_rule_that_moved_and_admits_when_it_is_gone() -> None:
+    """Rules have no name of their own: two may even be the same, so a rule is found by
+    all it says, and copies are told apart only by the place it had."""
+    _run(
+        """
+const rule = (find, more) => ({find, regex: false, replace: "", test: "", enabled: true, ...more});
+const [a, b, c] = ["a", "b", "c"].map((find) => rule(find));
+assert.equal(VC.findRule([a, b, c], b, 1), 1);
+assert.equal(VC.findRule([b, c], b, 1), 0, "moved up");
+assert.equal(VC.findRule([c, a, b], b, 1), 2, "moved down");
+assert.equal(VC.findRule([a, c], b, 1), -1, "gone");
+assert.equal(VC.findRule([], b, 1), -1);
+for (const change of [{replace: "x"}, {regex: true}, {test: "x"}, {enabled: false}]) {
+  assert.equal(VC.findRule([a, rule("b", change), c], b, 1), -1, "changed: " + JSON.stringify(change));
+}
+assert.equal(VC.findRule([a, b, a], a, 2), 2, "a copy is still in its place");
+assert.equal(VC.findRule([c, a, b, a], a, 2), -1, "one of two copies, and no telling which");
+"""
+    )
+
+
 def test_build_ai_prompt_includes_the_engine_contract_and_draft() -> None:
     _run(
         """
@@ -618,16 +639,30 @@ const _getJson = (url) => {
   return new Promise((resolve) => loads.push(() => resolve({settings})));
 };
 const _setLoadError = () => {};
-const showConfirmModal = (title, prose, label, confirmed) => confirmed();
+// Confirmed at once, unless a test wants to answer the dialog itself.
+const dialog = {wait: false, confirm: null};
+const showConfirmModal = (title, prose, label, action) => {
+  if (dialog.wait) dialog.confirm = action;
+  else action();
+};
 const _render = (root) => { _renderGroups(root); _renderRules(root); };
 const _groups = () => [];
 const _limits = () => ({max_rules: 100});
 const validateRuleDraft = () => "";
 const _text = (value) => String(value || "");
-const _draftFromFields = () => ({find: "added", regex: false, replace: "", test: "", enabled: true});
-const applyRuleAt = (rules, index, position, rule) => rules.concat([rule]);
-const _showShelfError = () => {}, _renderMaster = () => {};
-globalThis.window = {TurnstoneHatch: {setBusy() {}, closeShelf() {}}};
+const draft = {find: "added", regex: false, replace: "", test: "", enabled: true};
+const _draftFromFields = () => ({...draft});
+const errors = [];
+const _showShelfError = (root, message) => { if (message) errors.push(message); };
+const _renderMaster = () => {}, _showFindError = () => {}, _setFindMode = () => {}, _syncDraft = () => {};
+globalThis.window = {TurnstoneHatch: {setBusy() {}, openShelf() {}, closeShelf() {}}};
+globalThis.document = {createElement: () => ({})};
+const field = () => ({
+  value: "", options: [],
+  set innerHTML(_html) { this.options = []; },
+  appendChild(option) { this.options.push(option.textContent); },
+  hasAttribute: () => false, setAttribute() {}, focus() {},
+});
 const _canWrite = () => true;
 const _loadExamples = () => {};
 const _schedulePreview = () => {};
@@ -650,8 +685,7 @@ function makeRoot(selector) {
     _vc: {
       seq: 0,
       shown: 0,
-      editingIndex: null,
-      els: {shelf: {hasAttribute: () => false}, submit: {disabled: false}, position: {value: "0"}},
+      els: new Proxy({}, {get: (els, name) => (els[name] ||= field())}),
       disabled: [],
       rules: [0, 1, 2].map((i) => ({find: "f" + i, regex: false, replace: "", test: "", enabled: true})),
       justAddedIndex: -1,
@@ -663,7 +697,11 @@ function makeRoot(selector) {
   return root;
 }
 let current = null;
-const setSafeHtml = () => { current.inputs = current.fresh(); current.renders++; };
+const setSafeHtml = (el) => {
+  if (el.options) return;                    // the form's preview, not a table
+  current.inputs = current.fresh();
+  current.renders++;
+};
 const held = (root) => root.inputs.map((input) => input.disabled);
 """
 
@@ -675,7 +713,13 @@ _SWITCH_SOURCES = (
     "function _saveNormalize(root, input) {",
     "function _saveGroup(root, input) {",
     "function _saveRuleEnabled(root, index, input) {",
+    "function _goneText(rule) {",
+    "function findRule(rules, rule, index) {",
+    "function positionOptions(rules, editIndex) {",
+    "function applyRuleAt(rules, editIndex, position, rule) {",
     "function _deleteRule(root, index) {",
+    "function _fillPositions(root, index) {",
+    "function _openShelf(root, index) {",
     "function _saveDraft(root) {",
     "function _load(root) {",
 )
@@ -807,7 +851,7 @@ assert.deepEqual(off(), ["units", "dates"], "the next save carries the first cha
 await during(() => _saveRuleEnabled(root, 0, {checked: false}));
 await during(() => _saveRuleEnabled(root, 1, {checked: false}));
 assert.deepEqual(rules(), ["f0 off", "f1 off", "f2"]);
-await during(() => _saveDraft(root));
+await during(() => { _openShelf(root, null); _saveDraft(root); });
 await during(() => _deleteRule(root, 2));
 assert.deepEqual(rules(), ["f0 off", "f1 off", "added"]);
 assert.equal(root._vc.rules.length, 3, "the deleted rule does not come back");
@@ -889,6 +933,94 @@ _saveRuleEnabled(root, 0, {checked: false});
 store();
 await confirm();
 assert.equal(loads.length, 0, "a save on its own needs no load");
+"""
+    )
+
+
+def test_the_delete_dialog_and_the_edit_form_keep_to_the_rule_they_were_opened_for() -> None:
+    """Both remembered the row number.  A load that lands while one is open can bring a
+    list without an earlier rule, and the number then means the rule after the one that
+    was picked: confirming deleted that one, and saving wrote over it."""
+    _run_switches(
+        """
+dialog.wait = true;
+server[NORMALIZE_KEY] = true;
+server[DISABLED_KEY] = "[]";
+const rules = (...finds) => JSON.stringify(finds.map((find) => ({
+  find, regex: false, replace: "as before", test: "", enabled: true,
+})));
+const stored = () => JSON.parse(server[RULES_KEY]).map((rule) => rule.find + ": " + rule.replace);
+const root = current = makeRoot("[data-vc-rule-edit]");
+// What another window leaves on the server, loaded here.
+const show = async (...finds) => {
+  server[RULES_KEY] = rules(...finds);
+  _load(root);
+  await settle();
+  puts.length = 0;
+};
+const answer = async () => {
+  server[RULES_KEY] = puts[0][1];
+  pending.resolve({value: puts[0][1]});
+  await drain();
+};
+const gone = "\u201cf1\u201d has been changed or deleted in the meantime";
+
+await show("f0", "f1", "f2");
+_deleteRule(root, 1);
+await show("f1", "f2");
+dialog.confirm();
+await answer();
+assert.deepEqual(stored(), ["f2: as before"]);
+
+await show("f0", "f1", "f2");
+_deleteRule(root, 1);
+await show("f0", "f2");
+dialog.confirm();
+assert.deepEqual(puts, [], "nothing is deleted in its place");
+assert.deepEqual(toasts.pop(), [gone, "warn"]);
+
+// The form names a position too.  It is offered again for the list as it is now.
+Object.assign(draft, {find: "f1", replace: "changed"});
+await show("f0", "f1", "f2");
+_openShelf(root, 1);
+await show("f1", "f2", "f3");
+_saveDraft(root);
+assert.deepEqual(puts, []);
+assert.match(errors.pop(), /rules have changed.*Check the position/);
+const position = root._vc.els.position;
+assert.deepEqual(position.options, ["First, before rule 1", "After 1 \u00b7 f2", "After 2 \u00b7 f3 (last)"]);
+assert.equal(position.value, "0", "where the rule is now");
+_saveDraft(root);
+await answer();
+assert.deepEqual(stored(), ["f1: changed", "f2: as before", "f3: as before"]);
+
+await show("f0", "f1", "f2");
+_openShelf(root, 1);
+await show("f0", "f2");
+_saveDraft(root);
+_saveDraft(root);                          // and pressing again does not get past it
+assert.deepEqual(puts, []);
+assert.deepEqual(errors.splice(0), [gone, gone]);
+
+// A new rule: the last place is not the last one any more.
+Object.assign(draft, {find: "new", replace: "added"});
+await show("f0", "f1");
+_openShelf(root, null);
+await show("f0", "f1", "f2");
+_saveDraft(root);
+assert.equal(errors.length, 1);
+_saveDraft(root);
+await answer();
+assert.deepEqual(stored(), ["f0: as before", "f1: as before", "f2: as before", "new: added"]);
+
+// Loaded again without a change: nothing to ask.
+await show("f0", "f1");
+_openShelf(root, 0);
+await show("f0", "f1");
+Object.assign(draft, {find: "f0", replace: "changed"});
+_saveDraft(root);
+await answer();
+assert.deepEqual(stored(), ["f0: changed", "f1: as before"]);
 """
     )
 

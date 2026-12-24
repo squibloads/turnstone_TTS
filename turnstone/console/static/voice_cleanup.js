@@ -323,6 +323,21 @@
     return out;
   }
 
+  /** Where `rule` is in `rules` now, or -1.  A dialog or a form that is open remembers
+   *  its rule: the list can be loaded again under it, and a row number then means
+   *  another one.  Rules have no name, so a rule is found by all it says; of several
+   *  the same, only by the place it had (`index`). */
+  function findRule(rules, rule, index) {
+    const wanted = serializeRules([rule]);
+    const found = [];
+    for (let i = 0; i < rules.length; i++) {
+      if (serializeRules([rules[i]]) !== wanted) continue;
+      if (i === index) return i;
+      found.push(i);
+    }
+    return found.length === 1 ? found[0] : -1;
+  }
+
   /** The next whole list: remove the edited rule, then insert at `position`. */
   function applyRuleAt(rules, editIndex, position, rule) {
     const out = (rules || []).slice();
@@ -1306,6 +1321,12 @@
       });
   }
 
+  function _goneText(rule) {
+    return (
+      "\u201c" + rule.find + "\u201d has been changed or deleted in the meantime"
+    );
+  }
+
   function _deleteRule(root, index) {
     const state = root._vc;
     const rule = state.rules[index];
@@ -1321,8 +1342,13 @@
         "\u201d)?",
       "Delete",
       function () {
+        const now = findRule(state.rules, rule, index);
+        if (now === -1) {
+          showToast(_goneText(rule), "warn");
+          return;
+        }
         const next = state.rules.filter(function (_item, i) {
-          return i !== index;
+          return i !== now;
         });
         const value = serializeRules(next);
         _save(root, RULES_KEY, value)
@@ -1477,6 +1503,24 @@
       });
   }
 
+  /** Offer the positions of the list as it is now, and remember that list: the
+   *  position and the row number mean something else once it has changed. */
+  function _fillPositions(root, index) {
+    const state = root._vc;
+    const select = state.els.position;
+    state.formRules = state.rules;
+    state.editingIndex = index;
+    select.innerHTML = "";
+    const options = positionOptions(state.rules, index);
+    for (let i = 0; i < options.length; i++) {
+      const option = document.createElement("option");
+      option.value = String(options[i].value);
+      option.textContent = options[i].label;
+      select.appendChild(option);
+    }
+    select.value = String(index === null ? state.rules.length : index);
+  }
+
   function _openShelf(root, index) {
     const state = root._vc;
     if (!_canWrite()) return;
@@ -1491,7 +1535,7 @@
       );
       return;
     }
-    state.editingIndex = editing ? index : null;
+    state.editing = editing ? state.rules[index] : null;
     state.saveAttempted = false;
     state.draftClientError = "";
     state.draftServerError = "";
@@ -1513,15 +1557,7 @@
     els.replace.maxLength = limits.max_replace_chars;
     els.test.maxLength = limits.max_test_chars;
 
-    els.position.innerHTML = "";
-    const options = positionOptions(state.rules, state.editingIndex);
-    for (let i = 0; i < options.length; i++) {
-      const option = document.createElement("option");
-      option.value = String(options[i].value);
-      option.textContent = options[i].label;
-      els.position.appendChild(option);
-    }
-    els.position.value = String(editing ? index : state.rules.length);
+    _fillPositions(root, editing ? index : null);
 
     els.count.textContent =
       state.rules.length + " of " + limits.max_rules + " rules";
@@ -1561,7 +1597,21 @@
       _showFindError(root, state.draftServerError);
       return;
     }
-    const editing = state.editingIndex !== null;
+    const editing = state.editing !== null;
+    if (serializeRules(state.rules) !== serializeRules(state.formRules)) {
+      const now = editing
+        ? findRule(state.rules, state.editing, state.editingIndex)
+        : null;
+      if (now !== -1) _fillPositions(root, now);
+      _showShelfError(
+        root,
+        now === -1
+          ? _goneText(state.editing)
+          : "The rules have changed since this form was opened. " +
+              "Check the position, then save again.",
+      );
+      return;
+    }
     const rule = {
       find: _text(draft.find),
       regex: !!draft.regex,
@@ -1580,7 +1630,6 @@
           data && typeof data.value === "string" ? data.value : value,
           _limits(state),
         );
-        state.editingIndex = null;
         state.justAddedIndex = editing ? -1 : next.indexOf(rule);
         window.TurnstoneHatch.setBusy(els.shelf, false);
         window.TurnstoneHatch.closeShelf(els.shelf);
@@ -1808,7 +1857,9 @@
       groupsSaving: false,
       rulesSaving: false,
       justAddedIndex: -1,
-      editingIndex: null,
+      editing: null, // the rule the form was opened for
+      editingIndex: null, // its place in formRules
+      formRules: [], // the list that the form offers positions in
       saveAttempted: false,
       draft: null,
       draftClientError: "",
@@ -1932,6 +1983,7 @@
     changesLabel: changesLabel,
     highlightSegments: highlightSegments,
     positionOptions: positionOptions,
+    findRule: findRule,
     applyRuleAt: applyRuleAt,
     buildAiPrompt: buildAiPrompt,
     previewBody: previewBody,
