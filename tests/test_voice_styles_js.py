@@ -555,6 +555,12 @@ await answer(); out.bothSaved = waiting(root);
 
 root = await start();
 _load(root);
+_deleteStyle(root, 1);                        // the same, and the list is read again in between
+await answer(); await settle(); out.secondIsOut = waiting(root);
+await answer(); await settle(); out.allIsBack = waiting(root);
+
+root = await start();
+_load(root);
 _makeDefault(root, 0);
 await answer(); out.crossed = waiting(root);  // the page reads the list again
 await settle(); out.readAgain = waiting(root);
@@ -575,6 +581,8 @@ console.log(JSON.stringify(out));
         "deleted": [False, True, True, False],
         "listSaved": True,
         "bothSaved": False,
+        "secondIsOut": True,
+        "allIsBack": False,
         "crossed": True,
         "readAgain": False,
         "reset": [True, True, False],

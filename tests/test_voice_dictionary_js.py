@@ -713,18 +713,21 @@ field["shelf-save"].press();
 await settle();
 assert.deepEqual(stored(), ["SQL: sequel", "YAML: as before"]);
 
-// Two entries for one term, told apart by "match case" alone.
+// Two entries for one term, told apart by "match case" alone: the one picked is deleted,
+// whether it has become the first of the two or is still the second.
 const any = {term: "SQL", respelling: "sequel"}, exact = {...any, match_case: true, respelling: "S Q L"};
-store(any, exact);
-loadVoiceDictionary(container);
-await settle();
-press("delete", 1);
-store(exact, any);
-loadVoiceDictionary(container);
-await settle();
-confirmed();
-await settle();
-assert.deepEqual(stored(), ["SQL: sequel"]);
+for (const now of [[exact, any], [any, exact]]) {
+  store(any, exact);
+  loadVoiceDictionary(container);
+  await settle();
+  press("delete", 1);
+  store(...now);
+  loadVoiceDictionary(container);
+  await settle();
+  confirmed();
+  await settle();
+  assert.deepEqual(stored(), ["SQL: sequel"]);
+}
 
 // The entry itself is gone: say so, and change nothing.
 await show("ADO", "SQL", "YAML");
