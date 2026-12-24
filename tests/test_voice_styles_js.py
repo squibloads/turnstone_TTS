@@ -230,16 +230,19 @@ def test_save_plan_carries_the_whole_list_then_the_default_choice() -> None:
 # Stand-ins for the DOM and the settings API, so the shipped load and save
 # paths can run sliced out of the script's closure.  `server` is what is stored;
 # a load reads it at once and is answered when the test calls the function that
-# `loads` holds for it.
+# `loads` holds for it.  With `log.hold` a save waits in `saves` as well, and the
+# test says when it is stored and when it is answered.
 _WIRING_STUBS = r"""
 const { parseStyles, serializeStyles, validateDraft, savePlan, deleteUpdate } = VS;
 const STYLES_KEY = "audio.tts_styles", DEFAULT_KEY = "audio.tts_style", SETTINGS_URL = "/settings";
-const log = { puts: [], toasts: [], confirms: [], refuse: false };
-const server = {}, loads = [];
+const log = { puts: [], toasts: [], confirms: [], refuse: false, hold: false };
+const server = {}, loads = [], saves = [];
 const _putSetting = (key, value) => {
   log.puts.push(key);
   if (log.refuse) return Promise.reject(new Error("refused"));
-  server[key] = value;
+  const store = () => { server[key] = value; };
+  if (log.hold) return new Promise((resolve) => saves.push({ store, answer: () => resolve({ value }) }));
+  store();
   return Promise.resolve({ value });
 };
 const authFetch = () => {
@@ -256,8 +259,9 @@ const showToast = (text) => log.toasts.push(text);
 const _confirm = (root, title) => log.confirms.push(title);
 window.TurnstoneHatch = { setBusy() {}, closeShelf() {} };
 const drain = async () => { for (let i = 0; i < 4; i++) await new Promise(setImmediate); };
+const settle = async () => { while (loads.length) { loads.shift()(); await drain(); } };  // oldest first
 const mkRoot = (styles) => ({ querySelector: () => null, _vs: {
-  styles, defaultName: "", stylesSource: "default", editingIndex: null, seq: 0, loadedOnce: true,
+  styles, defaultName: "", stylesSource: "default", editingIndex: null, seq: 0, shown: 0, loadedOnce: true,
   els: { shelf: { hasAttribute: () => false }, name: { value: "Calm" }, instruction: { value: "Be calm." },
          inMenu: { checked: true }, default: { checked: false } },
 } });
@@ -269,7 +273,7 @@ def _run_wiring(body: str) -> Any:
     wiring = "".join(
         extract_braced(script, signature)
         for signature in (
-            "  function _save(state, key, value) {",
+            "  function _save(root, key, value) {",
             "  function _load(root) {",
             "  function _submit(root) {",
             "  function _makeDefault(root, index) {",
@@ -334,28 +338,29 @@ const shown = (root) => root._vs.styles.map((s) => s.name);
 server[STYLES_KEY] = JSON.stringify([{ name: "Plain" }, { name: "Slow" }]);
 server[DEFAULT_KEY] = "";
 const root = mkRoot([]);
-_load(root); loads.pop()(); await drain();
+_load(root); await settle();
 
 _load(root);                                  // the tab is shown again
 _submit(root); await drain();                 // "Calm" is created and stored
-loads.pop()(); await drain();                 // only now the older list arrives
+loads.shift()(); await drain();               // only now the older list arrives
 const created = { shown: shown(root), stored: names() };
+await settle();
 root._vs.els.name.value = "Brisk";
-_submit(root); await drain();                 // the next save sends the whole list
+_submit(root); await settle();                // the next save sends the whole list
 const next = names();
 
 _load(root);
 _makeDefault(root, 2); await drain();
-loads.pop()(); await drain();
+await settle();
 const byDefault = root._vs.defaultName;
 
 _load(root);
 _deleteStyle(root, 2); await drain();         // "Calm", the default style: both are saved
-loads.pop()(); await drain();
+await settle();
 const deleted = { shown: shown(root), stored: names(), byDefault: root._vs.defaultName };
 
 server[STYLES_KEY] = JSON.stringify([{ name: "Elsewhere" }]);
-_load(root); loads.pop()(); await drain();    // a load from after the save still counts
+_load(root); await settle();                  // a load from after the save still counts
 console.log(JSON.stringify({ created, next, byDefault, deleted, reloaded: shown(root) }));
 """
     )
@@ -372,7 +377,68 @@ console.log(JSON.stringify({ created, next, byDefault, deleted, reloaded: shown(
     }
 
 
-def test_every_styles_save_goes_through_the_one_that_outdates_running_loads() -> None:
+def test_a_change_the_page_missed_is_not_undone_by_its_next_save() -> None:
+    """When a save and a load are out together, dropping the load is not enough: it
+    may be the only one that brings a change made elsewhere, and a save's late answer
+    puts its own list over a newer one.  The page then has to read again.  It kept the
+    list it had, and its next save removed the other change from the server."""
+    out = _run_wiring(
+        """
+const names = () => parseStyles(server[STYLES_KEY]).map((s) => s.name);
+const start = async () => {
+  server[STYLES_KEY] = JSON.stringify([{ name: "Plain" }, { name: "Slow" }]);
+  server[DEFAULT_KEY] = "";
+  const root = mkRoot([]);
+  _load(root); await settle();
+  return root;
+};
+const done = async (root) => {                // what the page shows, and what its next save leaves
+  await settle();
+  const shown = root._vs.styles.map((s) => s.name);
+  log.hold = false;
+  _submit(root); await drain(); await settle();
+  return { shown, stored: names() };
+};
+const out = {};
+
+let root = await start();                     // the styles were reset, and the load after that is out
+server[STYLES_KEY] = JSON.stringify([{ name: "Built-in" }]);
+_load(root);
+_makeDefault(root, 1); await drain();
+out.reset = await done(root);
+
+root = await start();                         // a delete is stored at once and answered late
+log.hold = true;
+_deleteStyle(root, 0);
+saves[0].store();
+server[STYLES_KEY] = JSON.stringify([{ name: "Slow" }, { name: "Theirs" }]);
+_load(root); await settle();
+saves.shift().answer(); await drain();
+out.lateAnswer = await done(root);
+
+root = await start();                         // a load overtakes a delete that is not stored yet
+log.hold = true;
+_deleteStyle(root, 0);
+_load(root);
+saves[0].store();
+saves.shift().answer(); await drain();
+out.overtaken = await done(root);
+
+root = await start();                         // nothing overlaps: no extra load
+_deleteStyle(root, 0); await drain();
+out.alone = loads.length;
+console.log(JSON.stringify(out));
+"""
+    )
+    assert out == {
+        "reset": {"shown": ["Built-in"], "stored": ["Built-in", "Calm"]},
+        "lateAnswer": {"shown": ["Slow", "Theirs"], "stored": ["Slow", "Theirs", "Calm"]},
+        "overtaken": {"shown": ["Slow"], "stored": ["Slow", "Calm"]},
+        "alone": 0,
+    }
+
+
+def test_every_styles_save_goes_through_the_one_that_reads_again_when_needed() -> None:
     body = _JS.read_text(encoding="utf-8")
     assert body.count("_putSetting(") == 2, "its definition and the call in _save"
 
