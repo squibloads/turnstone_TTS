@@ -654,3 +654,135 @@ console.log(JSON.stringify({ seen }));
         ["recording", "true", "Stop recording and transcribe"],
         ["idle", "false", "Record speech to text"],
     ]
+
+
+# ---------------------------------------------------------------------------
+# The open microphones of the page
+# ---------------------------------------------------------------------------
+# A pane sees only its own controller, so the module keeps the page's record of
+# the microphones that are open and tells whoever watches it of every change.
+
+_PAGE = """
+const a = createMicController({ composer: makeComposer(), base: "", wsId: "a" });
+let busy = false;
+const b = createMicController({ composer: makeComposer(), base: "", wsId: "b", isBusy: () => busy });
+const calls = [];
+const unwatch = watchMics(() => calls.push([otherMicOpen(a), otherMicOpen(b)]));
+"""
+
+
+def test_an_open_microphone_is_known_to_the_other_panes_of_the_page() -> None:
+    out = _run(
+        _PAGE
+        + """
+const before = [otherMicOpen(a), otherMicOpen(b)];
+b.button.click(); await tick();                  // someone dictates in pane b
+const during = [otherMicOpen(a), otherMicOpen(b)];
+b.button.click(); await tick();
+unwatch();
+b.button.click(); await tick();
+console.log(JSON.stringify({ before, during, calls, unwatched: otherMicOpen(a) }));
+"""
+    )
+    assert out["before"] == [False, False]
+    assert out["during"] == [True, False]  # a pane's own microphone is not another one
+    assert out["calls"] == [[True, False], [False, False]]
+    assert out["unwatched"] is True  # on the record as before, with nobody to tell
+
+
+def test_every_way_a_recording_ends_takes_it_off_the_record_at_once() -> None:
+    """A recorder takes a moment to close, and hears nothing more in it.  A
+    pane that waits for this microphone must not wait for the browser as well,
+    and is told of the end once."""
+    out = _run(
+        _PAGE
+        + """
+const ways = {
+  press: () => b.button.click(),
+  discarded: () => b.stop(true),
+  busy: () => { busy = true; b.syncBusy(); busy = false; b.syncBusy(); },
+  closed: () => b.destroy(),                     // last: the controller is gone after it
+};
+const seen = {};
+for (const [name, end] of Object.entries(ways)) {
+  calls.length = 0;
+  b.button.click(); await tick();
+  const rec = log.recorders[log.recorders.length - 1], close = rec.stop.bind(rec);
+  rec.stop = () => { rec.state = "inactive"; setTimeout(close, 5); };
+  const track = log.tracks[log.tracks.length - 1];
+  end();
+  seen[name] = [otherMicOpen(a), track.stopped, calls.length];
+  await new Promise((r) => setTimeout(r, 20)); await tick();
+  seen[name].push(track.stopped, calls.length);
+}
+console.log(JSON.stringify(seen));
+"""
+    )
+    assert out == {
+        name: [False, False, 2, True, 2] for name in ("press", "discarded", "busy", "closed")
+    }
+
+
+def test_a_recording_that_ends_by_itself_leaves_the_record() -> None:
+    out = _run(
+        _PAGE
+        + """
+b.button.click(); await tick();
+const rec = log.recorders[0];
+rec.state = "inactive";                          // the device went away
+rec.l.stop.forEach((f) => f()); await tick();
+console.log(JSON.stringify({ open: otherMicOpen(a), calls }));
+"""
+    )
+    assert out == {"open": False, "calls": [[True, False], [False, False]]}
+
+
+def test_a_request_that_opens_no_microphone_is_never_on_the_record() -> None:
+    out = _run(
+        _PAGE
+        + """
+fake.gum = "pending";
+b.button.click(); await tick();                  // the permission prompt is up
+const asking = otherMicOpen(a);
+b.stop(true);
+fake.pendingGum(); await tick();                 // granted after the request was given up
+fake.gum = "deny";
+b.button.click(); await tick();
+console.log(JSON.stringify({ asking, open: otherMicOpen(a), calls }));
+"""
+    )
+    assert out == {"asking": False, "open": False, "calls": []}
+
+
+def test_a_recording_that_closes_late_leaves_the_next_one_on_the_record() -> None:
+    out = _run(
+        _PAGE
+        + """
+b.button.click(); await tick();
+const old = log.recorders[0], close = old.stop.bind(old);
+old.stop = () => { old.state = "inactive"; };    // it closes later
+b.stop(true); b.stop(true);
+b.button.click(); await tick();                  // the next recording has begun
+const next = otherMicOpen(a);
+close(); await tick();                           // ... and only now the old one has closed
+console.log(JSON.stringify({ next, after: otherMicOpen(a), calls: calls.length }));
+"""
+    )
+    assert out == {"next": True, "after": True, "calls": 3}
+
+
+def test_a_watcher_that_fails_costs_neither_the_recording_nor_the_other_watchers() -> None:
+    out = _run(
+        """
+const composer = makeComposer();
+const m = createMicController({ composer, base: "", wsId: "w" });
+let told = 0;
+watchMics(() => { throw new Error("a pane torn down mid-way"); });
+watchMics(() => { told++; });
+m.button.click(); await tick();
+const on = m.isRecording();
+m.button.click(); await tick();
+console.log(JSON.stringify({ on, told, denied: m.isDenied(), value: composer.inputEl.value }));
+"""
+    )
+    assert out == {"on": True, "told": 2, "denied": False, "value": "hello world"}

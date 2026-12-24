@@ -233,9 +233,9 @@ def test_save_plan_carries_the_whole_list_then_the_default_choice() -> None:
 # `loads` holds for it.  With `log.hold` a save waits in `saves` as well, and the
 # test says when it is stored and when it is answered.
 _WIRING_STUBS = r"""
-const { parseStyles, serializeStyles, validateDraft, savePlan, deleteUpdate } = VS;
+const { parseStyles, serializeStyles, styleRows, validateDraft, savePlan, deleteUpdate, indexOfStyle } = VS;
 const STYLES_KEY = "audio.tts_styles", DEFAULT_KEY = "audio.tts_style", SETTINGS_URL = "/settings";
-const log = { puts: [], toasts: [], confirms: [], refuse: false, hold: false };
+const log = { puts: [], toasts: [], confirms: [], errors: [], refuse: false, hold: false };
 const server = {}, loads = [], saves = [];
 const _putSetting = (key, value) => {
   log.puts.push(key);
@@ -245,26 +245,40 @@ const _putSetting = (key, value) => {
   store();
   return Promise.resolve({ value });
 };
+const _deleteSetting = (key) => new Promise((resolve) => saves.push({
+  store: () => { delete server[key]; }, answer: () => resolve({}),
+}));
 const authFetch = () => {
   const settings = Object.keys(server).map((key) => ({ key, value: server[key], source: "storage" }));
   return new Promise((resolve) => loads.push((ok = true) =>
     resolve({ ok, json: () => Promise.resolve({ settings }) })));
 };
-const setSafeHtml = () => {};
+// The buttons of the list come with its markup; the toolbar's stay.
+const button = () => ({ disabled: false });
+const setSafeHtml = (list) => { list.rows = [button(), button()]; };
 const _storedValue = (data, fallback) => (data && typeof data.value === "string" ? data.value : fallback);
 const _canEdit = () => true;
-const _render = () => {}, _refreshSettings = () => {}, _clearError = () => {}, _showError = () => {};
-const _resetStyles = () => {};
+const _syncChrome = () => true, _rowHtml = () => "", _syncCounter = () => {};
+const _refreshSettings = () => {}, _clearError = () => {};
+const _showError = (root, message) => log.errors.push(message);
 const showToast = (text) => log.toasts.push(text);
-const _confirm = (root, title) => log.confirms.push(title);
-window.TurnstoneHatch = { setBusy() {}, closeShelf() {} };
+const _confirm = (root, title, prose, label, action) => { log.confirms.push(title); log.confirmed = action; };
+window.TurnstoneHatch = { setBusy() {}, openShelf() {}, closeShelf() {} };
 const drain = async () => { for (let i = 0; i < 4; i++) await new Promise(setImmediate); };
 const settle = async () => { while (loads.length) { loads.shift()(); await drain(); } };  // oldest first
-const mkRoot = (styles) => ({ querySelector: () => null, _vs: {
-  styles, defaultName: "", stylesSource: "default", editingIndex: null, seq: 0, shown: 0, loadedOnce: true,
-  els: { shelf: { hasAttribute: () => false }, name: { value: "Calm" }, instruction: { value: "Be calm." },
-         inMenu: { checked: true }, default: { checked: false } },
-} });
+const mkRoot = (styles) => {
+  const list = { rows: [button(), button()] }, toolbar = [button(), button()];
+  return {
+    querySelector: (sel) => (sel === "[data-vs-list]" ? list : null),
+    querySelectorAll: (sel) => (sel === "[data-vs-action]" ? [...toolbar, ...list.rows] : []),
+    _vs: {
+      styles, defaultName: "", stylesSource: "default", editing: null, saving: 0, seq: 0, shown: 0, loadedOnce: true,
+      els: { shelf: { hasAttribute: () => false, setAttribute() {} }, title: {}, tag: {}, submit: {},
+             name: { value: "Calm", focus() {} }, instruction: { value: "Be calm." },
+             inMenu: { checked: true }, default: { checked: false } },
+    },
+  };
+};
 """
 
 
@@ -273,11 +287,18 @@ def _run_wiring(body: str) -> Any:
     wiring = "".join(
         extract_braced(script, signature)
         for signature in (
+            "  function _syncButtons(root) {",
+            "  function _hold(root, by) {",
             "  function _save(root, key, value) {",
+            "  function _render(root) {",
             "  function _load(root) {",
+            "  function _goneText(style) {",
+            "  function _openShelf(root, index) {",
             "  function _submit(root) {",
             "  function _makeDefault(root, index) {",
             "  function _deleteStyle(root, index) {",
+            "  function _confirmDelete(root, index) {",
+            "  function _resetStyles(root) {",
             "  function _confirmReset(root) {",
         )
     )
@@ -435,6 +456,129 @@ console.log(JSON.stringify(out));
         "lateAnswer": {"shown": ["Slow", "Theirs"], "stored": ["Slow", "Theirs", "Calm"]},
         "overtaken": {"shown": ["Slow"], "stored": ["Slow", "Calm"]},
         "alone": 0,
+    }
+
+
+def test_the_delete_dialog_and_the_edit_form_keep_to_the_style_they_were_opened_for() -> None:
+    """Both remembered the row number.  A load that lands while one is open can bring a
+    list without an earlier style, and the number then means the style after the one
+    that was picked: confirming deleted that one, and saving wrote over it."""
+    out = _run_wiring(
+        """
+const stored = () => parseStyles(server[STYLES_KEY]).map((s) => s.name + ": " + s.instruction);
+const store = (...names) => {
+  server[STYLES_KEY] = JSON.stringify(names.map((name) => ({ name, instruction: "as before" })));
+};
+const open = async (what) => {                // for "Slow"
+  store("Plain", "Slow", "Calm");
+  const root = mkRoot([]);
+  _load(root); await settle();
+  what(root, 1);
+  return root;
+};
+const moved = async (root, ...names) => {     // another window changes the list, and it is loaded
+  store(...names);
+  _load(root); await settle();
+  log.puts = [];
+};
+const out = {};
+
+let root = await open(_confirmDelete);
+await moved(root, "slow", "Calm");
+log.confirmed(); await drain();
+out.deleted = stored();
+
+root = await open(_openShelf);
+await moved(root, "slow", "Calm");
+root._vs.els.instruction.value = "Take your time.";
+_submit(root); await drain();
+out.edited = stored();
+
+root = await open(_confirmDelete);            // the style itself is gone
+await moved(root, "Plain", "Calm");
+log.confirmed(); await drain();
+out.goneDelete = { stored: stored(), sent: log.puts, said: log.toasts.pop() };
+
+root = await open(_openShelf);
+await moved(root, "Plain", "Calm");
+_submit(root); await drain();
+out.goneEdit = { stored: stored(), sent: log.puts, said: log.errors.pop() };
+console.log(JSON.stringify(out));
+"""
+    )
+    gone = {
+        "stored": ["Plain: as before", "Calm: as before"],
+        "sent": [],
+        "said": "\u201cSlow\u201d is no longer in the list",
+    }
+    assert out == {
+        "deleted": ["Calm: as before"],
+        "edited": ["Slow: Take your time.", "Calm: as before"],
+        "goneDelete": gone,
+        "goneEdit": gone,
+    }
+
+
+def test_the_styles_buttons_wait_while_a_change_is_being_saved() -> None:
+    """A change sends the whole list, built from the one on the page.  With a slow save
+    a second delete was sent with the first style still in it, and that style was back.
+    So the buttons wait: also after a redraw, through both saves of a change that moves
+    the default, and until the list is read again where a load crossed the save."""
+    out = _run_wiring(
+        """
+const waiting = (root) => {
+  const all = root.querySelectorAll("[data-vs-action]").map((b) => b.disabled);
+  return all.every((x) => x === all[0]) ? all[0] : all;
+};
+const start = async () => {
+  server[STYLES_KEY] = JSON.stringify([{ name: "Plain" }, { name: "Slow" }]);
+  server[DEFAULT_KEY] = "Slow";
+  const root = mkRoot([]);
+  _load(root); await settle();
+  return root;
+};
+const answer = async () => { const save = saves.shift(); save.store(); save.answer(); await drain(); };
+const out = {};
+log.hold = true;
+
+let root = await start();
+const steps = [waiting(root)];
+_deleteStyle(root, 0); steps.push(waiting(root));
+_render(root); steps.push(waiting(root));     // the list is drawn again meanwhile
+await answer(); steps.push(waiting(root));
+out.deleted = steps;
+
+root = await start();
+_deleteStyle(root, 1);                        // the default style, so the default is cleared too
+await answer(); out.listSaved = waiting(root);
+await answer(); out.bothSaved = waiting(root);
+
+root = await start();
+_load(root);
+_makeDefault(root, 0);
+await answer(); out.crossed = waiting(root);  // the page reads the list again
+await settle(); out.readAgain = waiting(root);
+
+root = await start();
+_resetStyles(root); out.reset = [waiting(root)];
+await answer(); out.reset.push(waiting(root));
+await settle(); out.reset.push(waiting(root));
+
+root = await start();
+log.refuse = true;
+_deleteStyle(root, 0); await drain();
+out.refused = waiting(root);
+console.log(JSON.stringify(out));
+"""
+    )
+    assert out == {
+        "deleted": [False, True, True, False],
+        "listSaved": True,
+        "bothSaved": False,
+        "crossed": True,
+        "readAgain": False,
+        "reset": [True, True, False],
+        "refused": False,
     }
 
 

@@ -403,6 +403,27 @@ assert.deepEqual(finds(rules), ["a", "b", "c"], "the input list is not mutated")
 # -- AI prompt --------------------------------------------------------------
 
 
+def test_find_rule_follows_a_rule_that_moved_and_admits_when_it_is_gone() -> None:
+    """Rules have no name of their own: two may even be the same, so a rule is found by
+    all it says, and copies are told apart only by the place it had."""
+    _run(
+        """
+const rule = (find, more) => ({find, regex: false, replace: "", test: "", enabled: true, ...more});
+const [a, b, c] = ["a", "b", "c"].map((find) => rule(find));
+assert.equal(VC.findRule([a, b, c], b, 1), 1);
+assert.equal(VC.findRule([b, c], b, 1), 0, "moved up");
+assert.equal(VC.findRule([c, a, b], b, 1), 2, "moved down");
+assert.equal(VC.findRule([a, c], b, 1), -1, "gone");
+assert.equal(VC.findRule([], b, 1), -1);
+for (const change of [{replace: "x"}, {regex: true}, {test: "x"}, {enabled: false}]) {
+  assert.equal(VC.findRule([a, rule("b", change), c], b, 1), -1, "changed: " + JSON.stringify(change));
+}
+assert.equal(VC.findRule([a, b, a], a, 2), 2, "a copy is still in its place");
+assert.equal(VC.findRule([c, a, b, a], a, 2), -1, "one of two copies, and no telling which");
+"""
+    )
+
+
 def test_build_ai_prompt_includes_the_engine_contract_and_draft() -> None:
     _run(
         """
@@ -618,17 +639,33 @@ const _getJson = (url) => {
   return new Promise((resolve) => loads.push(() => resolve({settings})));
 };
 const _setLoadError = () => {};
-const showConfirmModal = (title, prose, label, confirmed) => confirmed();
-const _render = (root) => { _renderGroups(root); _renderRules(root); };
+// Confirmed at once, unless a test wants to answer the dialog itself.
+const dialog = {wait: false, confirm: null};
+const showConfirmModal = (title, prose, label, action) => {
+  if (dialog.wait) dialog.confirm = action;
+  else action();
+};
+const _render = (root) => { _renderMaster(root); _renderGroups(root); _renderRules(root); };
 const _groups = () => [];
 const _limits = () => ({max_rules: 100});
 const validateRuleDraft = () => "";
 const _text = (value) => String(value || "");
-const _draftFromFields = () => ({find: "added", regex: false, replace: "", test: "", enabled: true});
-const applyRuleAt = (rules, index, position, rule) => rules.concat([rule]);
-const _showShelfError = () => {}, _renderMaster = () => {};
-globalThis.window = {TurnstoneHatch: {setBusy() {}, closeShelf() {}}};
-const _canWrite = () => true;
+const draft = {find: "added", regex: false, replace: "", test: "", enabled: true};
+const _draftFromFields = () => ({...draft});
+const errors = [];
+const _showShelfError = (root, message) => { if (message) errors.push(message); };
+const _showFindError = () => {}, _setFindMode = () => {}, _syncDraft = () => {};
+const settingRowHtml = () => "", MASTER_FALLBACK_HELP = "", VOICE_DOCS_URL = "";
+globalThis.window = {TurnstoneHatch: {setBusy() {}, openShelf() {}, closeShelf() {}}};
+globalThis.document = {createElement: () => ({})};
+const field = () => ({
+  value: "", options: [],
+  set innerHTML(_html) { this.options = []; },
+  appendChild(option) { this.options.push(option.textContent); },
+  hasAttribute: () => false, setAttribute() {}, focus() {},
+});
+let writable = true;
+const _canWrite = () => writable;
 const _loadExamples = () => {};
 const _schedulePreview = () => {};
 const groupsTableHtml = () => "";
@@ -636,46 +673,63 @@ const rulesTableHtml = () => "";
 const drain = async () => { for (let i = 0; i < 3; i++) await new Promise(setImmediate); };
 const settle = async () => { while (loads.length) { loads.shift()(); await drain(); } };  // oldest first
 
-// A table of three switches.  A render swaps in three fresh, enabled ones,
-// which is what replacing the table's markup does on the page.
+// A table of three controls of one kind.  A render swaps in three fresh ones, which is
+// what replacing the table's markup does on the page.  The New button stays.
 function makeRoot(selector) {
   const fresh = () => ["units", "dates", "paths"].map((id) => ({
     checked: true,
-    disabled: false,
+    disabled: !writable,
     getAttribute: () => id,
   }));
   const root = {
     inputs: fresh(),
+    newRule: {disabled: false},
     renders: 0,
     _vc: {
       seq: 0,
       shown: 0,
-      editingIndex: null,
-      els: {shelf: {hasAttribute: () => false}, submit: {disabled: false}, position: {value: "0"}},
+      els: new Proxy({}, {get: (els, name) => (els[name] ||= field())}),
+      holds: {},
+      schema: {},
       disabled: [],
       rules: [0, 1, 2].map((i) => ({find: "f" + i, regex: false, replace: "", test: "", enabled: true})),
       justAddedIndex: -1,
     },
-    querySelector: (sel) => (sel.startsWith("#voice-cleanup-rule-count") || sel === "#voice-cleanup-new" ? null : {}),
-    querySelectorAll: (sel) => (sel === selector ? root.inputs : []),
+    querySelector: (sel) => (sel === "#voice-cleanup-new" ? root.newRule : {}),
+    querySelectorAll: (sel) => sel.split(", ").flatMap((one) => {
+      if (one === "#voice-cleanup-new") return [root.newRule];
+      return one === selector ? root.inputs : [];
+    }),
   };
   root.fresh = fresh;
   return root;
 }
 let current = null;
-const setSafeHtml = () => { current.inputs = current.fresh(); current.renders++; };
+const setSafeHtml = (el) => {
+  if (el.options) return;                    // the form's preview, not a table
+  current.inputs = current.fresh();
+  current.renders++;
+};
 const held = (root) => root.inputs.map((input) => input.disabled);
 """
 
 _SWITCH_SOURCES = (
     "function _save(root, key, value) {",
-    "function _setSwitchesDisabled(root, selector, disabled) {",
+    "function _syncControls(root, key) {",
+    "function _hold(root, key, by) {",
+    "function _renderMaster(root) {",
     "function _renderGroups(root) {",
     "function _renderRules(root) {",
     "function _saveNormalize(root, input) {",
     "function _saveGroup(root, input) {",
     "function _saveRuleEnabled(root, index, input) {",
+    "function _goneText(rule) {",
+    "function findRule(rules, rule, index) {",
+    "function positionOptions(rules, editIndex) {",
+    "function applyRuleAt(rules, editIndex, position, rule) {",
     "function _deleteRule(root, index) {",
+    "function _fillPositions(root, index) {",
+    "function _openShelf(root, index) {",
     "function _saveDraft(root) {",
     "function _load(root) {",
 )
@@ -768,6 +822,101 @@ assert.equal(root._vc.rules[0].enabled, true);
     )
 
 
+def test_every_rule_control_waits_while_the_rules_are_being_saved() -> None:
+    """A change to a rule sends the whole list, built from the one on the page.  Only
+    the switches waited for a save, and only for a switch's: with a slow save a second
+    delete was sent with the first rule still in it, and that rule was back."""
+    _run_switches(
+        """
+const changes = {
+  "a switch": (root) => _saveRuleEnabled(root, 0, {checked: false}),
+  "a delete": (root) => _deleteRule(root, 0),
+  "the form": (root) => { _openShelf(root, null); _saveDraft(root); },
+};
+const waiting = (root) => {
+  const all = held(root).concat(root.newRule.disabled);
+  assert.ok(all.every((x) => x === all[0]), "all of them or none: " + all);
+  return all[0];
+};
+for (const kind of ["toggle", "edit", "delete"]) {
+  for (const name of Object.keys(changes)) {
+    const what = name + ", seen from the " + kind + " buttons";
+    const root = current = makeRoot("[data-vc-rule-" + kind + "]");
+    server[RULES_KEY] = JSON.stringify(root._vc.rules);
+    assert.equal(waiting(root), false, what);
+    changes[name](root);
+    assert.equal(waiting(root), true, what);
+    _renderRules(root);                    // the tab is shown again meanwhile
+    assert.equal(waiting(root), true, what + ": after a redraw");
+    pending.reject(new Error("nope"));
+    await drain();
+    assert.equal(waiting(root), false, what + ": refused");
+    changes[name](root);
+    pending.resolve({value: puts.at(-1)[1]});
+    await drain();
+    assert.equal(waiting(root), false, what + ": saved");
+
+    // A load crosses the save, so the page reads again: until then its rules may lack
+    // some that are stored.
+    changes[name](root);
+    _load(root);
+    pending.resolve({value: puts.at(-1)[1]});
+    await drain();
+    assert.equal(waiting(root), true, what + ": the page has to read again");
+    await settle();
+    assert.equal(waiting(root), false, what + ": read again");
+  }
+}
+
+// Groups and rules are two lists: neither waits for the other.
+let root = current = makeRoot("[data-vc-group]");
+_saveRuleEnabled(root, 0, {checked: false});
+assert.deepEqual(held(root), [false, false, false]);
+root = current = makeRoot("[data-vc-rule-edit]");
+_saveGroup(root, root.inputs[0]);
+assert.equal(waiting(root), false);
+"""
+    )
+
+
+def test_the_master_switch_waits_for_its_save() -> None:
+    _run_switches(
+        """
+const root = current = makeRoot(`[data-setting-key="${NORMALIZE_KEY}"]`);
+for (const settled of [() => pending.reject(new Error("nope")), () => pending.resolve({value: false})]) {
+  const input = root.inputs[0];
+  input.checked = false;
+  _saveNormalize(root, input);
+  assert.deepEqual(held(root), [true, true, true]);
+  _renderMaster(root);                     // the tab is shown again meanwhile
+  assert.deepEqual(held(root), [true, true, true]);
+  settled();
+  await drain();
+  assert.deepEqual(held(root), [false, false, false]);
+}
+assert.equal(root._vc.normalize, false);
+"""
+    )
+
+
+def test_a_redraw_does_not_hand_a_reader_the_controls() -> None:
+    _run_switches(
+        """
+writable = false;
+for (const [selector, draw] of [
+  [`[data-setting-key="${NORMALIZE_KEY}"]`, _renderMaster],
+  ["[data-vc-group]", _renderGroups],
+  ["[data-vc-rule-toggle]", _renderRules],
+]) {
+  const root = current = makeRoot(selector);
+  for (const input of root.inputs) input.disabled = false;
+  draw(root);
+  assert.deepEqual(held(root), [true, true, true], selector);
+}
+"""
+    )
+
+
 def test_a_load_from_before_a_save_does_not_undo_it() -> None:
     """The tab is loaded again on every show, with the old lists still on the page.
     A save could finish while that load was out, and the load's older lists then
@@ -807,7 +956,7 @@ assert.deepEqual(off(), ["units", "dates"], "the next save carries the first cha
 await during(() => _saveRuleEnabled(root, 0, {checked: false}));
 await during(() => _saveRuleEnabled(root, 1, {checked: false}));
 assert.deepEqual(rules(), ["f0 off", "f1 off", "f2"]);
-await during(() => _saveDraft(root));
+await during(() => { _openShelf(root, null); _saveDraft(root); });
 await during(() => _deleteRule(root, 2));
 assert.deepEqual(rules(), ["f0 off", "f1 off", "added"]);
 assert.equal(root._vc.rules.length, 3, "the deleted rule does not come back");
@@ -889,6 +1038,94 @@ _saveRuleEnabled(root, 0, {checked: false});
 store();
 await confirm();
 assert.equal(loads.length, 0, "a save on its own needs no load");
+"""
+    )
+
+
+def test_the_delete_dialog_and_the_edit_form_keep_to_the_rule_they_were_opened_for() -> None:
+    """Both remembered the row number.  A load that lands while one is open can bring a
+    list without an earlier rule, and the number then means the rule after the one that
+    was picked: confirming deleted that one, and saving wrote over it."""
+    _run_switches(
+        """
+dialog.wait = true;
+server[NORMALIZE_KEY] = true;
+server[DISABLED_KEY] = "[]";
+const rules = (...finds) => JSON.stringify(finds.map((find) => ({
+  find, regex: false, replace: "as before", test: "", enabled: true,
+})));
+const stored = () => JSON.parse(server[RULES_KEY]).map((rule) => rule.find + ": " + rule.replace);
+const root = current = makeRoot("[data-vc-rule-edit]");
+// What another window leaves on the server, loaded here.
+const show = async (...finds) => {
+  server[RULES_KEY] = rules(...finds);
+  _load(root);
+  await settle();
+  puts.length = 0;
+};
+const answer = async () => {
+  server[RULES_KEY] = puts[0][1];
+  pending.resolve({value: puts[0][1]});
+  await drain();
+};
+const gone = "\u201cf1\u201d has been changed or deleted in the meantime";
+
+await show("f0", "f1", "f2");
+_deleteRule(root, 1);
+await show("f1", "f2");
+dialog.confirm();
+await answer();
+assert.deepEqual(stored(), ["f2: as before"]);
+
+await show("f0", "f1", "f2");
+_deleteRule(root, 1);
+await show("f0", "f2");
+dialog.confirm();
+assert.deepEqual(puts, [], "nothing is deleted in its place");
+assert.deepEqual(toasts.pop(), [gone, "warn"]);
+
+// The form names a position too.  It is offered again for the list as it is now.
+Object.assign(draft, {find: "f1", replace: "changed"});
+await show("f0", "f1", "f2");
+_openShelf(root, 1);
+await show("f1", "f2", "f3");
+_saveDraft(root);
+assert.deepEqual(puts, []);
+assert.match(errors.pop(), /rules have changed.*Check the position/);
+const position = root._vc.els.position;
+assert.deepEqual(position.options, ["First, before rule 1", "After 1 \u00b7 f2", "After 2 \u00b7 f3 (last)"]);
+assert.equal(position.value, "0", "where the rule is now");
+_saveDraft(root);
+await answer();
+assert.deepEqual(stored(), ["f1: changed", "f2: as before", "f3: as before"]);
+
+await show("f0", "f1", "f2");
+_openShelf(root, 1);
+await show("f0", "f2");
+_saveDraft(root);
+_saveDraft(root);                          // and pressing again does not get past it
+assert.deepEqual(puts, []);
+assert.deepEqual(errors.splice(0), [gone, gone]);
+
+// A new rule: the last place is not the last one any more.
+Object.assign(draft, {find: "new", replace: "added"});
+await show("f0", "f1");
+_openShelf(root, null);
+await show("f0", "f1", "f2");
+_saveDraft(root);
+assert.equal(errors.length, 1);
+_saveDraft(root);
+await answer();
+assert.deepEqual(stored(), ["f0: as before", "f1: as before", "f2: as before", "new: added"]);
+
+// Loaded again without a change: nothing to ask.
+await show("f0", "f1");
+_openShelf(root, 0);
+await show("f0", "f1");
+Object.assign(draft, {find: "f0", replace: "changed"});
+_saveDraft(root);
+await answer();
+assert.deepEqual(stored(), ["f0: changed", "f1: as before"]);
 """
     )
 
