@@ -1041,6 +1041,13 @@ it does while a reply is read aloud. A reply of this session's own that is
 still being written or read is not affected: it is waited for as usual, and
 starting to speak it stops the other read-aloud.
 
+Dictating in another session on the page holds this one's microphone too. With
+both open, the sentence you dictate there would be recorded here as well and
+sent as a turn. While you dictate, the status line here reads **Waiting for
+another session's microphone…**, and the microphone opens again as soon as that
+recording ends. What this session was recording at that moment is dropped. A
+sentence you had already finished is still sent: it was spoken to this session.
+
 A clip that is still recording or being transcribed when the microphone
 closes is abandoned, not queued. That covers a typed turn starting, a speaker
 press, and turning the mode off. Its upload is stopped. Words it had already

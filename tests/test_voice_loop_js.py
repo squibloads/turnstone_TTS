@@ -951,3 +951,201 @@ console.log(JSON.stringify({ first, again, starts: starts() }));
     assert out["first"] == {"held": False, "starts": 1}
     assert out["again"] == {"held": False, "starts": 2}
     assert out["starts"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Someone dictates in another session on the page
+# ---------------------------------------------------------------------------
+# Two open microphones record the same sentence, and the listening loop would
+# send its copy as a turn.  Its mic stays shut while the other one is open.
+
+
+def test_another_sessions_microphone_closes_this_one_until_it_is_shut() -> None:
+    out = _run(
+        """
+loop.enable();
+loop.onOtherMic(true);
+const during = { state: state(), held: loop.held };
+loop.onOtherMic(true);                          // told again: nothing has changed
+loop.onOtherMic(false);
+const after = loop.held;
+loop.onOtherMic(false);
+console.log(JSON.stringify({ during, after, calls }));
+"""
+    )
+    assert out["during"] == {"state": "listening", "held": True}
+    assert out["after"] is False
+    assert out["calls"] == [
+        ["status", "listening"],
+        "start",
+        "stop",
+        ["status", "waiting-mic"],
+        ["status", "listening"],
+        "start",
+    ]
+
+
+def test_a_sentence_that_was_finished_before_is_still_sent() -> None:
+    """Its recording had ended when the other microphone opened, so it was
+    spoken to this session and nothing of it is in the other one."""
+    out = _run(
+        """
+loop.enable();
+loop.onMicState("recording");
+loop.onMicState("transcribing");
+loop.onOtherMic(true);
+const mid = { state: state(), stops: calls.filter((c) => c === "stop").length };
+loop.onTranscript("what is new");
+console.log(JSON.stringify({ mid, state: state(), sent: calls.filter((c) => c[0] === "send") }));
+"""
+    )
+    assert out["mid"] == {"state": "transcribing", "stops": 0}
+    assert out["state"] == "thinking" and out["sent"] == [["send", "what is new"]]
+
+
+def test_a_clip_with_nothing_to_send_waits_for_the_other_microphone() -> None:
+    """Nothing was heard in it, or its upload failed: the mic is due, but not
+    while someone dictates elsewhere."""
+    out = _run(
+        _STARTS
+        + """
+const seen = [];
+for (const end of [() => loop.onTranscript("  "), () => loop.onMicState("idle")]) {
+  loop.enable();
+  loop.onMicState("recording");
+  loop.onMicState("transcribing");
+  loop.onOtherMic(true);
+  const before = starts();
+  end();
+  const held = { state: state(), opened: starts() - before, status: calls[calls.length - 1] };
+  loop.onOtherMic(false);
+  seen.push({ held, after: starts() - before });
+  loop.disable();
+}
+console.log(JSON.stringify(seen));
+"""
+    )
+    waits = {"state": "listening", "opened": 0, "status": ["status", "waiting-mic"]}
+    assert out == [{"held": waits, "after": 1}, {"held": waits, "after": 1}]
+
+
+def test_a_turn_is_not_touched_by_another_sessions_microphone() -> None:
+    """The mic is shut mid-turn anyway.  The turn ends as usual, and only then
+    does the loop wait for the other microphone."""
+    out = _run(
+        _STARTS
+        + """
+loop.enable();
+loop.onTranscript("a question");
+loop.onBusy(true);
+const reply = {};
+loop.onReplyStarted(reply);
+const before = calls.length;
+loop.onOtherMic(true);
+const during = { state: state(), moved: calls.length - before };
+loop.onBusy(false);
+loop.onPlaybackDone({ reason: "finished", heard: ["the reply"] }, reply);
+const over = { state: state(), starts: starts(), status: calls[calls.length - 1] };
+loop.onOtherMic(false);
+console.log(JSON.stringify({ during, over, starts: starts() }));
+"""
+    )
+    assert out["during"] == {"state": "speaking", "moved": 0}
+    assert out["over"] == {
+        "state": "listening",
+        "starts": 1,
+        "status": ["status", "waiting-mic"],
+    }
+    assert out["starts"] == 2
+
+
+def test_an_idle_edge_does_not_open_the_mic_beside_another_microphone() -> None:
+    out = _run(
+        _STARTS
+        + """
+loop.enable();
+loop.onOtherMic(true);
+loop.onBusy(false);
+const idle = starts();
+loop.onOtherMic(false);
+console.log(JSON.stringify({ idle, after: starts() }));
+"""
+    )
+    assert out == {"idle": 1, "after": 2}
+
+
+def test_the_mic_waits_for_another_sessions_audio_and_its_microphone() -> None:
+    """Either can end first; the one that is left still holds the mic shut, and
+    the status line says which one it is."""
+    out = _run(
+        _STARTS
+        + """
+const seen = [];
+const status = () => calls.filter((c) => c[0] === "status").pop()[1];
+for (const micFirst of [true, false]) {
+  loop.enable();
+  const run = {}, before = starts();
+  loop.onOtherMic(true);
+  loop.onOtherPlayback(run);
+  const both = status();
+  if (micFirst) loop.onOtherMic(false); else loop.onOtherPlaybackDone(run);
+  const one = [status(), loop.held, starts() - before];
+  if (micFirst) loop.onOtherPlaybackDone(run); else loop.onOtherMic(false);
+  seen.push({ both, one, none: [status(), loop.held, starts() - before] });
+  loop.disable();
+}
+console.log(JSON.stringify(seen));
+"""
+    )
+    open_again = ["listening", False, 1]
+    assert out == [
+        {"both": "waiting", "one": ["waiting", True, 0], "none": open_again},
+        {"both": "waiting", "one": ["waiting-mic", True, 0], "none": open_again},
+    ]
+
+
+def test_a_dictation_from_before_the_mode_is_not_sent_beside_another_microphone() -> None:
+    """Its words wait in the composer.  The loop's own recording would have
+    overtaken it, but the mic was refused for the other one."""
+    out = _run(
+        """
+loop.enable();
+loop.onOtherMic(true);
+loop.onTranscript("dictated before the mode came on");
+console.log(JSON.stringify({ state: state(), sent: calls.filter((c) => c[0] === "send") }));
+"""
+    )
+    assert out == {"state": "listening", "sent": []}
+
+
+def test_the_mic_closing_for_another_microphone_does_not_reopen_it() -> None:
+    out = _run(
+        _STARTS
+        + """
+loop.enable();
+loop.onMicState("recording");
+loop.onOtherMic(true);
+loop.onMicState("idle");                        // the dropped recording has closed
+const held = starts();
+loop.onOtherMic(false);
+console.log(JSON.stringify({ held, after: starts() }));
+"""
+    )
+    assert out == {"held": 1, "after": 2}
+
+
+def test_turning_the_mode_off_forgets_another_sessions_microphone() -> None:
+    out = _run(
+        _STARTS
+        + """
+loop.onOtherMic(true);                          // the mode is off: not the loop's concern
+loop.enable();
+const first = { held: loop.held, starts: starts() };
+loop.onOtherMic(true);
+loop.disable();
+loop.onOtherMic(false);
+loop.enable();
+console.log(JSON.stringify({ first, again: { held: loop.held, starts: starts() } }));
+"""
+    )
+    assert out == {"first": {"held": False, "starts": 1}, "again": {"held": False, "starts": 2}}

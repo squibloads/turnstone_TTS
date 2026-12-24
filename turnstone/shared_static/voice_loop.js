@@ -51,6 +51,13 @@
 //  made while it plays reports `waiting`, and its end is the edge that opens
 //  the mic.
 //
+//  onOtherMic(open) is for another session's microphone: whether one is open,
+//  because someone is dictating there.  Both would record the same sentence
+//  and the loop would send its copy, so the mic is held shut in the same way.
+//  A listening entry made meanwhile reports `waiting-mic`.  Unlike the audio
+//  it leaves a clip in `transcribing` alone: that sentence was finished before
+//  the other microphone opened, so it was spoken to this session.
+//
 //  claimVoiceMode() keeps the mode to one pane per page; see below.
 // ===========================================================================
 
@@ -126,6 +133,9 @@ export function createVoiceLoop(opts) {
   // The run another session on the page is playing, for as long as it plays.
   // It holds the mic shut whatever the turn is doing; see onOtherPlayback.
   let otherRun = null;
+  // Whether another session's microphone is open.  It holds the mic shut in
+  // the same way; see onOtherMic.
+  let otherMic = false;
 
   function resetTurn() {
     replyRun = false;
@@ -147,11 +157,11 @@ export function createVoiceLoop(opts) {
     state = "listening";
     resetTurn();
     emptyRestarted = afterEmptyClip === true;
-    if (otherRun) {
-      // The mic waits for the other session's audio.  onOtherPlaybackDone is
-      // the edge that opens it.
+    if (otherRun || otherMic) {
+      // The mic waits for the other session's audio, or for its microphone.
+      // onOtherPlaybackDone and onOtherMic(false) are the edges that open it.
       micPending = true;
-      setStatus("waiting");
+      setStatus(otherRun ? "waiting" : "waiting-mic");
       return;
     }
     setStatus("listening");
@@ -207,6 +217,7 @@ export function createVoiceLoop(opts) {
     busy = false;
     micPending = false;
     otherRun = null;
+    otherMic = false;
     resetTurn();
     setStatus("off");
   }
@@ -220,6 +231,9 @@ export function createVoiceLoop(opts) {
     // The mic is shut for another session's audio, so this is the clip that
     // was abandoned when that audio started.
     if (otherRun) return;
+    // Shut for another session's microphone, the loop has no clip of its own in
+    // `listening`: this is a dictation from before the mode came on.
+    if (otherMic && state === "listening") return;
     const trimmed = String(text == null ? "" : text).trim();
     if (!trimmed) {
       // Nothing was heard: reopen the mic instead of sending an empty turn.
@@ -263,8 +277,9 @@ export function createVoiceLoop(opts) {
     // it: clear the flag first so one entry costs one start, never a retry
     // loop, and remember a second refusal for the next idle edge.
     if (micPending && state === "listening") {
-      // Not under another session's audio: that entry waits for its own edge.
-      if (otherRun) return;
+      // Not under another session's audio, nor beside its microphone: that
+      // entry waits for its own edge.
+      if (otherRun || otherMic) return;
       micPending = false;
       if (startListening() === false) micPending = true;
       return;
@@ -324,6 +339,20 @@ export function createVoiceLoop(opts) {
     if (state === "listening") enterListening();
   }
 
+  // Another session on the page opened its microphone, or shut it again.  In
+  // `listening` this mic is closed and the clip it was recording is dropped;
+  // the entry then waits.  A finished sentence (`transcribing`) is still sent,
+  // and mid-turn nothing moves: either way the hold is found when the mic
+  // would open next.
+  function onOtherMic(open) {
+    const next = !!open;
+    if (state === "off" || next === otherMic) return;
+    otherMic = next;
+    if (state !== "listening") return;
+    if (otherMic) leaveListening();
+    enterListening();
+  }
+
   function onPlaybackDone(result, run) {
     if (state !== "thinking" && state !== "speaking") return;
     // The end of a run the turn has moved on from says nothing about the audio
@@ -381,14 +410,15 @@ export function createVoiceLoop(opts) {
     onPlaybackDone,
     onOtherPlayback,
     onOtherPlaybackDone,
+    onOtherMic,
     // Additive bridge for the mic's onState; see the header.
     onMicState,
     get state() {
       return state;
     },
-    // Whether another session's audio is holding the mic shut.
+    // Whether another session's audio or microphone is holding the mic shut.
     get held() {
-      return otherRun !== null;
+      return otherRun !== null || otherMic;
     },
   };
 }
