@@ -720,13 +720,15 @@
     });
   }
 
-  // Every save goes through here.  A load that is out when a save is confirmed
-  // may have read the settings from before it.  Its answer would undo the change
-  // on the page, and the next save, which sends its whole list, would undo it on
-  // the server too.  Raising the sequence makes that load drop its answer.
-  function _save(state, key, value) {
+  // Every save goes through here.  A save and a load that are out together can
+  // each miss what the other brings, and the next save, which sends its whole
+  // list, would then undo it on the server.  So once such a save is confirmed the
+  // page reads the settings again, and a load still out drops its answer.
+  function _save(root, key, value) {
+    const state = root._vc;
+    const shown = state.shown;
     return putSetting(key, value).then(function (data) {
-      state.seq++;
+      if (state.seq !== shown) _load(root);
       return data;
     });
   }
@@ -1221,7 +1223,7 @@
     const state = root._vc;
     const wanted = input.checked;
     input.disabled = true;
-    _save(state, NORMALIZE_KEY, wanted)
+    _save(root, NORMALIZE_KEY, wanted)
       .then(function (data) {
         state.normalize =
           data && typeof data.value === "boolean" ? data.value : wanted;
@@ -1243,7 +1245,7 @@
     const next = toggleDisabled(state.disabled, id, wanted);
     state.groupsSaving = true;
     _setSwitchesDisabled(root, "[data-vc-group]", true);
-    _save(state, DISABLED_KEY, JSON.stringify(next))
+    _save(root, DISABLED_KEY, JSON.stringify(next))
       .then(function (data) {
         state.groupsSaving = false;
         state.disabled = parseDisabled(
@@ -1284,7 +1286,7 @@
     const value = serializeRules(next);
     state.rulesSaving = true;
     _setSwitchesDisabled(root, "[data-vc-rule-toggle]", true);
-    _save(state, RULES_KEY, value)
+    _save(root, RULES_KEY, value)
       .then(function (data) {
         state.rulesSaving = false;
         state.rules = parseRules(
@@ -1323,7 +1325,7 @@
           return i !== index;
         });
         const value = serializeRules(next);
-        _save(state, RULES_KEY, value)
+        _save(root, RULES_KEY, value)
           .then(function (data) {
             state.rules = parseRules(
               data && typeof data.value === "string" ? data.value : value,
@@ -1572,7 +1574,7 @@
     const value = serializeRules(next);
     _showShelfError(root, "");
     window.TurnstoneHatch.setBusy(els.shelf, true);
-    _save(state, RULES_KEY, value)
+    _save(root, RULES_KEY, value)
       .then(function (data) {
         state.rules = parseRules(
           data && typeof data.value === "string" ? data.value : value,
@@ -1795,7 +1797,8 @@
 
     const state = {
       prefix: prefix,
-      seq: 0,
+      seq: 0, // the newest load
+      shown: 0, // the load whose answer is on the page
       loadedOnce: false,
       meta: null,
       schema: {},
@@ -1889,6 +1892,7 @@
         state.normalize = normalize;
         state.disabled = parseDisabled(disabledRaw, _groupIds(state));
         state.rules = parseRules(rulesRaw, _limits(state));
+        state.shown = seq;
         _render(root);
       })
       .catch(function (err) {
