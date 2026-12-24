@@ -588,3 +588,158 @@ await assert.rejects(() => VD.importEntries(existing, "a = one"), /200/);
 assert.deepEqual(calls, [], "nothing is written when the import cannot fit");
 """
     )
+
+
+# -- the list, its dialog and its form ---------------------------------------
+#
+# The shipped page on stand-ins for its panel and its form.  The panel's buttons are
+# read from the markup it is given, so every redraw replaces them.  `server` is what is
+# stored; a request waits in `requests` until the test has it answered.
+
+_PAGE = r"""
+const KEY = "audio.voice_dictionary", LEGACY = "audio.tts_pronunciations";
+const SETTINGS = "/v1/api/admin/settings";
+const server = {}, toasts = [];
+let requests = [];
+globalThis.authFetch = (url, init) => new Promise((resolve) => {
+  const settings = init ? [] : Object.keys(server).map((key) => ({key, value: server[key]}));
+  const reply = (ok, data) => resolve({ok, json: async () => data});
+  requests.push({
+    save: !!init,
+    refuse: () => reply(false, {error: "refused"}),
+    answer() {
+      if (init) server[decodeURIComponent(url.slice(SETTINGS.length + 1))] = JSON.parse(init.body).value;
+      reply(true, url === SETTINGS ? {settings} : {});
+    },
+  });
+});
+const drain = async () => { for (let i = 0; i < 5; i++) await new Promise(setImmediate); };
+const settle = async () => { while (requests.length) { requests.shift().answer(); await drain(); } };
+const answerLoads = async () => {
+  const loads = requests.filter((request) => !request.save);
+  requests = requests.filter((request) => request.save);
+  for (const load of loads) load.answer();
+  await drain();
+};
+
+let buttons = [];
+const find = (selector) => {
+  const kinds = Array.from(selector.matchAll(/data-vd-(\w+)/g), (m) => m[1]);
+  return buttons.filter((button) => kinds.includes(button.kind));
+};
+const panel = {
+  querySelector: (selector) => (selector === ".voice-dict-list" ? panel : find(selector)[0] || null),
+  querySelectorAll: find,
+};
+globalThis.setSafeHtml = (el, html) => {
+  if (el !== panel) return;
+  const markup = html.matchAll(/data-vd-(new|import|edit|delete)(?:="(\d+)")?/g);
+  buttons = Array.from(markup, ([, kind, index]) => ({
+    kind,
+    disabled: false,
+    getAttribute: () => index,
+    addEventListener(_type, listener) { this.press = listener; },
+  }));
+};
+const press = (kind, index = 0) => {
+  const button = buttons.filter((b) => b.kind === kind)[index];
+  if (!button.disabled) button.press();
+};
+const waiting = () => {
+  const all = buttons.map((button) => button.disabled);
+  return all.every((x) => x === all[0]) ? all[0] : all;
+};
+
+const element = () => ({
+  value: "", classList: {add() {}, remove() {}, contains: () => true},
+  addEventListener(_type, listener) { this.press = listener; },
+  querySelectorAll: () => [], setAttribute() {}, focus() {},
+});
+const field = {};
+const form = {...element(), isConnected: true, busy: false, hasAttribute: () => form.busy};
+let mounted = false, formOpen = false, confirmed = null;
+globalThis.document = {
+  createElement: () => ({firstElementChild: form}),
+  getElementById: (id) => {
+    if (id === "voice-dict-shelf") return mounted ? form : null;
+    return (field[id.replace("voice-dict-", "")] ||= element());
+  },
+};
+const container = {
+  ...element(), closest: () => container, querySelector: () => panel, appendChild() { mounted = true; },
+};
+form.parentElement = container;
+globalThis.TurnstoneHatch = {
+  openShelf() { formOpen = true; },
+  closeShelf() { formOpen = false; },
+  setBusy(_form, busy) { form.busy = busy; },
+};
+globalThis.showConfirmModal = (_title, _message, _label, action) => { confirmed = action; };
+globalThis.showToast = (text) => toasts.push(text);
+globalThis.hasPermission = () => true;
+
+const store = (...entries) => {
+  server[KEY] = JSON.stringify(entries.map((entry) => ({respelling: "as before", ...entry})));
+};
+const stored = () => VD.parseEntries(server[KEY]).map((entry) => entry.term + ": " + entry.respelling);
+// What another window leaves on the server, loaded here.
+const show = async (...terms) => {
+  store(...terms.map((term) => ({term})));
+  loadVoiceDictionary(container);
+  await settle();
+};
+"""
+
+
+def test_the_delete_dialog_and_the_edit_form_keep_to_the_entry_they_were_opened_for() -> None:
+    """Both remembered the row number.  A load that lands while one is open can bring a
+    list without an earlier entry, and the number then means the entry after the one
+    that was picked: confirming deleted that one, and saving wrote over it."""
+    _run(
+        _PAGE
+        + """
+await show("ADO", "SQL", "YAML");
+press("delete", 1);
+await show("sql", "YAML");
+confirmed();
+await settle();
+assert.deepEqual(stored(), ["YAML: as before"]);
+
+await show("ADO", "SQL", "YAML");
+press("edit", 1);
+await show("sql", "YAML");
+field.respelling.value = "sequel";
+field["shelf-save"].press();
+await settle();
+assert.deepEqual(stored(), ["SQL: sequel", "YAML: as before"]);
+
+// Two entries for one term, told apart by "match case" alone.
+const any = {term: "SQL", respelling: "sequel"}, exact = {...any, match_case: true, respelling: "S Q L"};
+store(any, exact);
+loadVoiceDictionary(container);
+await settle();
+press("delete", 1);
+store(exact, any);
+loadVoiceDictionary(container);
+await settle();
+confirmed();
+await settle();
+assert.deepEqual(stored(), ["SQL: sequel"]);
+
+// The entry itself is gone: say so, and change nothing.
+await show("ADO", "SQL", "YAML");
+press("delete", 1);
+await show("ADO", "YAML");
+confirmed();
+assert.equal(requests.length, 0);
+assert.equal(toasts.pop(), "\u201cSQL\u201d is no longer in the list");
+
+await show("ADO", "SQL", "YAML");
+press("edit", 1);
+await show("ADO", "YAML");
+field["shelf-save"].press();
+assert.equal(requests.length, 0);
+assert.equal(field["shelf-error"].textContent, "\u201cSQL\u201d is no longer in the list");
+assert.ok(formOpen, "what was typed is still there");
+"""
+    )

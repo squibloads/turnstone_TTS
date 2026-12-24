@@ -44,7 +44,9 @@
   // heading around us, so the loader replaces this panel, never the host's
   // other children.  The shelf lives outside it (see ensureShelf).
   let _panel = null;
-  let _editIndex = -1;
+  // The entry the form was opened for; null for a new one.  The entry and not its row
+  // number: the list can be loaded again under an open form or dialog.
+  let _editing = null;
   let _kind = "respelling";
   let _shelf = null;
   // Guards against an older GET landing after a newer one (tab re-entry).
@@ -68,6 +70,18 @@
     return entry.match_case
       ? entry.term + "\u0000case"
       : _caseKey(entry.term) + "\u0000fold";
+  }
+
+  /** Where `entry` is in `entries` now, or -1. */
+  function _indexOfEntry(entries, entry) {
+    const wanted = _entryKey(entry);
+    return entries.findIndex(function (item) {
+      return _entryKey(item) === wanted;
+    });
+  }
+
+  function _goneText(entry) {
+    return "\u201c" + entry.term + "\u201d is no longer in the list";
   }
 
   /** Tolerant read, mirroring parse_dictionary: bad JSON -> [], bad entries
@@ -557,7 +571,7 @@
     const shelf = _shelf;
     if (!shelf) return;
     const editing = index >= 0 && index < _entries.length;
-    _editIndex = editing ? index : -1;
+    _editing = editing ? _entries[index] : null;
     const entry = editing
       ? _entries[index]
       : {
@@ -594,7 +608,7 @@
   }
 
   function saveShelf() {
-    const editing = _editIndex >= 0;
+    const editing = _editing !== null;
     const entry = entryFromFields({
       term: document.getElementById("voice-dict-term").value,
       kind: _kind,
@@ -614,10 +628,14 @@
       showShelfError("The dictionary is limited to " + MAX_ENTRIES + " entries.");
       return;
     }
+    const index = editing ? _indexOfEntry(_entries, _editing) : _entries.length;
+    if (index === -1) {
+      showShelfError(_goneText(_editing));
+      return;
+    }
 
     const next = _entries.slice();
-    if (editing) next[_editIndex] = entry;
-    else next.push(entry);
+    next[index] = entry;
 
     const shelf = _shelf;
     showShelfError("");
@@ -647,8 +665,13 @@
       "Delete \u201c" + entry.term + "\u201d from the voice dictionary?",
       "Delete",
       function () {
+        const now = _indexOfEntry(_entries, entry);
+        if (now === -1) {
+          showToast(_goneText(entry), "warn");
+          return;
+        }
         const next = _entries.slice();
-        next.splice(index, 1);
+        next.splice(now, 1);
         putSetting(DICTIONARY_KEY, canonicalJson(next))
           .then(function () {
             showToast("Entry deleted");

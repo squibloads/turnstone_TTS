@@ -153,6 +153,16 @@
     return null;
   }
 
+  // Where the style called `name` is now, or -1.  Names are unique whatever their
+  // case.  A dialog or a form that is open remembers its style by name: the list can
+  // be loaded again under it, and a row number then means another style.
+  function indexOfStyle(styles, name) {
+    const wanted = name.trim().toLowerCase();
+    return (styles || []).findIndex(function (style) {
+      return style.name.trim().toLowerCase() === wanted;
+    });
+  }
+
   // Deleting the default style also clears the default setting.
   function deleteUpdate(styles, defaultName, index) {
     const target = (styles || [])[index];
@@ -276,6 +286,10 @@
     const errorEl = root._vs.els.error;
     errorEl.textContent = "";
     errorEl.classList.remove("is-visible");
+  }
+
+  function _goneText(style) {
+    return "\u201c" + style.name + "\u201d is no longer in the list";
   }
 
   function _syncCounter(root) {
@@ -421,7 +435,7 @@
     const style = editing ? state.styles[index] : null;
     if (editing && !style) return;
     if (!_canEdit()) return;
-    state.editingIndex = editing ? index : null;
+    state.editing = style;
     _clearError(root);
     els.name.value = style ? style.name : "";
     els.instruction.value = style ? style.instruction : "";
@@ -450,15 +464,19 @@
       instruction: els.instruction.value,
       in_menu: els.inMenu.checked,
     };
-    const problem = validateDraft(draft, state.styles, state.editingIndex);
+    const editing = state.editing !== null;
+    const index = editing ? indexOfStyle(state.styles, state.editing.name) : null;
+    const problem =
+      index === -1
+        ? _goneText(state.editing)
+        : validateDraft(draft, state.styles, index);
     if (problem) {
       _showError(root, problem);
       return;
     }
-    const editing = state.editingIndex != null;
     const plan = savePlan(
       state.styles,
-      state.editingIndex,
+      index,
       draft,
       state.defaultName,
       els.default.checked,
@@ -584,7 +602,9 @@
           : ""),
       "Delete",
       function () {
-        _deleteStyle(root, index);
+        const now = indexOfStyle(state.styles, style.name);
+        if (now === -1) showToast(_goneText(style), "warn");
+        else _deleteStyle(root, now);
       },
     );
   }
@@ -768,7 +788,7 @@
       styles: [],
       defaultName: "",
       stylesSource: "default",
-      editingIndex: null,
+      editing: null, // the style the form was opened for
       confirmAction: null,
       dialogs: [shelf, confirm],
       els: {
@@ -858,6 +878,7 @@
     validateDraft: validateDraft,
     applyDraft: applyDraft,
     defaultUpdateFor: defaultUpdateFor,
+    indexOfStyle: indexOfStyle,
     deleteUpdate: deleteUpdate,
     savePlan: savePlan,
   };
