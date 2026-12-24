@@ -426,7 +426,8 @@ console.log(JSON.stringify({ handles: handles.length, stopped: handles.map((h) =
 def test_a_clip_that_was_given_up_is_not_handed_over_when_its_silence_ends() -> None:
     """The detector listens until the recorder has closed.  When its silence ended
     in that gap, the stop it asked for took the giving up back: the clip was
-    transcribed after all, and its words landed in the message."""
+    transcribed after all, and its words landed in the message.  A press of the
+    microphone button in that gap asks for a second stop too."""
     out = _run(
         _VAD_FAKE
         + """
@@ -442,6 +443,7 @@ m.button.click(); await tick();
 frames[0](0.90); now = 1100; frames[0](0.05);   // speech, then silence from 1100
 now = 1990; m.stop(true);                       // given up: the recorder is closing
 now = 2000; frames[0](0.05);                    // 900 ms of silence, before it has closed
+m.stop();                                       // nor does a press of the button take it back
 await tick();
 const givenUp = [log.fetches.length, composer.inputEl.value];
 m.stop(true);                                   // what every turn does, with nothing to give up
@@ -452,6 +454,145 @@ console.log(JSON.stringify({ givenUp, next: [log.fetches.length, composer.inputE
 """
     )
     assert out == {"givenUp": [0, ""], "next": [1, "hello world"]}
+
+
+_FINISH = (
+    _VAD_FAKE
+    + """
+let now = 1000;
+Date.now = () => now;
+const texts = [];
+const composer = makeComposer();
+let loadVad = async () => vad;
+const mic = (config) => createMicController({
+  composer, base: "", wsId: "w", loadVad: () => loadVad(),
+  sttConfig: { auto_stop: true, silence_ms: 5000, vad_threshold: 0.5, ...config },
+  onTranscript: (text) => texts.push(text),
+});
+"""
+)
+
+
+def test_finish_hands_over_a_clip_in_which_speech_was_heard() -> None:
+    """The pause has not run out yet, and with a long one that takes a while.  What
+    was said is complete all the same, and goes up as it would after the pause."""
+    out = _run(
+        _FINISH
+        + """
+const m = mic();
+m.start(); await tick();
+frames[0](0.90); now = 1500; frames[0](0.05);   // a word, then 500 ms of a 5 s pause
+const answer = m.finish();
+await tick();
+console.log(JSON.stringify({ answer, uploads: log.fetches.length, texts, recording: m.isRecording(),
+  released: log.tracks.map((t) => t.stopped) }));
+"""
+    )
+    assert out == {
+        "answer": True,
+        "uploads": 1,
+        "texts": ["hello world"],
+        "recording": False,
+        "released": [True],
+    }
+
+
+def test_finish_leaves_a_recording_alone_in_which_nothing_was_heard() -> None:
+    """There is no sentence to hand over, and a silent clip can come back as words.
+    Without auto-stop there is no detector, so nobody can tell.  What was heard in one
+    recording says nothing about the next, whose detector may still be loading."""
+    out = _run(
+        _FINISH
+        + """
+const seen = {};
+const m = mic();
+seen.idle = m.finish();
+m.start(); await tick();
+frames[0](0.40); frames[0](0.05);               // a noise below speech
+seen.silent = [m.finish(), m.isRecording()];
+frames[0](0.90);
+m.finish(); await tick();
+seen.over = m.finish();                         // that clip has gone up
+let loaded;
+loadVad = () => new Promise((resolve) => { loaded = () => resolve(vad); });
+m.start(); await tick();
+seen.loading = [m.finish(), m.isRecording()];
+loaded(); await tick();
+seen.next = [m.finish(), m.isRecording()];
+m.stop(true); await tick();
+const click = mic({ auto_stop: false });
+click.start(); await tick();
+seen.noDetector = [click.finish(), click.isRecording()];
+console.log(JSON.stringify({ ...seen, uploads: log.fetches.length }));
+"""
+    )
+    assert out == {
+        "idle": False,
+        "silent": [False, True],
+        "over": False,
+        "loading": [False, True],
+        "next": [False, True],
+        "noDetector": [False, True],
+        "uploads": 1,
+    }
+
+
+def test_finish_while_the_recorder_is_closing_answers_for_the_clip_that_ended() -> None:
+    """A recorder closes a moment after it is told to.  A clip whose pause has run out,
+    or that was handed over already, is on its way; one that was given up is not."""
+    out = _run(
+        _FINISH
+        + """
+const seen = {};
+const m = mic();
+m.start(); await tick();
+frames[0](0.90); now = 1100; frames[0](0.05);
+now = 6100; frames[0](0.05);                    // the pause has run out: closing
+seen.paused = [m.finish(), m.finish()];
+await tick();
+seen.uploads = log.fetches.length;
+m.start(); await tick();
+frames[1](0.90);
+m.stop(true);                                   // given up: closing
+seen.givenUp = m.finish();
+await tick();
+seen.after = log.fetches.length;
+const click = mic({ auto_stop: false });
+click.start(); await tick();
+click.stop(false);                              // ended with the button: closing
+seen.button = click.finish();
+await tick();
+console.log(JSON.stringify({ ...seen, all: log.fetches.length }));
+"""
+    )
+    assert out == {
+        "paused": [True, True],
+        "uploads": 1,
+        "givenUp": False,
+        "after": 1,
+        "button": True,
+        "all": 2,
+    }
+
+
+def test_a_pause_that_runs_out_while_the_recorder_is_closing_ends_nothing_twice() -> None:
+    """The detector listens until the recorder has closed.  A second stop counted the
+    recording as over, so the next one could begin before this clip had been handed in."""
+    out = _run(
+        _FINISH
+        + """
+const m = mic();
+m.start(); await tick();
+frames[0](0.90); now = 1100; frames[0](0.05);
+m.finish();                                     // handed over: closing
+now = 6100; frames[0](0.05);                    // and now the pause runs out
+const closing = m.isRecording();
+m.start();
+await tick();
+console.log(JSON.stringify({ closing, recorders: log.recorders.length, uploads: log.fetches.length, texts }));
+"""
+    )
+    assert out == {"closing": True, "recorders": 1, "uploads": 1, "texts": ["hello world"]}
 
 
 def test_a_recording_that_ends_before_the_settings_land_never_loads_the_detector() -> None:

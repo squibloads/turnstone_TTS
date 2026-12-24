@@ -73,8 +73,15 @@
 //  because someone is dictating there.  Both would record the same sentence
 //  and the loop would send its copy, so the mic is held shut in the same way.
 //  A listening entry made meanwhile reports `waiting-mic`.  Unlike the audio
-//  it leaves a clip in `transcribing` alone: that sentence was finished before
-//  the other microphone opened, so it was spoken to this session.
+//  it costs no sentence spoken to this session before the other microphone
+//  opened, as long as the detector has heard it: a clip in `transcribing` is
+//  left alone, and one still recording is handed over with finishListening().
+//
+//  finishListening() ends the recording as its pause would and returns true if
+//  speech has been heard in it.  With nothing heard it changes nothing and
+//  returns false, and the loop drops the clip.  What becomes of a clip handed
+//  over is known from onMicState() alone, so a pane that offers the one calls
+//  the other.
 //
 //  claimVoiceMode() keeps the mode to one pane per page; see below.
 // ===========================================================================
@@ -116,6 +123,10 @@ export function createVoiceLoop(opts) {
     typeof opts.startListening === "function" ? opts.startListening : () => {};
   const stopListening =
     typeof opts.stopListening === "function" ? opts.stopListening : () => {};
+  const finishListening =
+    typeof opts.finishListening === "function"
+      ? opts.finishListening
+      : () => false;
   const send = typeof opts.send === "function" ? opts.send : () => {};
   const setStatus = typeof opts.setStatus === "function" ? opts.setStatus : () => {};
   const onIdleMute = typeof opts.onIdleMute === "function" ? opts.onIdleMute : () => {};
@@ -294,8 +305,9 @@ export function createVoiceLoop(opts) {
     // The mic is shut for another session's audio, so this is the clip that
     // was abandoned when that audio started.
     if (otherRun) return;
-    // Shut for another session's microphone, the loop has no clip of its own in
-    // `listening`: this is a dictation from before the mode came on.
+    // Shut for another session's microphone, the loop is owed no transcript in
+    // `listening`: a clip handed over has moved it on to `transcribing`.  This
+    // is a dictation from before the mode came on.
     if (otherMic && state === "listening") return;
     const trimmed = String(text == null ? "" : text).trim();
     if (!trimmed) {
@@ -404,10 +416,12 @@ export function createVoiceLoop(opts) {
   }
 
   // Another session on the page opened its microphone, or shut it again.  In
-  // `listening` this mic is closed and the clip it was recording is dropped;
-  // the entry then waits.  A finished sentence (`transcribing`) is still sent,
-  // and mid-turn nothing moves: either way the hold is found when the mic
-  // would open next.
+  // `listening` this mic is closed.  A sentence it has recorded so far is
+  // sent: it was spoken to this session, and its pause just had not run out.
+  // The mic's report moves the loop on then.  A clip with nothing said in it
+  // is dropped, and the entry waits.  A finished sentence (`transcribing`) is
+  // still sent, and mid-turn nothing moves: either way the hold is found when
+  // the mic would open next.
   function onOtherMic(open) {
     const next = !!open;
     if (state === "off" || next === otherMic) return;
@@ -415,7 +429,10 @@ export function createVoiceLoop(opts) {
     // A mic the user switched off has nothing to close or to open, and its
     // status line stays.  Switching it on finds the hold.
     if (state !== "listening" || muted) return;
-    if (otherMic) leaveListening();
+    if (otherMic) {
+      if (!micPending && finishListening() === true) return;
+      leaveListening();
+    }
     enterListening();
   }
 
@@ -507,8 +524,10 @@ export function createVoiceLoop(opts) {
     // A recording that ended with nothing to upload (an empty clip) reports
     // idle straight from recording: the mic is closed while the loop still
     // says listening, and no transcript will come to move it on.  One such
-    // restart per listening entry (see emptyRestarted).
-    if (state === "listening" && recorded && !emptyRestarted) {
+    // restart per listening entry (see emptyRestarted), except for a clip that
+    // was handed over: no mic is opened beside the other one, and the status
+    // line has yet to say that this one waits.
+    if (state === "listening" && recorded && (otherMic || !emptyRestarted)) {
       enterListening(true);
     }
   }

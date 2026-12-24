@@ -299,9 +299,9 @@ function _markMic(mic, open) {
 //   onSegment  optional (segment) => void; a closed short-gap segment.  Only
 //              runs when frame capture is on; the speaker gate will consume it.
 //
-// Returns { button, setAvailable, syncBusy, toggle, start, stop, cancelUpload,
-// isRecording, isDenied, destroy }.  `button` is null when the composer has no
-// action row.
+// Returns { button, setAvailable, syncBusy, toggle, start, stop, finish,
+// cancelUpload, isRecording, isDenied, destroy }.  `button` is null when the
+// composer has no action row.
 // The button stays hidden until setAvailable(true), so it never appears when
 // no STT role is configured.
 export function createMicController(opts) {
@@ -529,7 +529,15 @@ export function createMicController(opts) {
             ) {
               opts.onSpeech();
             }
-            if (step.action === "stop" && recording) stop();
+            // A recorder that is closing already is left to finish: a second
+            // stop would let the next recording begin before its clip is in.
+            if (
+              step.action === "stop" &&
+              recording &&
+              recorder.state !== "inactive"
+            ) {
+              stop();
+            }
           });
         });
       })
@@ -637,7 +645,7 @@ export function createMicController(opts) {
 
   // Stop recording.  `discardClip` abandons the audio (reset, busy, teardown);
   // false hands it to the upload.  The mark is the recording's own and stays:
-  // before the recorder has closed, the detector can ask for another stop and
+  // before the recorder has closed, the button can ask for another stop and
   // the next recording can begin.  Also aborts a getUserMedia still in flight.
   function stop(discardClip) {
     if (discardClip && newest) newest.dropped = true;
@@ -935,6 +943,18 @@ export function createMicController(opts) {
     // abandoned; a clip that has fully arrived is left alone.
     cancelUpload() {
       return uploadCancel ? uploadCancel() : false;
+    },
+    // End the recording now as the end of its pause would, if speech has been
+    // heard in it.  True means that the clip is on its way, also when it was
+    // already: a recorder takes a moment to close.  False means that there is
+    // no sentence to save, and nothing has changed.  Only the detector hears
+    // speech, so without auto-stop a recording is never ended here.
+    finish() {
+      if (!recording || newest.dropped) return false;
+      if (recorder.state === "inactive") return true;
+      if (!vadState || !vadState.speaking) return false;
+      stop(false);
+      return true;
     },
     isRecording: () => recording,
     isDenied: () => denied,
