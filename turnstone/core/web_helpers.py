@@ -561,7 +561,7 @@ class SpeechCapacity:
         self.executor.shutdown(wait=True, cancel_futures=True)
 
 
-def audio_busy(error: str) -> Response:
+def audio_busy(error: str) -> JSONResponse:
     """The capacity answer for a voice call, which ``authFetch`` waits out for
     ``Retry-After`` seconds and then retries."""
     from starlette.responses import JSONResponse as _JSONResponse
@@ -1174,7 +1174,7 @@ async def run_dictation[T](
     threads = request.app.state.stt
     context = contextvars.copy_context()
     work = threads.submit(context.run, _with_remaining_wait)
-    result = asyncio.wrap_future(work)
+    result: asyncio.Future[T] = asyncio.wrap_future(work)
     # asyncio.wait cancels nothing it waits on, unlike wait_for: cancelling a shield whose inner
     # call later fails makes asyncio log that failure as unhandled.
     try:

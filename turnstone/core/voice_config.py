@@ -618,9 +618,11 @@ def profile_json(profile: TtsProfile) -> dict[str, Any]:
 # inside another (``(\w+\s?)+:``) doubles its work with each extra character
 # and can outlast any request on one ordinary sentence, holding the event loop
 # while it runs.  The caps here bound a rule's size, not that work.  Beyond a
-# pattern or replacement that does not compile, the write path refuses the one
-# harmful shape it can check exactly: a pattern that matches empty text (which
-# would insert the replacement between every character).
+# pattern or replacement that does not compile, the write path refuses one
+# harmful shape: a pattern that matches the empty string, which would insert
+# the replacement between every character.  A zero-width pattern that matches
+# only inside text is not caught, and must not be: ``(?<=\d)(?=km)`` is how a
+# rule inserts a word at a boundary.  ``(?<=.)`` passes the same check.
 
 MAX_REWRITE_RULES = 100
 MAX_RULE_FIND_CHARS = 500

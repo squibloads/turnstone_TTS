@@ -28,7 +28,7 @@
 //  ES module.
 // ===========================================================================
 
-import { authFetch } from "./auth.js";
+import { authFetch } from "./auth_bridge.js";
 
 // Voice frames are 512 samples at 16 kHz (32 ms).  A one-second batch keeps
 // one request per second at roughly 32 KB while the sequence stays coarse

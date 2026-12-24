@@ -176,6 +176,21 @@ class TestVoicePromptFile:
         assert "tell the user what was started and what was not" in text
         assert "a refused spawn means stop and ask the user" not in text
 
+    def test_saying_an_agent_started_does_not_start_one(self) -> None:
+        """Seen live: asked for a web search, the voice model answered "I've got
+        an agent running the webread search now" and ended its turn without a
+        tool call.  Nothing ran, and someone who only hears the reply cannot
+        tell.  So the prompt ties every such claim to a spawn call, and says to
+        make the call in the turn that announces it.  A follow-up to a finished
+        agent is the same promise through another tool."""
+        text = _VOICE_PROMPT.read_text(encoding="utf-8")
+        assert "Never say an agent has started or is running unless a spawn call started it" in text
+        assert "Saying so starts nothing" in text
+        assert (
+            "when you tell the user you are starting an agent or sending one a follow-up,"
+            " make the call in that same turn" in text
+        )
+
 
 class TestVoicePersonaMigration:
     def test_upgrade_skips_an_existing_voice_row(self, tmp_path: Path) -> None:

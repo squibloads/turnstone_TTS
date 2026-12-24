@@ -29,9 +29,9 @@
 //
 //  onMicState() is the bridge for the mic controller's onState callback: it
 //  makes the short `transcribing` phase visible (and recovers `listening`
-//  when a clip was discarded or failed).  It is additive to the required
-//  surface; a pane that does not call it still runs the cycle, because the
-//  transcript itself moves listening -> thinking.
+//  when a clip was discarded, failed or was empty).  It is additive to the
+//  required surface; a pane that does not call it still runs the cycle,
+//  because the transcript itself moves listening -> thinking.
 //
 //  setMuted(bool) is the user's mic switch inside the mode.  Muted, the loop
 //  runs every turn exactly as before (replies and worker reports still play)
@@ -50,7 +50,53 @@
 //  heard.  The count is never suspended: a sound that opened a clip which then
 //  never ends would otherwise leave the mic open with no limit.
 //  setTimer/clearTimer default to setTimeout/clearTimeout (injected in tests).
+//
+//  onManualPlayback(run) is for audio the loop did not start: the user pressed
+//  a reply's speaker while the mode is on.  The mic has to be shut for that
+//  playback all the same, so the loop waits on the run exactly as it waits on
+//  a reply's.  The pane reports the run's end through onPlaybackDone(result,
+//  run) as for any other run.
+//
+//  onOtherPlayback(run) / onOtherPlaybackDone(run) are for audio another
+//  session on the page plays (a speaker pressed there).  It holds the mic shut
+//  and nothing else: the turn keeps waiting on its own reply, so the end of
+//  the other audio is never taken for the end of the reply, and the end of
+//  the reply never opens the mic under the other audio.  A listening entry
+//  made while it plays reports `waiting`, and its end is the edge that opens
+//  the mic.
+//
+//  claimVoiceMode() keeps the mode to one pane per page; see below.
 // ===========================================================================
+
+// One Voice mode per page.  Each pane has its own loop and its own mic
+// controller, and a pane keeps running when another one is in front, so two
+// panes in the mode would both record the same sentence and both send it.
+// Every pane on a page imports this module once, which makes this the one
+// place they can agree: a pane claims the mode as it turns it on, handing over
+// a function that turns it off again, and the pane that held it is told to
+// stop.  The claim returns its own release, for the pane to call when it
+// turns the mode off itself; a release that is no longer current does nothing,
+// so the pane that was just stopped cannot free the new holder's claim.
+let _voiceModeHolder = null;
+
+export function claimVoiceMode(release) {
+  const previous = _voiceModeHolder;
+  const holder = { release: typeof release === "function" ? release : null };
+  // Recorded before the old holder is stopped: stopping runs that pane's own
+  // turn-off, which gives back a claim it no longer holds.
+  _voiceModeHolder = holder;
+  if (previous && previous.release) {
+    try {
+      previous.release();
+    } catch (_e) {
+      // A pane that cannot stop (torn down mid-way) must not keep the mode
+      // from the pane the user is in.
+    }
+  }
+  return () => {
+    if (_voiceModeHolder === holder) _voiceModeHolder = null;
+  };
+}
 
 // The status strings live in the pane: this module only names the states.
 export function createVoiceLoop(opts) {
@@ -85,6 +131,18 @@ export function createVoiceLoop(opts) {
   // still mid-turn (a session reopened while another tab's turn ran).  The
   // idle edge completes that entry rather than making a second transition.
   let micPending = false;
+  // The mic reported a recording and has not yet said where it went.  Only a
+  // recording that then ends with no upload is restarted (see onMicState), so
+  // a microphone that cannot open is never retried in a loop.  disable()
+  // leaves it set: a recording still closing when the mode goes off and
+  // straight back on reports its end late, and that end is what opens the mic
+  // the new entry was refused.
+  let micRecorded = false;
+  // An empty recording was restarted and no clip has gone up since.  The next
+  // empty one is not restarted: a microphone whose recordings keep ending
+  // empty would be opened and closed for as long as voice mode is on.  Every
+  // other listening entry clears it.
+  let emptyRestarted = false;
   // The user's mic switch; see the header.  Independent of `state`.
   let muted = false;
   // The quiet-minute countdown, armed only while the mic is open.  `idleSeq`
@@ -111,6 +169,9 @@ export function createVoiceLoop(opts) {
       onIdleMute();
     }, idleMuteMs);
   }
+  // The run another session on the page is playing, for as long as it plays.
+  // It holds the mic shut whatever the turn is doing; see onOtherPlayback.
+  let otherRun = null;
 
   function resetTurn() {
     replyRun = false;
@@ -128,12 +189,20 @@ export function createVoiceLoop(opts) {
   // startListening returns false when it could not open the mic; that refusal
   // is remembered, not retried in a loop, so a busy coordinator costs one
   // delayed start instead of a microphone fighting the turn.
-  function enterListening() {
+  function enterListening(afterEmptyClip) {
     state = "listening";
     resetTurn();
+    emptyRestarted = afterEmptyClip === true;
     if (muted) {
       micPending = false;
       setStatus("muted");
+      return;
+    }
+    if (otherRun) {
+      // The mic waits for the other session's audio.  onOtherPlaybackDone is
+      // the edge that opens it.
+      micPending = true;
+      setStatus("waiting");
       return;
     }
     setStatus("listening");
@@ -152,11 +221,17 @@ export function createVoiceLoop(opts) {
   // mic.  The mic stops its own recording to upload a clip, so this is usually
   // a no-op; it is the guarantee that a clip is never left recording into a
   // turn (half-duplex), and that a clip is discarded rather than sent.
+  //
+  // A mic that refused its start was never opened by this loop, so there is
+  // nothing of the loop's to close.  Stopping it anyway would reach past the
+  // loop: a dictation still uploading from before the mode came on would be
+  // abandoned with it.
   function leaveListening() {
     if (state !== "listening" && state !== "transcribing") return;
     clearIdle();
+    const opened = !micPending;
     micPending = false;
-    stopListening();
+    if (opened) stopListening();
   }
 
   // A turn is over when playback reported done AND the coordinator is idle,
@@ -188,6 +263,7 @@ export function createVoiceLoop(opts) {
     busy = false;
     micPending = false;
     muted = false;
+    otherRun = null;
     resetTurn();
     setStatus("off");
   }
@@ -201,6 +277,9 @@ export function createVoiceLoop(opts) {
     // A clip that was still uploading when the user muted: they have turned
     // to someone else, so whatever it caught is not for this session.
     if (muted) return;
+    // The mic is shut for another session's audio, so this is the clip that
+    // was abandoned when that audio started.
+    if (otherRun) return;
     const trimmed = String(text == null ? "" : text).trim();
     if (!trimmed) {
       // Nothing was heard: reopen the mic instead of sending an empty turn.
@@ -244,6 +323,8 @@ export function createVoiceLoop(opts) {
     // it: clear the flag first so one entry costs one start, never a retry
     // loop, and remember a second refusal for the next idle edge.
     if (micPending && state === "listening") {
+      // Not under another session's audio: that entry waits for its own edge.
+      if (otherRun) return;
       micPending = false;
       if (startListening() === false) micPending = true;
       else armIdle();
@@ -253,8 +334,8 @@ export function createVoiceLoop(opts) {
   }
 
   function onReplyStarted(run) {
-    // Only a turn this loop is waiting on can start speaking; a manual speaker
-    // press while idle is not ours.
+    // Only a turn this loop is waiting on can start speaking.  A speaker press
+    // has its own entry, onManualPlayback, which also covers the open mic.
     if (state !== "thinking" && state !== "speaking") return;
     // A later run in the same turn takes the turn over.  An end already
     // reported belongs to the run before it, so it is dropped: the mic stays
@@ -263,6 +344,45 @@ export function createVoiceLoop(opts) {
     replyRef = run;
     doneResult = null;
     if (state !== "speaking") enter("speaking");
+  }
+
+  // A speaker press inside the mode.  Mid-turn the run takes the turn's
+  // speech over, as a later segment would: the press replaced whatever was
+  // playing, so the end of the replaced run must not reopen the mic, and an
+  // idle edge must wait for this playback.  From the mic-open window it closes
+  // the mic first.  A clip in flight is dropped with it: the user turned to
+  // listen, and what the mic caught after the press would be the read-aloud.
+  function onManualPlayback(run) {
+    if (state === "off") return;
+    if (state === "listening" || state === "transcribing") {
+      leaveListening();
+      resetTurn();
+    }
+    replyRun = true;
+    replyRef = run;
+    doneResult = null;
+    if (state !== "speaking") enter("speaking");
+  }
+
+  // Another session on the page started playing.  From the mic-open window
+  // the mic is closed and the clip in flight dropped, as for a speaker press
+  // here; the entry then waits.  Mid-turn nothing moves: the hold is found
+  // when the turn is over and the mic would open.  A newer run replaces the
+  // one held on, as starting it stopped the other.
+  function onOtherPlayback(run) {
+    if (state === "off") return;
+    otherRun = run;
+    if (state !== "listening" && state !== "transcribing") return;
+    leaveListening();
+    enterListening();
+  }
+
+  // That audio ended.  Only the run held on counts: one that was replaced
+  // ends late, and its end is not the end of what is playing.
+  function onOtherPlaybackDone(run) {
+    if (otherRun !== run) return;
+    otherRun = null;
+    if (state === "listening") enterListening();
   }
 
   function onPlaybackDone(result, run) {
@@ -325,6 +445,14 @@ export function createVoiceLoop(opts) {
 
   function onMicState(next) {
     if (state === "off") return;
+    if (next === "recording") {
+      micRecorded = true;
+      return;
+    }
+    const recorded = micRecorded;
+    micRecorded = false;
+    // Checked after the flag: a recording that ends while the mic is muted
+    // has still reported where it went.
     if (muted) return;
     if (next === "transcribing") {
       if (state === "listening") {
@@ -333,12 +461,21 @@ export function createVoiceLoop(opts) {
       }
       return;
     }
-    if (next === "idle" && state === "transcribing") {
+    if (next !== "idle") return;
+    if (state === "transcribing") {
       // The clip was discarded or its upload failed: onTranscript is never
       // called for those, so this is the only edge that can bring the mic
       // back.  (The success path calls onTranscript first, which moves the
       // loop to thinking before the mic reports idle.)
       enterListening();
+      return;
+    }
+    // A recording that ended with nothing to upload (an empty clip) reports
+    // idle straight from recording: the mic is closed while the loop still
+    // says listening, and no transcript will come to move it on.  One such
+    // restart per listening entry (see emptyRestarted).
+    if (state === "listening" && recorded && !emptyRestarted) {
+      enterListening(true);
     }
   }
 
@@ -348,7 +485,10 @@ export function createVoiceLoop(opts) {
     onTranscript,
     onBusy,
     onReplyStarted,
+    onManualPlayback,
     onPlaybackDone,
+    onOtherPlayback,
+    onOtherPlaybackDone,
     // Additive bridge for the mic's onState; see the header.
     onMicState,
     // Additive bridge for the mic's onSpeech; see idleMuteMs in the header.
@@ -359,6 +499,10 @@ export function createVoiceLoop(opts) {
     },
     get muted() {
       return muted;
+    },
+    // Whether another session's audio is holding the mic shut.
+    get held() {
+      return otherRun !== null;
     },
   };
 }
