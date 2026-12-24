@@ -302,6 +302,31 @@ console.log(JSON.stringify({ on: m.isRecording(), denied: m.isDenied(), disabled
     }
 
 
+def test_a_recording_that_closes_late_leaves_the_next_one_alone() -> None:
+    """A recorder takes a moment to close.  One that began in that moment lost its
+    microphone to the old one, and the clip given up before it was transcribed."""
+    out = _run(
+        """
+const composer = makeComposer();
+const m = createMicController({ composer, base: "", wsId: "w" });
+m.setAvailable(true);
+m.button.click(); await tick();
+const old = log.recorders[0], close = old.stop.bind(old);
+old.stop = () => { old.state = "inactive"; };    // it closes later
+m.stop(true); m.stop(true);                      // given up; a busy pane says so twice
+m.button.click(); await tick();                  // the next recording has begun
+close(); await tick();                           // ... and only now the old one has closed
+const late = [log.fetches.length, m.isRecording(), log.tracks.map((t) => t.stopped)];
+const label = m.button.attrs["aria-label"];
+m.button.click(); await tick();
+console.log(JSON.stringify({ late, label, after: [log.fetches.length, composer.inputEl.value] }));
+"""
+    )
+    assert out["late"] == [0, True, [True, False]]
+    assert out["label"] == "Stop recording and transcribe"
+    assert out["after"] == [1, "hello world"]
+
+
 def test_a_cancelled_request_that_fails_with_no_replacement_still_blocks_the_microphone() -> None:
     # Nothing replaced it, so its refusal is the newest answer the browser gave.
     out = _run(

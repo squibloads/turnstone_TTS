@@ -589,7 +589,8 @@ console.log(JSON.stringify({ meanwhile, said, states, after: look(), value: comp
     assert out["after"] == {"busy": False, "disabled": False}
 
 
-def test_an_abandoned_upload_that_ends_late_and_alone_settles_the_button() -> None:
+def test_an_abandoned_upload_that_ends_late_and_alone_frees_the_button_at_once() -> None:
+    """Nobody waits for its words any more, so the next dictation need not either."""
     out = _run(
         _FIRST_UPLOAD_WAITS
         + """
@@ -600,6 +601,78 @@ wake(); await tick();
 console.log(JSON.stringify({ waiting, states, after: look() }));
 """
     )
-    assert out["waiting"] == {"last": "transcribing", "busy": True, "disabled": True}
+    assert out["waiting"] == {"last": "transcribing", "busy": False, "disabled": False}
     assert out["states"] == ["recording", "transcribing", "idle"]
     assert out["after"] == {"busy": False, "disabled": False}
+
+
+def test_a_recording_that_closes_late_reports_nothing_over_the_next_one() -> None:
+    out = _run(
+        """
+const states = [];
+const m = createMicController({ composer: makeComposer(), base: "", wsId: "w", onState: (s) => states.push(s) });
+m.start(); await tick();
+const old = log.recorders[0], close = old.stop.bind(old);
+old.stop = () => { old.state = "inactive"; };    // it closes later
+m.stop(true); m.stop(true);                      // given up; a busy pane says so twice
+m.start(); await tick();                         // the next recording has begun
+close(); await tick();                           // ... and only now the old one has closed
+const late = states.slice();
+m.stop(false); await tick();
+console.log(JSON.stringify({ late, states }));
+"""
+    )
+    assert out == {"late": ["recording"], "states": ["recording", "transcribing", "idle"]}
+
+
+def test_a_transcript_that_a_newer_recording_overtook_is_not_handed_over() -> None:
+    """A dictation still being transcribed when Voice mode opened the mic was sent as a
+    turn when it arrived, and the sentence being spoken at that moment was lost."""
+    out = _run(
+        """
+fake.stt = "held"; fake.chunks = ["dictated"];
+const said = [];
+const composer = makeComposer();
+const m = createMicController({ composer, base: "", wsId: "w", onTranscript: (t) => said.push(t) });
+m.setAvailable(true);
+const arrive = async (feed) => { feed(); await tick(); feed(); await tick(); };
+m.start(); await tick(); m.stop(false); await tick();
+const dictation = fake.next;
+m.start(); await tick();                         // the mode opens the mic
+await arrive(dictation);
+const early = [composer.inputEl.value, said.length, m.isRecording()];
+fake.chunks = ["spoken"];
+m.stop(false); await tick(); await arrive(fake.next);
+console.log(JSON.stringify({ early, said, box: composer.inputEl.value }));
+"""
+    )
+    assert out == {"early": ["dictated", 0, True], "said": ["spoken"], "box": "dictated spoken"}
+
+
+def test_the_button_stays_off_until_every_clip_on_its_way_has_arrived() -> None:
+    """Whichever upload ended first gave the button back.  With a dictation still
+    being transcribed behind a clip of Voice mode, the next one could start and mix
+    its words into the first."""
+    out = _run(
+        """
+fake.stt = "held"; fake.chunks = ["words"];
+const composer = makeComposer();
+let busy = false;
+const m = createMicController({ composer, base: "", wsId: "w", isBusy: () => busy });
+m.setAvailable(true);
+const look = () => [m.button.classList.contains("is-busy"), m.button.disabled];
+const clip = async () => { m.start(); await tick(); m.stop(false); await tick(); return fake.next; };
+const arrive = async (feed) => { feed(); await tick(); feed(); await tick(); };
+const first = await clip(), second = await clip();
+const seen = { both: look() };
+await arrive(second);
+seen.one = look();
+busy = true; m.syncBusy(); busy = false; m.syncBusy();   // a turn in between changes nothing
+seen.afterATurn = look();
+await arrive(first);
+seen.none = look();
+console.log(JSON.stringify(seen));
+"""
+    )
+    off = [True, True]
+    assert out == {"both": off, "one": off, "afterATurn": off, "none": [False, False]}
