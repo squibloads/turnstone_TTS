@@ -377,6 +377,53 @@ def test_every_styles_save_goes_through_the_one_that_outdates_running_loads() ->
     assert body.count("_putSetting(") == 2, "its definition and the call in _save"
 
 
+def test_nothing_can_be_saved_before_the_stored_list_is_on_the_page() -> None:
+    """A save sends the whole list.  With "New style" offered while the list had not
+    loaded, or had failed to, saving one replaced every stored style with it."""
+    script = _JS.read_text(encoding="utf-8")
+    sliced = "".join(
+        extract_braced(script, signature)
+        for signature in (
+            "  function _syncChrome(root) {",
+            "  function _render(root) {",
+            "  function _load(root) {",
+        )
+    )
+    result = run_node_source(
+        """
+const SETTINGS_URL = "/settings", STYLES_KEY = "audio.tts_styles", DEFAULT_KEY = "audio.tts_style";
+let ok = false;
+const authFetch = () => Promise.resolve({ ok, json: () => Promise.resolve({ settings: [] }) });
+const parseStyles = () => [], styleRows = () => [];
+const _canEdit = () => true, setSafeHtml = () => {};
+const drain = async () => { for (let i = 0; i < 4; i++) await new Promise(setImmediate); };
+const toolbar = { hidden: false };
+const root = {
+  classList: { toggle() {} },
+  querySelector: (sel) => (sel === "[data-vs-toolbar-actions]" ? toolbar : {}),
+  _vs: { seq: 0, loadedOnce: false, styles: [], defaultName: "" },
+};
+"""
+        + sliced
+        + """
+(async () => {
+  const hidden = [];
+  _syncChrome(root); hidden.push(toolbar.hidden);          // mounted, nothing loaded yet
+  _load(root); await drain(); hidden.push(toolbar.hidden); // the load failed
+  if (root._vs.loadedOnce) _render(root);                  // what a late permission answer does
+  hidden.push(toolbar.hidden);
+  ok = true;
+  _load(root); await drain(); hidden.push(toolbar.hidden); // loaded
+  ok = false;
+  _load(root); await drain(); hidden.push(toolbar.hidden); // a reload failed: the page still has the list
+  console.log(JSON.stringify(hidden));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [True, True, True, False, False]
+
+
 # -- the contract the Voice page (voice.js) loads ---------------------------
 
 

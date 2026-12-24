@@ -340,7 +340,9 @@
     const writable = _canEdit();
     root.classList.toggle("is-readonly", !writable);
     const toolbar = root.querySelector("[data-vs-toolbar-actions]");
-    if (toolbar) toolbar.hidden = !writable;
+    // A save sends the whole list, so nothing is offered until the stored one has
+    // been loaded: a style saved before that would replace all of them.
+    if (toolbar) toolbar.hidden = !writable || !root._vs.loadedOnce;
     const actionsHeader = root.querySelector("[data-vs-actions-header]");
     if (actionsHeader) actionsHeader.hidden = !writable;
     return writable;
@@ -400,7 +402,6 @@
       })
       .catch(function () {
         if (seq !== state.seq) return;
-        state.loadedOnce = true;
         const listEl = root.querySelector("[data-vs-list]");
         if (!listEl) return;
         setSafeHtml(
