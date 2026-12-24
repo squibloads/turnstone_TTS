@@ -743,3 +743,64 @@ assert.equal(field["shelf-error"].textContent, "\u201cSQL\u201d is no longer in 
 assert.ok(formOpen, "what was typed is still there");
 """
     )
+
+
+def test_the_list_buttons_wait_while_a_change_is_being_saved() -> None:
+    """A change sends the whole list, built from the one on the page.  With a slow save
+    a second delete was sent with the first entry still in it, and that entry was back.
+    So the buttons wait for the answer, also when the list is drawn again meanwhile."""
+    _run(
+        _PAGE
+        + """
+server[LEGACY] = "nginx = engine ex";       // so there is something to import
+await show("ADO", "SQL", "YAML");
+assert.deepEqual(new Set(buttons.map((b) => b.kind)), new Set(["new", "import", "edit", "delete"]));
+assert.equal(waiting(), false);
+
+press("delete", 0);
+confirmed();
+assert.equal(waiting(), true);
+loadVoiceDictionary(container);             // the tab is shown again, and its load is quicker
+await answerLoads();
+assert.equal(buttons.length, 8);
+assert.equal(waiting(), true, "a redraw during the save handed the buttons back");
+press("delete", 1);
+confirmed = null;
+await settle();
+assert.equal(waiting(), false);
+press("delete", 0);
+confirmed();
+await settle();
+assert.deepEqual(stored(), ["YAML: as before"], "both deletes are stored");
+
+press("import");                            // two saves: the entries, then the old lines
+assert.equal(waiting(), true);
+requests.shift().answer();
+await drain();
+assert.equal(waiting(), true);
+await settle();
+assert.equal(server[LEGACY], "");
+assert.equal(waiting(), false);
+
+press("delete", 0);
+confirmed();
+requests.shift().refuse();
+await drain();
+assert.equal(toasts.pop(), "Error: refused");
+assert.equal(waiting(), false);
+
+press("new");
+field.term.value = "k8s";
+field.respelling.value = "kates";
+field["shelf-save"].press();
+field["shelf-save"].press();                // pressed twice, sent once
+assert.equal(requests.length, 1);
+requests.shift().refuse();
+await drain();
+assert.equal(waiting(), false);
+field["shelf-save"].press();
+await settle();
+assert.deepEqual(stored(), ["YAML: as before", "nginx: engine ex", "k8s: kates"]);
+assert.ok(!formOpen);
+"""
+    )

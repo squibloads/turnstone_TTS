@@ -49,6 +49,7 @@
   let _editing = null;
   let _kind = "respelling";
   let _shelf = null;
+  let _listSaving = false;
   // Guards against an older GET landing after a newer one (tab re-entry).
   let _loadSeq = 0;
 
@@ -393,6 +394,29 @@
     });
   }
 
+  /** A change sends the whole list, built from the one on the page.  A second change
+   *  built before the first is saved would lack it, and undo it on the server.  So the
+   *  buttons that start one wait for `save`, also when the list is drawn again
+   *  meanwhile (render checks `_listSaving`). */
+  function holdList(save) {
+    const release = function () {
+      _listSaving = false;
+      setListDisabled(false);
+    };
+    _listSaving = true;
+    setListDisabled(true);
+    save.then(release, release);
+    return save;
+  }
+
+  function setListDisabled(disabled) {
+    if (!_panel) return;
+    const buttons = _panel.querySelectorAll(
+      "[data-vd-new], [data-vd-import], [data-vd-edit], [data-vd-delete]",
+    );
+    for (let i = 0; i < buttons.length; i++) buttons[i].disabled = disabled;
+  }
+
   /** Dictionary first, legacy key second: a refused dictionary write leaves
    *  the legacy lines untouched and the import can be retried. */
   function importEntries(entries, legacyRaw) {
@@ -608,6 +632,7 @@
   }
 
   function saveShelf() {
+    if (_listSaving) return; // pressed again before the answer
     const editing = _editing !== null;
     const entry = entryFromFields({
       term: document.getElementById("voice-dict-term").value,
@@ -640,7 +665,7 @@
     const shelf = _shelf;
     showShelfError("");
     window.TurnstoneHatch.setBusy(shelf, true);
-    putSetting(DICTIONARY_KEY, canonicalJson(next))
+    holdList(putSetting(DICTIONARY_KEY, canonicalJson(next)))
       .then(function () {
         window.TurnstoneHatch.setBusy(shelf, false);
         window.TurnstoneHatch.closeShelf(shelf);
@@ -672,7 +697,7 @@
         }
         const next = _entries.slice();
         next.splice(now, 1);
-        putSetting(DICTIONARY_KEY, canonicalJson(next))
+        holdList(putSetting(DICTIONARY_KEY, canonicalJson(next)))
           .then(function () {
             showToast("Entry deleted");
             loadVoiceDictionary(_container);
@@ -686,11 +711,8 @@
 
   function runImport() {
     const button = _panel && _panel.querySelector("[data-vd-import]");
-    if (button) {
-      button.disabled = true;
-      button.textContent = "Importing\u2026";
-    }
-    importEntries(_entries, _legacyRaw)
+    if (button) button.textContent = "Importing\u2026";
+    holdList(importEntries(_entries, _legacyRaw))
       .then(function (result) {
         if (result.imported) {
           showToast(
@@ -730,6 +752,7 @@
     }
     const importButton = _panel.querySelector("[data-vd-import]");
     if (importButton) importButton.addEventListener("click", runImport);
+    if (_listSaving) setListDisabled(true);
 
     const list = _panel.querySelector(".voice-dict-list");
     if (!list) return;

@@ -13,3 +13,10 @@
   line-height: 1.5;
   max-width: 480px;
 }
+
+/* A list's buttons wait while a change to it is being saved. */
+#admin-voice .admin-btn-action:disabled,
+#admin-voice .admin-btn-danger:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
