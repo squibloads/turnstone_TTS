@@ -240,6 +240,17 @@
     });
   }
 
+  // Every save goes through here.  A load that is out when a save is confirmed
+  // may have read the settings from before it.  Its answer would undo the change
+  // on the page, and the next save, which sends the whole list, would undo it on
+  // the server too.  Raising the sequence makes that load drop its answer.
+  function _save(state, key, value) {
+    return _putSetting(key, value).then(function (data) {
+      state.seq++;
+      return data;
+    });
+  }
+
   function _deleteSetting(key) {
     return authFetch(SETTINGS_URL + "/" + encodeURIComponent(key), {
       method: "DELETE",
@@ -452,7 +463,7 @@
 
     _clearError(root);
     window.TurnstoneHatch.setBusy(els.shelf, true);
-    _putSetting(STYLES_KEY, plan.stylesValue)
+    _save(state, STYLES_KEY, plan.stylesValue)
       .then(function (data) {
         stylesSaved = true;
         // The list is a stored override from here on, so Reset has something
@@ -460,7 +471,7 @@
         state.stylesSource = "storage";
         state.styles = parseStyles(_storedValue(data, plan.stylesValue));
         if (plan.defaultStyle === null) return null;
-        return _putSetting(DEFAULT_KEY, plan.defaultStyle).then(function () {
+        return _save(state, DEFAULT_KEY, plan.defaultStyle).then(function () {
           state.defaultName = plan.defaultStyle;
         });
       })
@@ -496,7 +507,7 @@
     const state = root._vs;
     const style = state.styles[index];
     if (!style || !_canEdit()) return;
-    _putSetting(DEFAULT_KEY, style.name)
+    _save(state, DEFAULT_KEY, style.name)
       .then(function () {
         state.defaultName = style.name;
         _render(root);
@@ -514,13 +525,13 @@
     if (!update || !_canEdit()) return;
     const localValue = serializeStyles(update.styles);
     let stylesSaved = false;
-    _putSetting(STYLES_KEY, localValue)
+    _save(state, STYLES_KEY, localValue)
       .then(function (data) {
         stylesSaved = true;
         state.stylesSource = "storage";
         state.styles = parseStyles(_storedValue(data, localValue));
         if (!update.clearDefault) return null;
-        return _putSetting(DEFAULT_KEY, "").then(function () {
+        return _save(state, DEFAULT_KEY, "").then(function () {
           state.defaultName = "";
         });
       })
