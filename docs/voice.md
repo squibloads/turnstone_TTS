@@ -62,8 +62,21 @@ fields. Everything else is stored in `audio.*` settings and documented below.
 
 Read-aloud cleanup is server-side and model-agnostic. By the time it runs,
 the browser has already cut the reply into clips and planned the pauses from
-the active model's profile ([Pacing profiles](#pacing-profiles)). Pacing
-never changes the text sent to the model. For each clip, in this order:
+the active model's profile ([Pacing profiles](#pacing-profiles)). A pause
+never changes the words. The profile does decide where one clip ends and the
+next begins, and the steps below see one clip at a time: with
+`pause_list_item_ms` above 0 each list item starts a clip of its own, and with
+`table_cell_joiner` set to `pause` so does each table cell. That clip is not
+always the item or the cell alone: a short line of ordinary text just before
+it (a heading or a lead-in under `clip_min_chars`) is folded into it, and text
+longer than `clip_max_chars` is split, so a rule can meet a heading together
+with the first item, or only part of a long one. A short item or cell is not
+folded into the next: it stays a clip of its own. The profile's structure
+fields also decide what text reaches the speech model: code and diagrams
+become their markers, and the cells of a table row are joined with a comma or
+a semicolon unless the joiner is `pause`. A reply read aloud while it streams
+is cut from its text instead, and these clip rules do not apply to it: see
+[Streaming read-aloud](#streaming-read-aloud). For each clip, in this order:
 
 1. **Built-in rule groups** ([Rule groups](#rule-groups)) rewrite symbols,
    units, dates, versions, file names and abbreviations. A group the operator
@@ -468,16 +481,30 @@ meaning in a plain-text rule. Symbols are literal, so `w/o` is a valid find.
 A **regex** rule uses Python's `re` syntax. It is case-sensitive unless the
 pattern starts with `(?i)`. Capture groups work in the replacement: `\1` (or
 `\g<1>`) inserts the first group and `\g<name>` inserts a named group. A
-pattern that can match empty text is rejected, because it would insert the
-replacement between every character. A malformed pattern, or a replacement
+pattern that matches the empty string, such as `x*`, is rejected, because it
+would insert the replacement between every character. A pattern that matches
+no characters only at certain places is allowed and inserts the replacement
+at each of them: `(?<=\d)(?=km)` with a space as the replacement turns `5km`
+into `5 km`. One that does so at every place, such as `(?<=.)`, is not caught;
+the test line shows what a rule does. A malformed pattern, or a replacement
 that references a group the pattern does not have, is rejected on save.
 
 A regex rule runs on the server for every clip, and Python's `re` has no time
 limit. Nothing checks how long a pattern takes. A pattern that nests one
 repeat inside another, such as `(\w+\s?)+:`, doubles its work with each extra
 character: one ordinary sentence can keep it busy for minutes, and the server
-answers nothing else while it runs. Keep each repeat outside any other repeat,
-and try a new regex rule on a line of a few words before saving it.
+answers nothing else while it runs. Keeping each repeat outside any other
+repeat avoids the commonest case and is not enough on its own: alternatives
+that overlap, followed by something that can fail to match, such as
+`(a|a)+$`, double the work the same way, and repeats side by side, such as
+`\w*\w*\w*x`, take seconds on a run of a few hundred letters or digits with
+no space in it, such as a key or a hash.
+
+The rule's test line runs the pattern on this server as well. It shows what a
+rule does, not that the rule is fast: a line of a few words passes a pattern
+that hangs on a full clip, and a long test line with a slow pattern stalls the
+console itself. Time a pattern you are unsure of somewhere else first, on text
+as long as a clip (600 characters by default) that almost matches.
 
 #### What the rules see
 
@@ -837,7 +864,7 @@ them.
 |---------|---------|-------|--------|
 | `coordinator.voice_max_agents_per_turn` | `1` | 0–10 | Child agents one spoken turn may start. A spawn call past the cap is refused with a note telling the model what the turn can still start. `0` stops voice sessions starting agents at all. |
 | `coordinator.voice_max_requested_agents` | `4` | 0–10 | Ceiling on the budget a turn may take from a count you name; the budget is that count, never more than this and never less than `coordinator.voice_max_agents_per_turn`. |
-| `coordinator.voice_child_model` | `deepseek-flash-high` | any model alias; empty means the normal default | Model an agent starts on when the voice coordinator names none. |
+| `coordinator.voice_child_model` | empty | any model alias; empty means the normal default | Model an agent starts on when the voice coordinator names none. |
 
 The default cap is one because spoken asides are easy to mistake for
 requests: an agent-minded coordinator that researches first will act on "I
@@ -870,11 +897,12 @@ names no count, so the same batch is refused again after it. One more agent
 needs no number, because your go-ahead opens a new turn.
 
 `coordinator.voice_child_model` keeps a spoken spawn from waiting on a model
-that is not loaded. The default is a fast model suited to background work.
-Change it when your deployment uses a different alias or when that work should
-run on a stronger model; leave it empty to fall back to the normal default.
-An alias the registry does not know fails the spawn the same way it would for
-a text coordinator.
+that is not loaded. It is empty by default, so an agent starts on the normal
+default model, as it does for a text coordinator. Set it to a fast alias your
+deployment keeps loaded when background work should not wait on the default
+model, or to a stronger one when that work needs it. An alias the registry
+does not know fails the spawn the same way it would for a text coordinator, so
+name only an alias the deployment has.
 
 Edit all three in Admin › Settings, section **Coordinator**. They are read
 when a spawn is prepared, so a saved change applies to the next spawn without
@@ -945,8 +973,10 @@ just as it would be for a typed message.
 
 Voice sessions no longer have `wait_for_workstream`. If the model asks for it
 the call is refused, and the next turn's report offer is how the result
-arrives. Text coordinators are unchanged: they keep the tool and the blocking
-wait.
+arrives. They have `voice_report` instead, which reads or drops a report. A
+voice session keeps it when its persona allows only a fixed list of tools; only
+a persona set to no tools goes without. Text coordinators are unchanged: they
+keep the tool and the blocking wait.
 
 ## Auto-stop
 
@@ -1013,6 +1043,11 @@ The detector ships with the application, so a normal deployment has it. If the
 browser cannot load it — an older build without the files, or a browser that
 refuses the module — dictation falls back to click-to-stop and
 `audio.stt_auto_stop` has no effect. Nothing else about dictation changes.
+
+Hands-free [voice mode](#voice-mode) with auto-stop on is the one place that
+cannot fall back, because the mic button is its mic switch there and nothing
+else ends a spoken turn. It turns itself off instead and says so on its status
+line.
 
 The mic reads these three settings when it first needs them on a page, so a
 saved change reaches recordings started after a page reload.
@@ -1097,14 +1132,29 @@ still spoken in full. A cancel or a stop drops every clip that was queued but
 not yet played; a new reply arriving in voice mode queues instead (see
 [Queued replies](#queued-replies)).
 
-Streaming and finished-reply playback share the same voice, style, playback
-rate and pacing profile, and the same one-request-at-a-time rule: the next
+Streaming and finished-reply playback share the same voice, style and playback
+rate, and the same one-request-at-a-time rule: the next
 sentence is synthesized while the current one plays. Only one reading plays at
 a time on a page. Outside voice mode, starting a new streamed reply stops
 anything still speaking; in voice mode the new reply waits its turn, and a
 speaker-button press — not a later reply — is what stops the one playing. The
 speaker button on finished replies is unchanged; it reads the whole reply again
 from the beginning.
+
+The two do not cut a reply the same way. Finished-reply playback reads the
+rendered reply, so it knows a heading from a list item from a table cell.
+Streaming reads the text as the model writes it: it cuts at every completed
+sentence and every line break, and shapes each piece by itself. Of the pacing
+profile it uses the clip sizes (`clip_min_chars` keeps a short lead-in such as
+"Note:" with the rest of its line, `clip_max_chars` splits a long sentence) and
+`max_clips`. The profile's pauses and structure fields do not apply to a
+streamed reply: no pause is planned between its clips, every line is a clip of
+its own, a short heading is not folded into the text after it, the text of a
+code block is spoken instead of its marker, and a Markdown table is not
+rebuilt, so its lines go to the cleanup as written, `|` marks included. What
+[Order of operations](#order-of-operations) and
+[Pacing profiles](#pacing-profiles) say about clips, pauses and structure
+describes finished-reply playback.
 
 `audio.tts_stream` · default off · on/off · Admin › Settings, section **Audio**
 
@@ -1146,6 +1196,14 @@ not appear. It is also meant to run with dictation's auto-stop on
 With auto-stop off the mode still works, but a turn ends only when you press
 the mic button, so a spoken reply needs two clicks instead of none.
 
+With auto-stop on, the mode depends on the
+[silence detector](#when-the-detector-is-unavailable). If the detector cannot
+watch a recording — it did not load, or it could not start on the microphone —
+the mode turns itself off, throws that recording away, and the status line
+reads **Voice mode stopped — this page cannot tell when you stop talking.
+Reload to try again.** The detector is loaded once per page, so reloading is
+what gives it another chance; dictation with the mic button works meanwhile.
+
 ### Turning the mic off without leaving voice mode
 
 With auto-stop on, the mic button becomes the session's mic switch while voice
@@ -1158,7 +1216,9 @@ the room while you wait, without the session taking it as your next turn.
 Press the mic button again to start listening.
 
 The switch works while the coordinator is thinking or speaking too: muting
-then only stops the mic from reopening when the turn ends. Turning voice mode
+then only stops the mic from reopening when the turn ends. It also works while
+a clip is being transcribed: muting then throws that clip away, so it is not
+sent when you unmute. Turning voice mode
 off clears it, so the next session starts listening. With auto-stop off the
 mic button keeps its dictation job (it is how a spoken turn ends), so there
 is no mute switch.
@@ -1171,9 +1231,10 @@ A voice session left open is a live microphone. Talking to someone in the room
 ("yeah, go ahead and delete that") or to another model in another tab would be
 heard and sent as an instruction. So after this many seconds with the mic open
 and no speech heard, voice mode turns its own mic off. It is the same switch as
-the mic button: the status line reads **Mic off — replies still play**, voice
-mode stays on, and anything still coming is read aloud. Press the mic button to
-listen again.
+the mic button, and the status line reads **Mic off after a quiet stretch —
+press the mic to listen**. Voice mode stays on, and anything still coming is
+read aloud; once such a reply has played, the line is the mic switch's usual
+**Mic off — replies still play**. Press the mic button to listen again.
 
 Only open-mic time counts. Speech restarts the clock, and the time spent
 waiting for a reply or playing one does not count, so a long job never mutes
@@ -1194,9 +1255,35 @@ reopen. Barge-in — cutting the reply off by talking — is not part of this mo
 Use the Stop button to cut a reply short; the microphone reopens as soon as the
 turn settles.
 
-A transcript that arrives while a turn is already running is dropped rather
-than queued. The mic should not have been open at that moment, and replaying a
-stale clip later would send a turn you have moved past.
+The same holds for audio you start yourself. Pressing the speaker on an
+earlier reply while the mode is on closes the microphone for that read-aloud
+and reopens it when the read-aloud ends, or when you press the speaker again
+to stop it. Pressing a speaker while a reply is being read replaces that
+reply, and the microphone stays closed until the new read-aloud is over. A
+read-aloud already playing when you turn the mode on is waited for in the same
+way: the microphone opens when it ends.
+
+Audio from another session on the same page counts as well. Every session has
+its own player, and starting one stops the others. A speaker pressed in a
+second session closes this session's microphone until that read-aloud ends or
+is stopped. While the microphone is waiting for it, the status line here reads
+**Waiting for another session's audio…**, and the microphone button behaves as
+it does while a reply is read aloud. A reply of this session's own that is
+still being written or read is not affected: it is waited for as usual, and
+starting to speak it stops the other read-aloud.
+
+A clip that is still recording or being transcribed when the microphone
+closes is abandoned, not queued. That covers a typed turn starting, a speaker
+press, and turning the mode off. Its upload is stopped. Words it had already
+put in the composer are taken out again as long as you have not edited the
+composer since; once you have typed on after them they stay, because they can
+no longer be told from yours. Replaying a stale clip later would send a turn
+you have moved past.
+
+A spoken turn sends everything in the composer, not only the words of the
+clip. Text you typed before speaking goes out with the sentence, so you can
+type a path or a name and say the rest. Clear the composer first when the
+typed text is not meant for this turn.
 
 ### The button and the status line
 
@@ -1217,6 +1304,13 @@ Below the composer, a short status line says what the loop is doing:
 The line is the only place the state is visible, and it is the answer to "why
 is the microphone not picking me up?" — it is closed on purpose until the turn
 is over.
+
+The mic button follows the same rule. With auto-stop off it is how a spoken
+turn ends, so it is live while the mode listens. It is disabled while the
+coordinator is thinking and while anything is read aloud, and comes back
+together with the microphone, so a press cannot record the reply. With
+auto-stop on it is the [mic switch](#turning-the-mic-off-without-leaving-voice-mode)
+instead, and stays live the whole time the mode is on.
 
 Pressing **Voice** again turns the mode off immediately. A recording in flight
 is discarded rather than transcribed, playback stops, and nothing else fires.
@@ -1255,14 +1349,30 @@ is visible, and it is removed when voice mode ends. With reduced motion
 turned on in your system settings, the bars give way to a single level meter
 that still falls when the audio stops.
 
+### One session at a time
+
+Voice mode is on in one coordinator session per browser page. A session keeps
+running when you bring another one to the front, so a session left in the mode
+goes on listening and replying while you read a worker's pane; that is what
+hands-free is for. Two sessions listening at once would both record the same
+sentence and both send it, so turning the mode on in a second session turns it
+off in the first. The first session's status line then reads **Voice mode is
+now on in another session**, until you turn the mode on there again.
+
+Another browser tab or window is a page of its own and is not covered. The
+browser's recording mark on a tab is the sign that its microphone is open.
+
 ### The setting
 
 `audio.voice_mode_enabled` · default on · boolean
 
 Whether coordinator sessions offer the Voice button. It is the single switch
-for the mode: off hides the button everywhere and an already-visible button
-that loses the setting drops the mode. The other requirements — both roles
-configured, and a browser that supports microphone capture — are checked
+for the mode: off hides the button in every pane opened after the change. A
+pane reads the setting once, when it opens. One that is already open keeps
+its button, and a mode that is on, until it is reopened, reconnected after its
+session dropped, or the page is reloaded. A pane whose read of the setting
+fails offers the button, as the default would. The other requirements — both
+roles configured, and a browser that supports microphone capture — are checked
 separately, so turning this on cannot make the button appear where it could
 not work.
 

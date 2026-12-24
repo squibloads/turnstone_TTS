@@ -10278,7 +10278,12 @@ class ChatSession:
         - an explicit set is exact, EXCEPT tools the model already loaded
           through ``tool_search`` (the session's discovered set unions with
           the allowlist — the escape hatch stays honest: once advertised as
-          loaded, a tool doesn't vanish from the wire).
+          loaded, a tool doesn't vanish from the wire);
+        - a voice session whose set holds any tool also has ``voice_report``:
+          the note that offers a finished agent's report tells the model to
+          call it, dispatch refuses a tool the request did not send, and the
+          persona editor does not list it as a choice.  An empty set stays
+          empty.
 
         The discovered-set union is **per-process only**: ``ToolSearchManager``
         holds the expanded names in memory and they are not stamped into
@@ -10293,6 +10298,8 @@ class ChatSession:
         if self._persona_tools is None:
             return True
         if name in self._persona_tools:
+            return True
+        if name == "voice_report" and self._persona_tools and self._voice_spawn_guard_active():
             return True
         ts = self._tool_search
         return ts is not None and ts.is_expanded(name)
@@ -19183,6 +19190,10 @@ class ChatSession:
                 principal,
                 origin_generation=origin_generation,
                 allow_rerank=allow_rerank,
+                # A flush is planned after every tool round and on every Stop,
+                # nearly always with nothing to send, and an empty plan is
+                # never admitted: skip the storage read it could not use.
+                voice_reports=bool(content),
             ),
         )
 
@@ -20119,7 +20130,22 @@ class ChatSession:
         error it always has. A tool that only needs loading is logged and raises a notice, not
         an error, saying that the model was told to load it first: the model reached for a tool
         it may have, one step early. These lookups word the refusal and decide nothing.
+
+        A voice session answers a call to ``wait_for_workstream`` in its own words. It is never
+        offered the wait, but a skill or an older transcript can still name it, and a model told
+        only that the tool is not available may poll the agent while the user waits to hear an
+        answer. The page gets no separate error line for it; the call's own row still shows as
+        refused.
         """
+        if func_name == "wait_for_workstream" and self._voice_spawn_guard_active():
+            log.info("tool_dispatch.not_offered", tool=func_name, ws_id=self._ws_id)
+            return self._refused_tool_item(
+                call_id,
+                func_name,
+                "not available in a voice session",
+                f"Tool '{func_name}' is not available in a voice session. A finished agent's "
+                "report is offered on the user's next turn; answer the user now.",
+            )
         if self._tool_search_can_load(func_name, offer):
             log.info("tool_dispatch.not_loaded", tool=func_name, ws_id=self._ws_id)
             self.ui.on_info(
@@ -20307,6 +20333,9 @@ class ChatSession:
             "list_nodes": self._prepare_list_nodes,
             "tasks": self._prepare_tasks,
             "wait_for_workstream": self._prepare_wait_for_workstream,
+            # Voice-only: a voice coordinator's requests offer it, a plain
+            # coordinator's never do, and the preparer refuses a stray call anyway.
+            "voice_report": self._prepare_voice_report,
         }
 
     def _prepare_tool_item(self, tc: dict[str, Any], *, offer: ToolOffer) -> dict[str, Any]:
@@ -21882,8 +21911,14 @@ class ChatSession:
         *,
         origin_generation: int = 0,
         allow_rerank: bool = True,
+        voice_reports: bool = True,
     ) -> _GenuineUserTurnPlan:
-        """Plan all metadata derived from an admitted human turn."""
+        """Plan all metadata derived from an admitted human turn.
+
+        *voice_reports* is False only for a plan that cannot be admitted (an
+        empty queued flush).  It is not derived from *content* here: a send
+        that carries only attachments has none and is still a turn.
+        """
         principal = principal_id.strip()
         return _GenuineUserTurnPlan(
             content=content,
@@ -21894,7 +21929,7 @@ class ChatSession:
                 origin_generation=origin_generation,
                 allow_rerank=allow_rerank,
             ),
-            voice_reports=self._plan_voice_reports(),
+            voice_reports=self._plan_voice_reports() if voice_reports else (),
         )
 
     def _plan_voice_reports(self) -> tuple[dict[str, Any], ...]:
@@ -22817,6 +22852,8 @@ class ChatSession:
                 parts.append("Naming a larger number does not raise that.")
         return " ".join(parts)
 
+    _VOICE_SPAWN_TURN_OVER = "Nothing was started: the turn that asked for it is over."
+
     def _voice_spawn_denial_locked(
         self,
         count: int,
@@ -22848,23 +22885,31 @@ class ChatSession:
         batch: bool = False,
         requested: bool = False,
         flagged: bool = False,
-    ) -> str:
+    ) -> tuple[str, int]:
         """Prepare-time check: would *count* spawns exceed the budget now?
 
         Deliberately non-reserving.  A prepared call may still be denied at
         approval or cancelled, and a reservation taken here would then be
         spent on a child that never existed.  The binding check is
         :meth:`_voice_reserve_spawns` at exec time.
+
+        The second value is the budget epoch of the turn that is asking, read
+        under the same lock.  The prepared call carries it to the reserve, so
+        a call that outlives its turn cannot spend the next turn's budget.
         """
         with self._voice_spawn_lock:
-            return self._voice_spawn_denial_locked(
-                count, batch=batch, requested=requested, flagged=flagged
+            return (
+                self._voice_spawn_denial_locked(
+                    count, batch=batch, requested=requested, flagged=flagged
+                ),
+                self._voice_spawn_epoch,
             )
 
     def _voice_reserve_spawns(
         self,
         count: int,
         *,
+        asked_in: int | None = None,
         batch: bool = False,
         requested: bool = False,
         flagged: bool = False,
@@ -22876,10 +22921,19 @@ class ChatSession:
         caller releases a slot when its child never starts, so the count ends
         up reflecting children that actually exist.
 
+        *asked_in* is the epoch the call was prepared in.  A force-cancel
+        abandons tool threads, and one of them can reach this point after the
+        next user turn has reopened the budget: the executor's own ownership
+        check ran before it.  That spawn belongs to a turn that is over, so it
+        is refused here, under the lock, instead of being charged to the new
+        turn, which would never get the slot back.
+
         The second value is the budget epoch the slots were taken in, read
         under the same lock; :meth:`_voice_release_spawns` wants it back.
         """
         with self._voice_spawn_lock:
+            if asked_in is not None and asked_in != self._voice_spawn_epoch:
+                return self._VOICE_SPAWN_TURN_OVER, asked_in
             denial = self._voice_spawn_denial_locked(
                 count, batch=batch, requested=requested, flagged=flagged
             )
@@ -22930,12 +22984,13 @@ class ChatSession:
         # refusal, not a persona round trip and an approval card first.
         requested = False
         flagged = False
+        asked_in: int | None = None
         if self._voice_spawn_guard_active():
             # ``user_requested_count`` is only a hint from the model; the
             # guard checks the latest user turn before widening the budget.
             flagged = self._coord_bool_arg(args, "user_requested_count")
             requested = self._voice_requested_count_honoured(flagged, 1)
-            denial = self._voice_spawn_peek(1, requested=requested, flagged=flagged)
+            denial, asked_in = self._voice_spawn_peek(1, requested=requested, flagged=flagged)
             if denial:
                 return self._coord_tool_error(call_id, "spawn_workstream", denial)
             if not model:
@@ -22998,6 +23053,7 @@ class ChatSession:
             # The raw flag survives for the refusal wording, which distinguishes
             # "you never asked for a count" from "the count was not backed".
             "user_requested_count_flagged": flagged,
+            "_voice_spawn_epoch": asked_in,
         }
         if skill:
             item["_batch_policy"] = _batch_policy("skills", "read", _SKILLS_MIXED_BATCH_ERROR)
@@ -23120,6 +23176,7 @@ class ChatSession:
         if voice:
             denial, spawn_epoch = self._voice_reserve_spawns(
                 1,
+                asked_in=item.get("_voice_spawn_epoch"),
                 requested=bool(item.get("user_requested_count")),
                 flagged=bool(item.get("user_requested_count_flagged")),
             )
@@ -23336,10 +23393,11 @@ class ChatSession:
         # only when the latest user turn names a count at least this large.
         requested = False
         flagged = False
+        asked_in: int | None = None
         if voice:
             flagged = self._coord_bool_arg(args, "user_requested_count")
             requested = self._voice_requested_count_honoured(flagged, valid_count)
-            denial = self._voice_spawn_peek(
+            denial, asked_in = self._voice_spawn_peek(
                 valid_count, batch=True, requested=requested, flagged=flagged
             )
             if denial:
@@ -23360,6 +23418,7 @@ class ChatSession:
             # note on spawn_workstream's item.
             "user_requested_count": requested,
             "user_requested_count_flagged": flagged,
+            "_voice_spawn_epoch": asked_in,
         }
         if any(spec.get("skill") for spec in normalised):
             item["_batch_policy"] = _batch_policy("skills", "read", _SKILLS_MIXED_BATCH_ERROR)
@@ -23381,6 +23440,7 @@ class ChatSession:
         if voice:
             denial, spawn_epoch = self._voice_reserve_spawns(
                 planned,
+                asked_in=item.get("_voice_spawn_epoch"),
                 batch=True,
                 requested=bool(item.get("user_requested_count")),
                 flagged=bool(item.get("user_requested_count_flagged")),
@@ -25816,20 +25876,6 @@ class ChatSession:
         Bad input surfaces at exec time as a normal tool error via the
         ``result.get("error")`` branch below.
         """
-        if self._voice_spawn_guard_active():
-            # Voice never blocks its turn on a child: nothing is listening
-            # to a spoken turn that parks, and the child's result arrives as
-            # a report on the user's next turn instead.  The tool is already
-            # absent from the voice tool list; this refusal covers a replayed
-            # transcript (built by a build that still offered it) and a model
-            # that calls it from memory, so a stray call cannot pin the
-            # worker for up to ten minutes.
-            return self._coord_tool_error(
-                call_id,
-                "wait_for_workstream",
-                "not available in a voice session — a finished agent's report "
-                "is offered on the user's next turn; answer the user now",
-            )
         if self._coord_client is None:
             return self._coord_tool_error(
                 call_id, "wait_for_workstream", "coordinator client unavailable"
@@ -26083,10 +26129,10 @@ class ChatSession:
         Reading the body must happen in the turn the user agreed to hear it,
         so the body comes back as a tool result and the model speaks a
         short version.  The tool is only ever offered to a voice
-        coordinator; the kind/persona check here is belt-and-braces for a
-        resumed transcript whose tool list was built by an older build, and
-        it keeps a stray call from a text coordinator from reading a voice
-        user's reports.
+        coordinator, and dispatch refuses a call its request did not offer;
+        the kind/persona check here is belt-and-braces, so this preparer
+        alone also keeps a text coordinator from reading a voice user's
+        reports.
 
         No coordinator-client lookup: reports are storage rows in this
         process, like ``tasks(list)``.

@@ -70,7 +70,7 @@ class TestToolsMetadata:
         assert len(TASK_AGENT_TOOLS) == 13
 
     def test_coordinator_tools_count(self):
-        # 17 = the plain coordinator surface.  voice_report carries
+        # 18 = the plain coordinator surface.  voice_report carries
         # coordinator-kind metadata but is voice-only, and
         # wait_for_workstream is voice-excluded; the two lists trade exactly
         # one tool that way (pinned in test_voice_reports.py).  Voice also
@@ -79,6 +79,7 @@ class TestToolsMetadata:
         from turnstone.core.tools import COORDINATOR_TOOLS, VOICE_COORDINATOR_TOOLS
 
         assert len(COORDINATOR_TOOLS) == 18
+        assert len(VOICE_COORDINATOR_TOOLS) == 19
         assert {t["function"]["name"] for t in COORDINATOR_TOOLS} == {
             "spawn_workstream",
             "spawn_batch",

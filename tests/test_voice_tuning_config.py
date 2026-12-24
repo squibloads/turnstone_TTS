@@ -293,15 +293,31 @@ def test_registry_validates_tuning_writes() -> None:
 
 
 _UNHOLDABLE_JSON = [
-    '{"a": ' + "[" * 100_000 + "]" * 100_000 + "}",  # nested past the recursion limit
-    '{"a": {"speed": ' + "9" * 5000 + "}}",  # an integer past the conversion limit
+    # Nested past the decoder's recursion limit where 100,000 levels pass it.
+    # A decoder with the stack to hold them returns a list where a profile
+    # belongs, and the profile check refuses that.
+    ('{"a": ' + "[" * 100_000 + "]" * 100_000 + "}", "not valid JSON|must be an object"),
+    # An integer past the conversion limit.
+    ('{"a": {"speed": ' + "9" * 5000 + "}}", "not valid JSON"),
 ]
 
 
-@pytest.mark.parametrize("value", _UNHOLDABLE_JSON, ids=["too-deep", "huge-int"])
-def test_profiles_json_the_decoder_cannot_hold_is_malformed(value: str) -> None:
+@pytest.mark.parametrize(("value", "message"), _UNHOLDABLE_JSON, ids=["too-deep", "huge-int"])
+def test_profiles_json_the_decoder_cannot_hold_is_malformed(value: str, message: str) -> None:
     # The save refuses it like any bad JSON; the tolerant read falls back to no
     # profiles instead of raising out of every speech request.
-    with pytest.raises(ValueError, match="not valid JSON"):
+    with pytest.raises(ValueError, match=message):
         validate_profiles(value)
     assert parse_profiles(value) == {}
+
+
+def test_profiles_report_the_recursion_limit_as_bad_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Where the limit falls depends on the interpreter and its stack, so the
+    # decoder is made to hit it here.
+    def too_deep(_raw: str) -> None:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(json, "loads", too_deep)
+    with pytest.raises(ValueError, match="not valid JSON"):
+        validate_profiles("{}")
+    assert parse_profiles("{}") == {}

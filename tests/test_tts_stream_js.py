@@ -176,6 +176,29 @@ console.log(JSON.stringify(clips));
     assert out == ["How many are left?", "3.", "That is all of them."]
 
 
+def test_a_number_alone_on_its_line_is_spoken() -> None:
+    # A list marker has its item's text after it on the same line.  Alone on a
+    # line the number is the answer.  Kept with its line break it looked like a
+    # bullet to the Markdown strip and was never spoken.
+    out = _run(
+        """
+const whole = [], split = [], spaced = [];
+const a = createStreamFeeder({ onClip: (clip) => whole.push(clip.text) });
+a.push("How many are left?\\n3.\\nThat is all.\\n");
+a.end();
+const b = createStreamFeeder({ onClip: (clip) => split.push(clip.text) });
+for (const delta of ["How many are left?\\n3", ".", "\\nThat is all.\\n"]) b.push(delta);
+b.end();
+const c = createStreamFeeder({ onClip: (clip) => spaced.push(clip.text) });
+for (const delta of ["How many are left?\\n3. ", " \\r\\nThat is all.\\n"]) c.push(delta);
+c.end();
+console.log(JSON.stringify({ whole, split, spaced }));
+"""
+    )
+    want = ["How many are left?", "3.", "That is all."]
+    assert out == {"whole": want, "split": want, "spaced": want}
+
+
 def test_stream_end_flushes_a_reply_that_trails_off() -> None:
     out = _run(
         """
@@ -211,6 +234,42 @@ console.log(JSON.stringify(clips));
         "All services are up.",
         "The next paragraph is still.",
     ]
+
+
+def test_a_streamed_reply_is_cut_from_the_text_not_from_its_structure() -> None:
+    """What docs/voice.md says a streamed reply does differently from a
+    finished one.  The feeder sees the model's text, not the rendered reply,
+    so every line is a clip, a short heading is not folded into what follows,
+    no clip carries a profile pause, code is spoken instead of becoming its
+    marker, and a table's lines go out as written."""
+    out = _run(
+        """
+const feed = (text, profile) => {
+  const clips = [];
+  const feeder = createStreamFeeder({ profile, onClip: (clip) => clips.push(clip) });
+  feeder.push(text);
+  feeder.end();
+  return clips;
+};
+const pauses = {
+  pause_paragraph_ms: 900, pause_heading_ms: 900, pause_list_item_ms: 900,
+  pause_code_ms: 900, pause_table_row_ms: 900,
+};
+console.log(JSON.stringify({
+  list: feed("## Colours\\n- Red\\n- Blue\\n", pauses),
+  code: feed("Run this:\\n```python\\nprint(1)\\n```\\n", pauses).map((c) => c.text),
+  table: feed("| Name | Value |\\n|---|---|\\n| a | 1 |\\n", { table_cell_joiner: "semicolon" })
+    .map((c) => c.text),
+}));
+"""
+    )
+    assert out["list"] == [
+        {"text": "Colours.", "pauseMs": 0},
+        {"text": "Red.", "pauseMs": 0},
+        {"text": "Blue.", "pauseMs": 0},
+    ]
+    assert out["code"] == ["Run this:", "print(1)."]
+    assert out["table"] == ["| Name | Value |.", "|---|---|.", "| a | 1 |."]
 
 
 def test_cancel_drops_the_held_text() -> None:

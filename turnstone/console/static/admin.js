@@ -4123,7 +4123,21 @@ function _renderSettingRow(item) {
       maxAttr +
       nullableAttr +
       ">";
-  } else if (item.key === "session.instructions") {
+  } else if (item.multiline) {
+    // Multi-line strings (the legacy audio.tts_pronunciations list) need a
+    // textarea; the CSS mirrors the text input's voice in voice.css.
+    html +=
+      '<textarea data-setting-key="' +
+      escapedKey +
+      '" aria-label="' +
+      escapedShort +
+      '" rows="6" spellcheck="false">' +
+      escapeHtml(String(item.value != null ? item.value : "")) +
+      "</textarea>";
+  } else if (
+    item.key === "session.instructions" ||
+    item.key === "session.environment_notes"
+  ) {
     // HTML drops the first newline after <textarea>. Preserve user-entered leading lines.
     html +=
       '<textarea rows="8" data-setting-key="' +

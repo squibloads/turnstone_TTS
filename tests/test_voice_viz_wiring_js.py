@@ -69,12 +69,25 @@ const voiceViz = {
 };
 let voiceModeOn = false, voiceLoop = null, voiceAutoStop = false;
 const voiceBtn = new El("button");
-const voiceLoopStub = { enable() {}, disable() {}, muted: false, setMuted() {} };
+const voiceLoopStub = { enable() {}, disable() {}, onBusy() {}, muted: false, setMuted() {} };
 function _voicePaintMute() {}
 function _voiceRefreshShown() {}
+// One Voice mode per page (covered by test_voice_loop_wiring_js) is inert here.
+let voiceRelease = null; let ttsManualRun = null;
+function claimVoiceMode() { return () => {}; }
+let voiceUnwatch = null;
+function watchTtsRuns() { return () => {}; }
+function _voiceOtherRun() { return null; }
+function _voiceHearOther() {}
+function _voiceGiveBack() {}
+function _voiceTakenOver() {}
 // The stream run the mode owns; turn-off cancels it.  Stubbed as the pane has it.
 let ttsStream = null;
 function _cancelTtsStream() { ttsStream = null; }
+// Turn-on reads the pane's turn state; turn-off stops the player and forgets
+// the reply still waiting for its speaker.
+let busy = false, voiceAwaitingReply = null;
+const ttsPlayer = { stop() {} };
 function _voiceSetStatus() {}
 """
 

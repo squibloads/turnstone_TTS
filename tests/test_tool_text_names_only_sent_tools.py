@@ -371,14 +371,12 @@ _ALWAYS_SAID: dict[str, set[str]] = {
         "list_nodes",
         "send_to_workstream",
         "spawn_workstream",
-        "wait_for_workstream",
     },
     "spawn_workstream": {
         "close_workstream",
         "inspect_workstream",
         "list_nodes",
         "send_to_workstream",
-        "wait_for_workstream",
     },
     "tasks": {"list_workstreams"},
     "wait_for_workstream": {

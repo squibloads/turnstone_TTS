@@ -13,16 +13,18 @@ fresh session object).
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from tests._session_helpers import make_session
+from tests._session_helpers import make_registered_session, make_session, prepare_call
 from turnstone.console.coordinator_adapter import CoordinatorAdapter
 from turnstone.core.personas import PersonaSnapshot
 from turnstone.core.storage._registry import init_storage, is_storage_initialized, reset_storage
-from turnstone.core.tools import COORDINATOR_TOOLS, VOICE_COORDINATOR_TOOLS
+from turnstone.core.storage._utils import VOICE_REPORT_BODY_MAX_BYTES
+from turnstone.core.tools import BUILTIN_TOOL_NAMES, COORDINATOR_TOOLS, VOICE_COORDINATOR_TOOLS
 from turnstone.core.voice_config import VOICE_REPORT_STATES
 from turnstone.core.workstream import Workstream, WorkstreamKind
 
@@ -93,7 +95,8 @@ def test_a_voice_session_is_built_with_the_swap(storage: Any) -> None:
 def test_a_voice_session_prepares_a_local_preview(storage: Any) -> None:
     """A voice turn can dispatch the tool without approval or a spinner."""
     session = _voice_session()
-    item = session._prepare_tool(
+    item = prepare_call(
+        session,
         {
             "id": "c1",
             "type": "function",
@@ -101,11 +104,34 @@ def test_a_voice_session_prepares_a_local_preview(storage: Any) -> None:
                 "name": "open_preview",
                 "arguments": '{"target": "chart.png"}',
             },
-        }
+        },
     )
     assert "error" not in item
     assert item["target_kind"] == "path"
     assert item["needs_approval"] is False
+
+
+def test_voice_tool_text_names_only_tools_voice_has() -> None:
+    """The spawn tools tell a text coordinator to wait on its children.
+
+    Voice has no wait, and dispatch refuses a tool the request did not send, so
+    the same sentence would steer a spoken turn into a refused call.
+    """
+    tools = _voice_session()._get_active_tools()
+    # A name that is also a plain word (search, watch) may be meant as the word.
+    lacking = {n for n in BUILTIN_TOOL_NAMES - _names(tools) if "_" in n or n == "bash"}
+    assert "wait_for_workstream" in lacking
+    named = {
+        (tool["function"]["name"], name)
+        for tool in tools
+        for name in lacking
+        if re.search(rf"\b{name}\b", json.dumps(tool["function"]))
+    }
+    assert not named
+
+    plain = {t["function"]["name"]: t["function"] for t in _plainer_session()._get_active_tools()}
+    for spawn in ("spawn_workstream", "spawn_batch"):
+        assert "wait_for_workstream(ws_ids=" in plain[spawn]["description"]
 
 
 def test_voice_surface_is_the_coordinator_surface_plus_the_swap() -> None:
@@ -292,6 +318,51 @@ class TestCapture:
         assert len(reports) == 1
         assert "provider 500" in reports[0]["body"]
 
+    def test_a_long_last_message_is_cut_to_the_storage_bound(self, storage: Any) -> None:
+        # The wait helper hands back the whole message; the report row has a
+        # byte bound the storage edge enforces by raising.  Capture must cut
+        # to it, or a long answer leaves no report at all.
+        message = "x" * (VOICE_REPORT_BODY_MAX_BYTES + 500)
+        _seed_child(storage, message=message)
+        adapter = _adapter(storage)
+        _wire(adapter, persona="voice")
+
+        _state(adapter, "idle")
+
+        reports = storage.list_voice_reports(_COORD, None)
+        assert len(reports) == 1
+        assert reports[0]["body"] == "x" * VOICE_REPORT_BODY_MAX_BYTES
+
+    def test_the_cut_never_splits_a_character(self, storage: Any) -> None:
+        # One ASCII byte shifts every two-byte character off the bound, so a
+        # plain byte slice would end in half of one.
+        message = "a" + "é" * VOICE_REPORT_BODY_MAX_BYTES
+        _seed_child(storage, message=message)
+        adapter = _adapter(storage)
+        _wire(adapter, persona="voice")
+
+        _state(adapter, "idle")
+
+        reports = storage.list_voice_reports(_COORD, None)
+        assert len(reports) == 1
+        body = reports[0]["body"]
+        assert body == "a" + "é" * ((VOICE_REPORT_BODY_MAX_BYTES - 1) // 2)
+        assert len(body.encode("utf-8")) <= VOICE_REPORT_BODY_MAX_BYTES
+
+    def test_a_long_error_cause_is_cut_to_the_storage_bound(self, storage: Any) -> None:
+        _seed_child(storage, message="partial output")
+        cause = "provider 500 " + "y" * (VOICE_REPORT_BODY_MAX_BYTES * 2)
+        storage.save_workstream_config(_CHILD, {"last_error": cause})
+        adapter = _adapter(storage)
+        _wire(adapter, persona="voice")
+
+        _state(adapter, "error")
+
+        reports = storage.list_voice_reports(_COORD, None)
+        assert len(reports) == 1
+        assert reports[0]["body"].startswith("provider 500 ")
+        assert len(reports[0]["body"].encode("utf-8")) <= VOICE_REPORT_BODY_MAX_BYTES
+
     def test_text_coordinators_capture_nothing(self, storage: Any) -> None:
         _seed_child(storage)
         adapter = _adapter(storage)
@@ -336,16 +407,21 @@ class TestCapture:
 # ---------------------------------------------------------------------------
 
 
-def _voice_session(*, ws_id: str = _COORD) -> Any:
+def _voice_session(
+    *, ws_id: str = _COORD, registered: bool = False, tools: frozenset[str] | None = None
+) -> Any:
+    """*registered* gives the session a durable workstream row, which a test
+    needs before it can read back what the session stored.  *tools* is the
+    persona's fixed tool list; the seeded voice persona has none."""
     kwargs: dict[str, Any] = dict(
         ws_id=ws_id,
         user_id="u1",
         kind=WorkstreamKind.COORDINATOR,
         persona_snapshot=PersonaSnapshot(
-            name="voice", prompt="", tools=None, mcp=True, memory=True
+            name="voice", prompt="", tools=tools, mcp=True, memory=True
         ),
     )
-    session = make_session(**kwargs)
+    session = (make_registered_session if registered else make_session)(**kwargs)
     return session
 
 
@@ -454,7 +530,7 @@ class TestOffer:
         from turnstone.core.session import _GenuineUserTurnPlan
 
         report = _report(storage)
-        session = _voice_session()
+        session = _voice_session(registered=True)
         calls: list[str] = []
         real_list = storage.list_voice_reports
         real_update = storage.update_voice_report_state
@@ -485,10 +561,36 @@ class TestOffer:
         for write in deferred[:-1]:
             write()
         assert calls == []
+        # ... and the note's row really is stored by then, not just queued.
+        stored = [row.get("_source") for row in storage.load_messages(_COORD)]
+        assert "voice_reports" in stored, stored
         deferred[-1]()
         assert calls == ["update"]
         assert real_list(_COORD, ("offered",))[0]["report_id"] == report["report_id"]
         assert isinstance(plan, _GenuineUserTurnPlan)
+
+    def test_an_empty_queued_flush_reads_no_reports(self, storage: Any, monkeypatch: Any) -> None:
+        """A queued flush is planned after every tool round and on every Stop,
+        nearly always with nothing to send.  An empty plan is never admitted,
+        so it must not cost a storage read; one with text reads as a send does."""
+        report = _report(storage)
+        session = _voice_session()
+        reads: list[int] = []
+        real_list = storage.list_voice_reports
+
+        def _list(*args: Any, **kwargs: Any) -> Any:
+            reads.append(1)
+            return real_list(*args, **kwargs)
+
+        monkeypatch.setattr(storage, "list_voice_reports", _list)
+
+        empty = session._prepare_queued_flush("", include_queue=False)
+        assert empty.turn.content == "" and empty.turn.voice_reports == ()
+        assert reads == []
+
+        plan = session._prepare_queued_flush("go on", include_queue=False)
+        assert [row["report_id"] for row in plan.turn.voice_reports] == [report["report_id"]]
+        assert len(reads) == 1
 
     def test_a_failed_mark_does_not_fail_the_turn(self, storage: Any, monkeypatch: Any) -> None:
         _report(storage)
@@ -529,12 +631,17 @@ def test_voice_wait_call_is_refused_before_it_blocks(storage: Any) -> None:
     """The tool is not offered, but a replayed transcript can still call it.
 
     A voice turn that parks in ``wait_for_workstream`` is the exact failure
-    this slice exists to remove, so the preparer refuses it outright - the
-    client is never asked to block.
+    this slice exists to remove.  A voice request never offers the tool, so
+    dispatch refuses the call before a preparer sees it - the client is never
+    asked to block.  The refusal says what to do instead: told only that the
+    tool is not available, the model may poll the agent while the user waits.
+    The user did nothing wrong, so their page gets no separate error line.
     """
     session = _voice_session()
     session._coord_client = MagicMock()
-    item = session._prepare_tool(
+    session.ui = MagicMock()
+    item = prepare_call(
+        session,
         {
             "id": "call-w",
             "type": "function",
@@ -542,17 +649,33 @@ def test_voice_wait_call_is_refused_before_it_blocks(storage: Any) -> None:
                 "name": "wait_for_workstream",
                 "arguments": json.dumps({"ws_ids": [_CHILD]}),
             },
-        }
+        },
     )
-    assert "error" in item
     assert "not available in a voice session" in item["error"]
+    assert "answer the user now" in item["error"]
+    assert "execute" not in item
     session._coord_client.wait_for_workstream.assert_not_called()
+    session.ui.on_error.assert_not_called()
+
+
+def test_other_calls_voice_did_not_offer_keep_the_general_refusal(storage: Any) -> None:
+    """Only the wait has a voice answer; every other stray call reads and reports as usual."""
+    session = _voice_session()
+    session.ui = MagicMock()
+    item = prepare_call(
+        session,
+        {"id": "call-b", "type": "function", "function": {"name": "bash", "arguments": "{}"}},
+    )
+    assert "is not available now" in item["error"]
+    assert "voice session" not in item["error"]
+    session.ui.on_error.assert_called_once()
 
 
 def test_a_text_coordinator_can_still_prepare_the_wait(storage: Any) -> None:
     session = _plainer_session()
     session._coord_client = MagicMock()
-    item = session._prepare_tool(
+    item = prepare_call(
+        session,
         {
             "id": "call-w",
             "type": "function",
@@ -560,7 +683,7 @@ def test_a_text_coordinator_can_still_prepare_the_wait(storage: Any) -> None:
                 "name": "wait_for_workstream",
                 "arguments": json.dumps({"ws_ids": [_CHILD]}),
             },
-        }
+        },
     )
     assert "error" not in item
     assert item["func_name"] == "wait_for_workstream"
@@ -568,7 +691,8 @@ def test_a_text_coordinator_can_still_prepare_the_wait(storage: Any) -> None:
 
 class TestVoiceReportTool:
     def _prepared(self, session: Any, action: str, report_id: str) -> dict[str, Any]:
-        item = session._prepare_tool(
+        item = prepare_call(
+            session,
             {
                 "id": "call-1",
                 "type": "function",
@@ -576,7 +700,7 @@ class TestVoiceReportTool:
                     "name": "voice_report",
                     "arguments": json.dumps({"action": action, "report_id": report_id}),
                 },
-            }
+            },
         )
         return item
 
@@ -611,6 +735,39 @@ class TestVoiceReportTool:
             == (report["report_id"])
         )
 
+    def test_a_fixed_tool_list_keeps_the_report_tool(self, storage: Any) -> None:
+        """The report note tells the model to call ``voice_report``.
+
+        A persona can allow a fixed list of tools, and its editor does not
+        offer this one as a choice.  Dispatch refuses a tool the request did
+        not send, so a report could then be offered but never read or
+        dismissed, and the note would come back on every turn.
+        """
+        report = _report(storage, body="The market grew 12%.")
+        picked = frozenset({"spawn_workstream"})
+        session = _voice_session(tools=picked)
+        assert _names(session._get_active_tools()) == {"spawn_workstream", "voice_report"}
+
+        _user_turn(session)
+        assert "voice_report(" in _notes(session)[-1]
+        item = self._prepared(session, "read", report["report_id"])
+        _call_id, output = item["execute"](item)
+        assert json.loads(output)["body"] == "The market grew 12%."
+
+        # A persona set to no tools sends none, and starts no agents to report.
+        assert _voice_session(tools=frozenset())._get_active_tools() == []
+
+        # The list stays exact for everyone else.
+        text = make_session(
+            ws_id=_COORD,
+            user_id="u1",
+            kind=WorkstreamKind.COORDINATOR,
+            persona_snapshot=PersonaSnapshot(
+                name="executive", prompt="", tools=picked, mcp=True, memory=True
+            ),
+        )
+        assert _names(text._get_active_tools()) == picked
+
     def test_an_unknown_report_is_refused(self, storage: Any) -> None:
         session = _voice_session()
         item = self._prepared(session, "read", "f" * 32)
@@ -639,9 +796,14 @@ class TestVoiceReportTool:
     def test_a_text_coordinator_is_refused(self, storage: Any) -> None:
         report = _report(storage)
         session = _plainer_session()
+        # Dispatch refuses it, because a text coordinator's request never offers the tool.
         item = self._prepared(session, "read", report["report_id"])
-        assert "error" in item
-        assert "voice session" in item["error"]
+        assert "is not available now" in item["error"]
+        assert "execute" not in item
+        # The preparer holds the same line by itself, so a report stays closed to a text
+        # coordinator whatever its request offered.
+        args = {"action": "read", "report_id": report["report_id"]}
+        assert "voice session" in session._prepare_voice_report("call-1", args)["error"]
 
     def test_bad_arguments_are_refused_at_prepare(self, storage: Any) -> None:
         session = _voice_session()
