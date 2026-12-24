@@ -914,6 +914,7 @@ const ways = {
   typed: (l) => l.onBusy(true),
   speaker: (l) => l.onManualPlayback({}),
   other: (l) => l.onOtherPlayback({}),
+  muted: (l) => l.setMuted(true),
   sent: (l) => l.onTranscript("hello"),
 };
 const seen = {};
@@ -928,7 +929,8 @@ for (const [name, leave] of Object.entries(ways)) {
 console.log(JSON.stringify(seen));
 """
     )
-    assert out == {name: ["transcribing"] for name in ("off", "typed", "speaker", "other", "sent")}
+    ways = ("off", "typed", "speaker", "other", "muted", "sent")
+    assert out == {name: ["transcribing"] for name in ways}
 
 
 def test_other_audio_while_listening_closes_the_mic_and_waits() -> None:

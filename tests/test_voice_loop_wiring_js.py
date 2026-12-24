@@ -1762,6 +1762,7 @@ const ways = {
   speaker: read,
   moved: () => claimVoiceMode(() => {}),
   other: () => otherPlays(),
+  muted: () => mic.opts.onToggle(),
 };
 const dropped = { dictated: {}, spoken: {} };
 const measure = (whose, name, leave) => {
@@ -1788,7 +1789,7 @@ console.log(JSON.stringify(dropped));
 """,
         extra=_BUBBLE,
     )
-    ways = ("off", "typed", "speaker", "moved", "other")
+    ways = ("off", "typed", "speaker", "moved", "other", "muted")
     assert out["dictated"] == dict.fromkeys((*ways, "waiting"), 0)
     assert out["spoken"] == dict.fromkeys(ways, 1)
 
