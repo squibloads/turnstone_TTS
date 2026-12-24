@@ -365,7 +365,9 @@ export function createVoiceLoop(opts) {
     const next = !!open;
     if (state === "off" || next === otherMic) return;
     otherMic = next;
-    if (state !== "listening") return;
+    // A mic the user switched off has nothing to close or to open, and its
+    // status line stays.  Switching it on finds the hold.
+    if (state !== "listening" || muted) return;
     if (otherMic) leaveListening();
     enterListening();
   }

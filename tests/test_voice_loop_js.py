@@ -1337,3 +1337,37 @@ console.log(JSON.stringify({ first, again: { held: loop.held, starts: starts() }
 """
     )
     assert out == {"first": {"held": False, "starts": 1}, "again": {"held": False, "starts": 2}}
+
+
+def test_a_muted_mic_is_left_alone_by_another_sessions_microphone() -> None:
+    """There is nothing to close or to open, and the status line goes on
+    saying what the user has to know: the mic is off."""
+    out = _run(
+        """
+loop.enable();
+loop.setMuted(true);
+const before = calls.length;
+loop.onOtherMic(true);
+const held = loop.held;
+loop.onOtherMic(false);
+console.log(JSON.stringify({ held, moved: calls.slice(before) }));
+"""
+    )
+    assert out == {"held": True, "moved": []}
+
+
+def test_unmuting_beside_another_microphone_waits_for_it() -> None:
+    out = _run(
+        _STARTS
+        + """
+loop.enable();
+loop.setMuted(true);
+loop.onOtherMic(true);
+loop.setMuted(false);
+const mid = { starts: starts(), status: calls[calls.length - 1] };
+loop.onOtherMic(false);
+console.log(JSON.stringify({ mid, starts: starts() }));
+"""
+    )
+    assert out["mid"] == {"starts": 1, "status": ["status", "waiting-mic"]}
+    assert out["starts"] == 2
