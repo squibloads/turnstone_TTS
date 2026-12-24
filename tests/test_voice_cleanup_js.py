@@ -634,6 +634,7 @@ const _schedulePreview = () => {};
 const groupsTableHtml = () => "";
 const rulesTableHtml = () => "";
 const drain = async () => { for (let i = 0; i < 3; i++) await new Promise(setImmediate); };
+const settle = async () => { while (loads.length) { loads.shift()(); await drain(); } };  // oldest first
 
 // A table of three switches.  A render swaps in three fresh, enabled ones,
 // which is what replacing the table's markup does on the page.
@@ -648,6 +649,7 @@ function makeRoot(selector) {
     renders: 0,
     _vc: {
       seq: 0,
+      shown: 0,
       editingIndex: null,
       els: {shelf: {hasAttribute: () => false}, submit: {disabled: false}, position: {value: "0"}},
       disabled: [],
@@ -666,7 +668,7 @@ const held = (root) => root.inputs.map((input) => input.disabled);
 """
 
 _SWITCH_SOURCES = (
-    "function _save(state, key, value) {",
+    "function _save(root, key, value) {",
     "function _setSwitchesDisabled(root, selector, disabled) {",
     "function _renderGroups(root) {",
     "function _renderRules(root) {",
@@ -788,7 +790,7 @@ const during = async (change) => {
   _load(root);
   change();
   await answer();
-  loads.pop()();
+  loads.shift()();
   await drain();
 };
 const off = () => JSON.parse(server[DISABLED_KEY]);
@@ -796,6 +798,7 @@ const rules = () => JSON.parse(server[RULES_KEY]).map((rule) => rule.find + (rul
 
 await during(() => { root.inputs[0].checked = false; _saveGroup(root, root.inputs[0]); });
 assert.deepEqual(root._vc.disabled, ["units"], "the page keeps what was saved");
+await settle();
 root.inputs[1].checked = false;
 _saveGroup(root, root.inputs[1]);
 await answer();
@@ -812,16 +815,85 @@ assert.equal(root._vc.rules.length, 3, "the deleted rule does not come back");
 await during(() => _saveNormalize(root, {checked: false}));
 assert.equal(root._vc.normalize, false);
 
+await settle();
 server[DISABLED_KEY] = "[]";
 _load(root);
-loads.pop()();
-await drain();
+await settle();
 assert.deepEqual(root._vc.disabled, [], "a load from after the save still counts");
 """
     )
 
 
-def test_every_save_goes_through_the_one_that_outdates_running_loads() -> None:
+def test_a_change_the_page_missed_is_not_undone_by_its_next_save() -> None:
+    """When a save and a load are out together, dropping the load is not enough: it
+    may be the only one that brings a rule added elsewhere, and a save's late answer
+    puts its own list over a newer one.  The page then has to read again.  It kept the
+    rules it had, and the next change to them removed the new one from the server."""
+    _run_switches(
+        """
+const start = async () => {
+  const root = current = makeRoot("[data-vc-group]");
+  server[NORMALIZE_KEY] = true;
+  server[DISABLED_KEY] = "[]";
+  server[RULES_KEY] = JSON.stringify(root._vc.rules);
+  _load(root);
+  await settle();
+  return root;
+};
+const store = () => { const [key, value] = puts[puts.length - 1]; server[key] = value; };
+const confirm = async () => { pending.resolve({value: puts[puts.length - 1][1]}); await drain(); };
+const elsewhere = () => {
+  server[RULES_KEY] = JSON.stringify(JSON.parse(server[RULES_KEY]).concat([{find: "theirs", enabled: true}]));
+};
+const finds = (rules) => rules.map((rule) => rule.find + (rule.enabled ? "" : " off"));
+// What the page shows once all is answered, and what its next change leaves on the server.
+const check = async (root, want, message) => {
+  await settle();
+  assert.deepEqual(finds(root._vc.rules), want, message + ": the page");
+  _saveRuleEnabled(root, 1, {checked: false});
+  store();
+  await confirm();
+  await settle();
+  const next = want.map((find, i) => (i === 1 ? find + " off" : find));
+  assert.deepEqual(finds(JSON.parse(server[RULES_KEY])), next, message + ": after the next change");
+};
+
+let root = await start();
+elsewhere();
+_load(root);                               // the only load that brings the new rule
+root.inputs[0].checked = false;
+_saveGroup(root, root.inputs[0]);          // another setting is saved while it is out
+store();
+await confirm();
+await check(root, ["f0", "f1", "f2", "theirs"], "a group switched during the load");
+assert.deepEqual(root._vc.disabled, ["units"]);
+
+root = await start();
+_saveRuleEnabled(root, 0, {checked: false});
+store();                                   // stored at once, answered late
+elsewhere();
+_load(root);
+await settle();
+await confirm();
+await check(root, ["f0 off", "f1", "f2", "theirs"], "a save answered after a newer load");
+
+root = await start();
+_saveRuleEnabled(root, 0, {checked: false});
+_load(root);                               // reads the rules before the save is stored
+store();
+await confirm();
+await check(root, ["f0 off", "f1", "f2"], "a load that overtook the save");
+
+root = await start();
+_saveRuleEnabled(root, 0, {checked: false});
+store();
+await confirm();
+assert.equal(loads.length, 0, "a save on its own needs no load");
+"""
+    )
+
+
+def test_every_save_goes_through_the_one_that_reads_again_when_needed() -> None:
     body = _JS.read_text(encoding="utf-8")
     assert body.count("putSetting(") == 2, "its definition and the call in _save"
 

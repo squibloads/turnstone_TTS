@@ -227,9 +227,8 @@ export function createVoiceLoop(opts) {
   // turn (half-duplex), and that a clip is discarded rather than sent.
   //
   // A mic that refused its start was never opened by this loop, so there is
-  // nothing of the loop's to close.  Stopping it anyway would reach past the
-  // loop: a dictation still uploading from before the mode came on would be
-  // abandoned with it.
+  // nothing of the loop's to close.  A recording the user has begun with the
+  // mic button in the meantime is theirs to end.
   function leaveListening() {
     if (state !== "listening" && state !== "transcribing") return;
     clearIdle();
