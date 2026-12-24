@@ -115,6 +115,37 @@ pending approval cycles remain in memory.
 
 ---
 
+## Environment notes
+
+`session.environment_notes` is operator-authored free text that every new
+session the deployment hosts appends to its system message under an
+**Environment** heading: the sessions and agents on a server node, and the
+coordinator sessions the console hosts, voice sessions included. The default is
+empty, which leaves the prompt byte-identical. The CLI does not read it, and it
+has no `config.toml` equivalent.
+
+Use it for facts about the host that an agent cannot infer from the code — for
+example that the host filesystem is mounted read-only at `/host`, that a host
+path `/x` is `/host/x` inside the process, or which directories are developers'
+scratch copies rather than the deployed tree. It applies to every one of those
+sessions, including children started by a coordinator, so state deployment
+facts rather than task-specific instructions. The console and each node read
+the same text, and they are often different hosts: a fact that holds on only
+one of them should say which one it describes.
+
+The notes state facts; they do not tell an agent what to do when a path is
+missing. That rule is in the prompts: the default engineer prompt tells an
+agent to report a missing path and stop rather than read a different directory
+as a substitute, and the voice persona puts the same rule into the briefs it
+writes. A persona with its own base prompt replaces the engineer prompt and
+does not inherit the rule.
+
+The value is read when a session composes its system prompt, so a saved change
+reaches sessions created afterwards. An existing workstream keeps the prefix it
+already composed; resuming it or rebuilding its prompt picks up the new text.
+
+---
+
 ## Per-Model Sampling Overrides
 
 The global `model.temperature`, `model.max_tokens`, and `model.reasoning_effort`
@@ -418,6 +449,29 @@ caching may miss its cache on the next turn.
 
 ---
 
+## Audio
+
+The `audio.*` settings configure dictation (speech-to-text) and read-aloud
+(text-to-speech). They are edited on **Admin › Voice**, except the two model
+aliases, which are **Models → Roles** pickers. See [Voice](voice.md) for the
+per-setting help, the pacing profile fields, the cleanup rule groups and
+worked rewrite-rule examples.
+
+| Group | Settings | Documented in |
+|-------|----------|---------------|
+| Dictation | `audio.stt_model_alias`, `audio.stt_prompt`, `audio.stt_dictionary_hint`, `audio.stt_dictionary_correct` | [Dictation](voice.md#dictation) |
+| Read aloud | `audio.tts_model_alias`, `audio.tts_voice`, `audio.tts_normalize`, `audio.tts_style`, `audio.tts_pronunciations` | [Read aloud](voice.md#read-aloud) |
+| Pacing profiles | `audio.tts_profiles` | [Pacing profiles](voice.md#pacing-profiles) |
+| Text cleanup | `audio.tts_rewrite_rules`, `audio.tts_cleanup_disabled`, `audio.tts_builtin_terms_off` | [Text cleanup](voice.md#text-cleanup) |
+| Dictionary and styles | `audio.voice_dictionary`, `audio.tts_styles` | [Dictionary](voice.md#dictionary), [Styles](voice.md#styles) |
+| Playback | `audio.tts_playback_rate` | [Playback speed](voice.md#playback-speed) |
+
+All are hot-read: a saved change applies to the next request, except playback
+speed and the pacing profile, which the browser player reads when it loads its
+read-aloud configuration.
+
+---
+
 ## Bootstrap vs ConfigStore
 
 **Bootstrap settings** are required before storage is available (database
@@ -437,7 +491,7 @@ initialization:
 | Section | Settings |
 |---------|----------|
 | `model` | default_alias, auth_audience_allowlist, auth_fail_closed, temperature, max_tokens, reasoning_effort, task_alias, task_effort, hide_utility_aliases |
-| `session` | instructions, retention_days, compact_max_tokens, auto_compact_pct |
+| `session` | instructions, environment_notes, retention_days, compact_max_tokens, auto_compact_pct |
 | `tools` | timeout, approval_timeout_seconds, truncation, agent_max_turns, skip_permissions, search, search_threshold, search_max_results |
 | `audio` | stt_model_alias, stt_prompt, tts_model_alias, tts_voice |
 | `server` | workstream_idle_timeout, max_workstreams |

@@ -825,6 +825,25 @@ already shipped on the 1.8 line are not repeated here.
 
 ### Added
 
+- **Voice mode no longer comes back on by itself, and an idle mic turns off.** A voice session
+  opens listening only right after you start it from the launcher's Voice tab in the same page; a
+  reload, a browser restoring the tab or a redeploy brings it back with voice mode off. While voice
+  mode is on, `audio.voice_idle_mute_seconds` (default 60, 0 = never) turns the microphone off
+  after that long with the mic open and no speech heard. Voice mode stays on and replies still
+  play; press the mic to listen again. Waiting for or playing a reply does not count. A forgotten
+  session would otherwise hear the next thing said in the room and send it as an instruction.
+
+- **Read-aloud speaks symbols, units and version numbers.** Before text goes to the text-to-speech
+  backend, a small English rule set rewrites things models read badly into plain words: `~5`
+  becomes "about 5", `32GB` "32 gigabytes", `120ms` "120 milliseconds", `3-5` "3 to 5", `1.8.5`
+  "1 point 8 point 5", `->` "to", `60s` "60 seconds" (but `the 80s` stays a decade), `2026-10-16`
+  "October 16th, 2026" and `2026-10` "October 2026", `300W` "300 watts" (attached only), a
+  ten-digit phone number digit by digit, `speech_text.py` "speech_text dot py", and `e.g.` "for
+  example". A few technical terms voices mangle get plain respellings
+  (`PostgreSQL` as "Postgres", `systemctl`, `kubectl`, `YAML`, `JSON`). It uses no model-specific syntax, so it
+  behaves the same on Kokoro, OpenAI and vLLM-Omni backends. The new `audio.tts_normalize` setting
+  (on by default) turns it off, and `audio.tts_pronunciations` takes one `word = respelling` per
+  line for words the rules do not cover; an entry there overrides a built-in respelling.
 - **One live owner per workstream.** A database-backed lease prevents two nodes
   from writing to the same conversation. Opens route to the owner, concurrent
   opens share one session, and a process that loses ownership stops generating
@@ -866,6 +885,19 @@ already shipped on the 1.8 line are not repeated here.
 
 ### Changed
 
+- **Read-aloud speaks a reply one block at a time** — headings, paragraphs and table rows
+  are each read as their own clip with a pause after them (a heading or paragraph under 20 characters joins the clip that follows and takes no pause of its own; a whole list is one clip, see below), instead of
+  running into the next sentence, and a code block is replaced by "Code omitted." (consecutive blocks by one marker). A diagram (a ```mermaid block, rendered or not) says "Diagram omitted." instead of reading its labels aloud, and inline SVG, images, canvas, video and audio are skipped. Inline code of
+  40 or more characters is replaced the same way; shorter inline code is read aloud. A reply is read
+  up to its first 200 clips, with a toast saying the rest was skipped. Playback starts as soon as the first clip is
+  synthesized rather than after the whole reply, using the same `/v1/api/tts` endpoint with one
+  request in flight at a time. A request that fails, or a browser that blocks playback, now shows an
+  error toast and stops.
+- **Read-aloud plays a list as one clip and pauses 150 ms between table rows** — all the items of a list (nested lists and definition lists included) are read as a single clip with no pause between items or after it, and a short lead-in such as "To deploy:" is carried into it; a long list is still cut at item ends. Table rows stay one clip each, now with a 150 ms pause (cells are read comma-joined, empty cells skipped), and short rows are no longer merged into one another. Chosen by listening tests.
+- **Read-aloud keeps playing when the tab is hidden** — it used to stop, because hiding the tab
+  closes the live stream and the stream teardown also stopped the audio. It now stops on Stop,
+  when the conversation is rebuilt from history, and when the pane is closed.
+- **Every finished reply has its own read-aloud button** — the speaker used to appear only on the latest reply and moved on with Retry. It now stays on each reply once it has finished (a reply still streaming gets it when it settles), so an earlier answer can be read, or keep playing, while a newer one arrives.
 - **Model selection is explicit (#1359).** A missing, disabled, or unreadable
   model is no longer silently replaced. New work that depends on it fails with
   a useful error; an existing workstream keeps its selected model and waits for

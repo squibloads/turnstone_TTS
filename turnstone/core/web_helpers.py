@@ -12,18 +12,19 @@ from typing import TYPE_CHECKING, Any
 
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
-from starlette.responses import FileResponse, PlainTextResponse, Response
+from starlette.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.staticfiles import StaticFiles
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 
     from starlette.middleware import Middleware
     from starlette.requests import Request
     from starlette.responses import JSONResponse
-    from starlette.types import Scope
+    from starlette.types import Receive, Scope, Send
 
     from turnstone.core.storage import WorkstreamLeaseHeldError, WorkstreamLeaseLostError
+    from turnstone.core.voice_config import DictionaryEntry
 
 
 def latin1_safe_filename(name: str, *, fallback: str = "attachment") -> str:
@@ -506,6 +507,1038 @@ def auth_user_id(request: Request) -> str:
     return str(getattr(auth, "user_id", "") or "")
 
 
+# Longest text one synthesis request may carry.  The browser's read-aloud sends a
+# whole message in one request, so this is also the longest message it can read.
+# A hosted backend may refuse first (OpenAI's speech models take at most 4,096
+# characters), but a local backend has no limit of its own, so this one bounds
+# the work, the buffered reply and the console's wait for it.  At ~107 chars/s,
+# the slowest backend measured, a full-cap clip takes ~75 s;
+# test_the_console_outwaits_a_full_cap_clip pins the deadlines against it.
+TTS_TEXT_CAP = 8000  # characters per synthesis request
+
+# How many clips a process synthesizes at once, each on a thread of its own.
+TTS_MAX_CONCURRENT = 2
+
+
+class SpeechCapacity:
+    """A process's synthesis threads, and how many of them are taken.
+
+    Each thread blocks for a whole clip, so they are a pool of their own: on the
+    default executor a few long clips would take the workers the service
+    heartbeat needs, and the console would mark a working node offline.
+
+    A play that finds every thread taken is refused rather than queued, because
+    queue time would come out of the console's wait, which a long clip needs most
+    of.  Two at once lets a play start beside a long one, and lets a user who
+    replaces a play start the new one before the old one's abort lands.  On a
+    backend that synthesizes one clip at a time, a play started beside a long one
+    waits behind it there and can still time out: after 80 s of silence at the
+    node, or at the console's 90 s.  A play also needs one of the TTS alias's
+    max_concurrency slots, and for the same reason is refused when none is free.
+
+    The node and the console each hold one: the console serves coordinator
+    read-aloud itself and must not borrow a node's threads.
+
+    Only the event loop admits and releases, so the count needs no lock.
+    """
+
+    def __init__(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.executor = ThreadPoolExecutor(max_workers=TTS_MAX_CONCURRENT, thread_name_prefix="tts")
+        self.in_flight = 0
+
+    def try_admit(self) -> bool:
+        if self.in_flight >= TTS_MAX_CONCURRENT:
+            return False
+        self.in_flight += 1
+        return True
+
+    def release(self) -> None:
+        self.in_flight -= 1
+
+    def shutdown(self) -> None:
+        self.executor.shutdown(wait=True, cancel_futures=True)
+
+
+def audio_busy(error: str) -> Response:
+    """The capacity answer for a voice call, which ``authFetch`` waits out for
+    ``Retry-After`` seconds and then retries."""
+    from starlette.responses import JSONResponse as _JSONResponse
+
+    return _JSONResponse({"error": error}, status_code=429, headers={"Retry-After": "5"})
+
+
+async def _abort_when_caller_leaves(
+    request: Request, abort_ref: Any, done: Any, poll_s: float
+) -> None:
+    """Stop a voice call when the caller hangs up.
+
+    A handler is not cancelled when its peer disconnects, and a thread cannot be
+    cancelled once it is inside the SDK read.  Aborting ``abort_ref`` is what
+    stops the work: a wait for the alias's admission slot gives up its place, and
+    the backend response the call published on ``abort_ref`` is closed, so the
+    transport shuts down its socket, waking even a read already blocked on a
+    silent backend.  Before the backend sends headers there is no response handle
+    to publish.  The backend call's own timeout bounds that interval: 80 s of
+    silence for a play, and the remainder of the dictation's HTTP request budget
+    (25 s from arrival) for a dictation.  Neither retries.
+
+    The caller is the browser on a direct connection, or the console, which
+    closes its node request when the browser leaves (``_proxy_tts``).  Polls
+    ``is_disconnected`` every *poll_s* seconds.
+    """
+    import asyncio
+
+    while not done.is_set():
+        await asyncio.sleep(poll_s)
+        if await request.is_disconnected():
+            abort_ref.abort()
+            return
+
+
+@contextlib.asynccontextmanager
+async def caller_watched(request: Request, abort_ref: Any, poll_s: float) -> AsyncIterator[None]:
+    """Run the block while :func:`_abort_when_caller_leaves` watches the caller."""
+    import asyncio
+
+    done = asyncio.Event()
+    watcher = asyncio.create_task(_abort_when_caller_leaves(request, abort_ref, done, poll_s))
+    try:
+        yield
+    finally:
+        done.set()
+        watcher.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watcher
+
+
+def audio_backend_auth_resolver(
+    request: Request, *, deadline: float | None = None
+) -> Callable[[str, Any], str | None]:
+    """Bind one audio HTTP request to its authenticated model principal.
+
+    Shared by node and console so a per-user OBO token is minted for the
+    *requesting* user on either process, never for a workstream owner.
+    A dictation passes its monotonic *deadline* so a slow credential mint
+    comes out of the same HTTP budget as the backend call instead of
+    outliving it; synthesis passes none.
+    """
+    from turnstone.core.model_backend_auth import resolve_model_backend_auth_token
+    from turnstone.core.model_oauth import get_model_token_client
+
+    principal_id = auth_user_id(request).strip()
+    config_store = getattr(request.app.state, "config_store", None)
+    mint_client = get_model_token_client(request.app.state)
+
+    def _resolve(alias: str, config: Any) -> str | None:
+        return resolve_model_backend_auth_token(
+            alias,
+            config,
+            principal_id=principal_id,
+            config_store=config_store,
+            mint_client=mint_client,
+            deadline=deadline,
+        )
+
+    return _resolve
+
+
+def tts_style_instruction(
+    *, config_store: Any, registry: Any | None, alias: str, style_name: str
+) -> str:
+    """The ``instructions`` text for one read-aloud request ("" = send none).
+
+    ``style_name`` is the caller's selection — the request's ``style``, or
+    ``audio.tts_style`` when the request omitted one.  An empty or unknown
+    name, a style with no instruction, and a model whose definition lacks
+    ``supports_speech_instructions`` all resolve to no instruction: a stored
+    default can outlive the style it names, and speech must never fail over a
+    preference.
+    """
+    from turnstone.core.audio import model_supports_speech_instructions
+    from turnstone.core.voice_config import parse_styles, resolve_style
+
+    if config_store is None or registry is None or not alias:
+        return ""
+    style = resolve_style(parse_styles(config_store.get("audio.tts_styles") or ""), style_name)
+    if style is None or not style.instruction:
+        return ""
+    if not model_supports_speech_instructions(registry.get_config(alias)):
+        return ""
+    return style.instruction
+
+
+def tts_styles_payload(*, config_store: Any, registry: Any | None) -> dict[str, Any]:
+    """The body of ``GET /v1/api/tts/styles``: the style picker's choices, the
+    admin playback rate every read-aloud plays at, the active model's pacing
+    profile, and whether replies are read aloud while they are still being
+    written.
+
+    Instruction text never leaves the server; the browser only needs names and
+    ``in_menu``.  ``instructions_supported`` is the exact gate the POST path
+    applies, so the picker can hide itself rather than offer choices the
+    configured model would ignore.  An unconfigured TTS role reads as
+    unsupported.
+    """
+    from turnstone.core.audio import model_supports_speech_instructions, resolve_role_alias
+    from turnstone.core.voice_config import parse_styles
+
+    styles = parse_styles(config_store.get("audio.tts_styles") or "") if config_store else []
+    alias = resolve_role_alias(config_store=config_store, registry=registry, role="tts")
+    supported = bool(
+        alias
+        and registry is not None
+        and model_supports_speech_instructions(registry.get_config(alias))
+    )
+    return {
+        "styles": [{"name": s.name, "in_menu": s.in_menu} for s in styles],
+        "default": str(config_store.get("audio.tts_style") or "") if config_store else "",
+        "instructions_supported": supported,
+        "playback_rate": _tts_playback_rate(config_store),
+        "profile": _tts_profile(config_store, alias),
+        "stream": _tts_stream_enabled(config_store),
+    }
+
+
+def _tts_profile(config_store: Any, alias: str | None) -> dict[str, Any]:
+    """The pacing profile for *alias*, every field present.
+
+    Rides the styles probe for the same reason the playback rate does: the
+    player already fetches it per transport base, and the profile decides how
+    a reply is cut into clips.  No resolved role, no settings, or an alias
+    with no profile reads as ``DEFAULT_PROFILE`` — today's player behaviour —
+    and a bad stored value degrades per field through the tolerant parser
+    rather than breaking read-aloud.
+    """
+    from turnstone.core.voice_config import parse_profiles, profile_json, resolve_profile
+
+    raw = config_store.get("audio.tts_profiles") if config_store is not None else None
+    profiles = parse_profiles(raw if isinstance(raw, str) else "")
+    return profile_json(resolve_profile(profiles, alias or ""))
+
+
+def _tts_stream_enabled(config_store: Any) -> bool:
+    """``audio.tts_stream`` for the player; missing or store-less reads as off.
+
+    It rides the styles probe for the same reason the playback rate and profile
+    do: that is the one read-aloud config fetch the player already makes per
+    transport base.  Off is the pre-streaming behaviour — read a finished reply
+    only — so every failure mode falls back to it.
+    """
+    return bool(config_store.get("audio.tts_stream")) if config_store is not None else False
+
+
+def _tts_playback_rate(config_store: Any) -> float:
+    """``audio.tts_playback_rate`` for the player; anything unusable reads as 1.0.
+
+    It rides the styles probe because that is the one read-aloud config fetch
+    the player already makes per transport base.
+    """
+    raw = config_store.get("audio.tts_playback_rate") if config_store is not None else None
+    try:
+        rate = float(raw) if raw is not None else 1.0
+    except (TypeError, ValueError):
+        return 1.0
+    return rate if 0.5 <= rate <= 2.0 else 1.0
+
+
+def _stt_bool(raw: Any) -> bool:
+    """A stored flag as the detector should see it.
+
+    ``ConfigStore`` hands back typed values, but a degraded store or a raw row
+    may hand back ``None`` or a string; only an explicit truthy spelling turns
+    auto-stop on, so a missing setting can never start watching the mic.
+    """
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("true", "1", "yes")
+    return bool(raw)
+
+
+def _bounded_int(raw: Any, key: str) -> int:
+    """A stored int clamped to the registry's bounds; unusable reads as default.
+
+    The browser receives these values directly (the segment clock, the capture
+    cap), so a row written by an older build must not hand it a value the
+    setting itself would reject.
+    """
+    from turnstone.core.settings_registry import SETTINGS
+
+    defn = SETTINGS[key]
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = int(defn.default)
+    if defn.min_value is not None and value < defn.min_value:
+        value = int(defn.min_value)
+    if defn.max_value is not None and value > defn.max_value:
+        value = int(defn.max_value)
+    return value
+
+
+def stt_config_payload(*, config_store: Any) -> dict[str, Any]:
+    """The body of ``GET /v1/api/stt/config``: the browser-side dictation knobs.
+
+    Auto-stop is decided frame by frame in the browser, so the mic module needs
+    these at recording time rather than when a page loads.  The route rides the
+    same transport base as the clip upload, which is what lets a console pane
+    read the settings of the node hosting its session.  Defaults and bounds come
+    from the settings registry, so a stored value and this fallback cannot
+    drift; an unusable value degrades per field rather than breaking dictation.
+    """
+    from math import isfinite
+
+    from turnstone.core.settings_registry import SETTINGS
+
+    def raw(key: str) -> Any:
+        return config_store.get(key) if config_store is not None else None
+
+    silence = SETTINGS["audio.stt_silence_ms"]
+    try:
+        silence_ms = int(raw(silence.key))
+    except (TypeError, ValueError):
+        silence_ms = silence.default
+    if silence.min_value is not None and silence_ms < silence.min_value:
+        silence_ms = int(silence.min_value)
+    if silence.max_value is not None and silence_ms > silence.max_value:
+        silence_ms = int(silence.max_value)
+
+    threshold = SETTINGS["audio.stt_vad_threshold"]
+    try:
+        vad_threshold = float(raw(threshold.key))
+    except (TypeError, ValueError):
+        vad_threshold = threshold.default
+    if not isfinite(vad_threshold):
+        vad_threshold = threshold.default
+    if threshold.min_value is not None and vad_threshold < threshold.min_value:
+        vad_threshold = float(threshold.min_value)
+    if threshold.max_value is not None and vad_threshold > threshold.max_value:
+        vad_threshold = float(threshold.max_value)
+
+    return {
+        "auto_stop": _stt_bool(raw("audio.stt_auto_stop")),
+        "silence_ms": silence_ms,
+        "vad_threshold": vad_threshold,
+        # Hands-free mode defaults on (registry default), so a missing or
+        # unreadable value must not hide it; only an explicit false does.
+        "voice_mode_enabled": _voice_mode_enabled(raw("audio.voice_mode_enabled")),
+        # Speaker-gate groundwork.  Off unless explicitly on: a degraded or
+        # older server must never start posting microphone frames.
+        "frame_capture": _stt_bool(raw("audio.stt_frame_capture")),
+        "segment_gap_ms": _bounded_int(raw("audio.stt_segment_gap_ms"), "audio.stt_segment_gap_ms"),
+        "frame_capture_max_seconds": _bounded_int(
+            raw("audio.stt_frame_capture_max_seconds"),
+            "audio.stt_frame_capture_max_seconds",
+        ),
+        # How long voice mode's open mic may hear nothing before it turns
+        # itself off (0 = never).  Read with the other mic knobs because the
+        # pane fetches these when voice mode starts.
+        "voice_idle_mute_seconds": _bounded_int(
+            raw("audio.voice_idle_mute_seconds"), "audio.voice_idle_mute_seconds"
+        ),
+    }
+
+
+def _voice_mode_enabled(raw: Any) -> bool:
+    """``audio.voice_mode_enabled`` as the coordinator pane should see it.
+
+    Unlike auto-stop this switch defaults on, so the fallback inverts: only an
+    explicit false spelling turns it off.
+    """
+    if raw is None:
+        return True
+    if isinstance(raw, str) and raw.strip().lower() in ("false", "0", "no"):
+        return False
+    return raw if isinstance(raw, bool) else True
+
+
+def _int_query(params: Any, name: str) -> int:
+    """A required non-negative integer query parameter, or a 400."""
+    from turnstone.core.speech_frames import FrameCaptureError
+
+    raw = (params.get(name) or "").strip()
+    # The length bound keeps int() from raising: it refuses a decimal string
+    # past 4,300 digits with ValueError, which would leave here as a 500.
+    # Eighteen digits is more than any frame count or millisecond offset.
+    if not raw or len(raw) > 18 or not raw.isascii() or not raw.isdigit():
+        raise FrameCaptureError(f"{name} must be a non-negative integer")
+    return int(raw)
+
+
+async def _read_bounded_body(request: Request, limit: int) -> bytes:
+    """Read a body with a hard ceiling, rejecting before it is buffered whole.
+
+    ``await request.body()`` would hold an arbitrarily large chunked upload in
+    memory; this route is reachable by any user who can dictate, so the ceiling
+    has to bite while the bytes are still arriving.
+    """
+    from turnstone.core.speech_frames import FrameCaptureError
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise FrameCaptureError(f"frame batch exceeds the {limit}-byte limit", status_code=413)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def frame_capture_response(
+    request: Request,
+    *,
+    authorize: Callable[[Request, str], Awaitable[Response | None]],
+) -> Response:
+    """Serve ``POST .../speech-to-text/frames``: one PCM batch into a buffer.
+
+    The route authorizes exactly like the clip upload it rides beside, and is
+    closed unless ``audio.stt_frame_capture`` is on, so enabling the browser
+    side is the only way to reach it.  The body is whole 32 ms frames; the
+    receiver owns the hard caps, and a refused batch is final — the sender stops
+    rather than retrying a capture the server already closed.
+    """
+    from starlette.responses import JSONResponse as _JSONResponse
+
+    from turnstone.core.speech_frames import (
+        MAX_BATCH_BYTES,
+        FrameCaptureError,
+        frame_capture_store,
+    )
+
+    ws_id = str(request.path_params.get("ws_id") or "")
+    err = await authorize(request, ws_id)
+    if err is not None:
+        return err
+
+    config_store = getattr(request.app.state, "config_store", None)
+    enabled = _stt_bool(
+        config_store.get("audio.stt_frame_capture") if config_store is not None else None
+    )
+    if not enabled:
+        return _JSONResponse({"error": "Frame capture is disabled"}, status_code=403)
+
+    content_type = (request.headers.get("content-type") or "").lower()
+    if not content_type.startswith("application/octet-stream"):
+        return _JSONResponse(
+            {"error": "Content-Type must be application/octet-stream"},
+            status_code=400,
+        )
+
+    try:
+        params = request.query_params
+        capture_id = (params.get("capture_id") or "").strip()
+        first_seq = _int_query(params, "seq")
+        first_t0_ms = _int_query(params, "t0_ms")
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                too_large = int(declared) > MAX_BATCH_BYTES
+            except ValueError:
+                too_large = False
+            if too_large:
+                raise FrameCaptureError(
+                    f"frame batch exceeds the {MAX_BATCH_BYTES}-byte limit",
+                    status_code=413,
+                )
+        body = await _read_bounded_body(request, MAX_BATCH_BYTES)
+        if len(body) > MAX_BATCH_BYTES:
+            raise FrameCaptureError(
+                f"frame batch exceeds the {MAX_BATCH_BYTES}-byte limit",
+                status_code=413,
+            )
+        max_seconds = _bounded_int(
+            config_store.get("audio.stt_frame_capture_max_seconds")
+            if config_store is not None
+            else None,
+            "audio.stt_frame_capture_max_seconds",
+        )
+        buffered = frame_capture_store(request.app).append(
+            ws_id=ws_id,
+            capture_id=capture_id,
+            first_seq=first_seq,
+            first_t0_ms=first_t0_ms,
+            payload=body,
+            max_seconds=max_seconds,
+        )
+    except FrameCaptureError as exc:
+        return _JSONResponse({"error": str(exc)}, status_code=exc.status_code)
+    return _JSONResponse(buffered)
+
+
+async def text_to_speech_response(
+    request: Request, *, registry: Any | None, capacity: SpeechCapacity, poll_s: float = 1.0
+) -> Response:
+    """Serve ``POST /v1/api/tts`` against *registry*.
+
+    The node and the console hold their model registries under different
+    ``app.state`` names (``registry`` / ``coord_registry``), so the caller
+    passes it in, with its own *capacity*; everything else (validation, role
+    resolution, the synthesis bounds, error masking) is one contract so
+    coordinator read-aloud behaves exactly like a node's.
+    """
+    import asyncio
+    import contextvars
+    import functools
+
+    from starlette.responses import JSONResponse as _JSONResponse
+
+    from turnstone.core.audio import (
+        AudioBackendError,
+        AudioBusyError,
+        AudioUnavailableError,
+        resolve_role_alias,
+        synthesize,
+    )
+    from turnstone.core.deadline import DeadlineCancelledError, StreamAbortRef
+    from turnstone.core.log import get_logger
+    from turnstone.core.model_backend_auth import BackendAuthUnavailableError
+    from turnstone.core.speech_text import normalize_for_speech, parse_pronunciations
+    from turnstone.core.voice_config import cleanup_options, parse_dictionary
+
+    log = get_logger(__name__)
+    body = await read_json_or_400(request)
+    if isinstance(body, _JSONResponse):
+        return body
+    text = str(body.get("text") or "").strip()
+    if not text:
+        return _JSONResponse({"error": "text is required"}, status_code=400)
+    if len(text) > TTS_TEXT_CAP:
+        return _JSONResponse(
+            {"error": f"text too long (cap {TTS_TEXT_CAP} chars)"}, status_code=400
+        )
+
+    config_store = getattr(request.app.state, "config_store", None)
+    alias = resolve_role_alias(config_store=config_store, registry=registry, role="tts")
+    if not alias:
+        return _JSONResponse(
+            {
+                "error": (
+                    "Text-to-speech is not configured. Assign a TTS model role in Models → Roles."
+                )
+            },
+            status_code=503,
+        )
+
+    voice = str(body.get("voice") or "").strip()
+    if not voice and config_store is not None:
+        voice = (config_store.get("audio.tts_voice") or "").strip()
+
+    # An absent/null ``style`` takes the configured default; an explicit name
+    # (including "") is resolved as given.  Unknown names are never an error.
+    style = body.get("style")
+    if style is None and config_store is not None:
+        style = config_store.get("audio.tts_style")
+    instructions = tts_style_instruction(
+        config_store=config_store,
+        registry=registry,
+        alias=alias,
+        style_name=str(style or ""),
+    )
+
+    # On by default (the registry default applies); a missing config store
+    # means defaults, not "off".
+    if config_store is None or config_store.get("audio.tts_normalize"):
+        pronunciations = ""
+        dictionary = ""
+        options = None
+        if config_store is not None:
+            pronunciations = config_store.get("audio.tts_pronunciations") or ""
+            dictionary = config_store.get("audio.voice_dictionary") or ""
+            options = cleanup_options(config_store.get)
+        # The built-in rules are linear and the length cap bounds their work.  A
+        # custom regex rule is the exception: it is admin-authored Python ``re``
+        # with no time limit, and no cap bounds its backtracking (see the notes
+        # above compile_rewrite_rule).  A thread would not help (the regex holds
+        # the GIL).  All three parsers are tolerant, so a bad stored value never
+        # breaks read-aloud.
+        text = normalize_for_speech(
+            text,
+            parse_pronunciations(pronunciations),
+            parse_dictionary(dictionary),
+            options,
+        )
+        # Cleanup grows text (units and dates become words), and the cap is what
+        # sizes the backend call and the console's wait, so it bounds the text
+        # actually synthesized as well as the text sent.
+        if len(text) > TTS_TEXT_CAP:
+            return _JSONResponse(
+                {"error": f"text too long after speech cleanup (cap {TTS_TEXT_CAP} chars)"},
+                status_code=400,
+            )
+
+    # Refused, not queued, by the process's threads and by the alias's slots
+    # alike: see SpeechCapacity.  429 like the node's other capacity refusals.
+    busy = "Speech synthesis is busy; try again shortly"
+    if not capacity.try_admit():
+        return audio_busy(busy)
+
+    abort_ref = StreamAbortRef()
+    try:
+        call = functools.partial(
+            synthesize,
+            registry=registry,
+            alias=alias,
+            text=text,
+            voice=voice,
+            instructions=instructions,
+            config_store=config_store,
+            backend_auth_resolver=audio_backend_auth_resolver(request),
+            cancel_ref=abort_ref,
+            admission_wait_s=0,
+        )
+        # Blocking SDK round-trip, off the event loop.  The context copy carries
+        # the request's log fields, as asyncio.to_thread does.
+        context = contextvars.copy_context()
+        async with caller_watched(request, abort_ref, poll_s):
+            speech = await asyncio.get_running_loop().run_in_executor(
+                capacity.executor, context.run, call
+            )
+    except DeadlineCancelledError:
+        # Only the watcher aborts during the call, so the caller has gone and
+        # nobody reads this answer.
+        log.debug("text_to_speech.caller_left")
+        return _JSONResponse({"error": "Speech synthesis was cancelled"}, status_code=499)
+    except AudioBusyError:
+        return audio_busy(busy)
+    except BackendAuthUnavailableError:
+        log.warning("text_to_speech.backend_auth_unavailable", exc_info=True)
+        return _JSONResponse({"error": "Model backend authentication unavailable"}, status_code=503)
+    except AudioUnavailableError as exc:
+        return _JSONResponse({"error": str(exc)}, status_code=503)
+    except AudioBackendError as exc:
+        # Static body to the caller; backend SDK detail stays in the log.
+        log.warning("text_to_speech.backend_failed", error=str(exc), exc_info=True)
+        return _JSONResponse({"error": "Speech synthesis backend failed"}, status_code=502)
+    finally:
+        abort_ref.abort()
+        capacity.release()
+
+    return Response(
+        speech.audio_bytes,
+        media_type=speech.media_type,
+        headers={"X-Model-Alias": speech.model_alias},
+    )
+
+
+STT_UPLOAD_CAP = 25 * 1024 * 1024  # 25 MiB — generous for short dictation clips
+
+_STT_NOT_CONFIGURED = (
+    "Speech-to-text is not configured. Assign an STT model role in Models → Roles."
+)
+
+# The console's dictation budget and threads, which it uses for coordinator
+# dictation; the node passes its own (_STT_ADMISSION_WAIT_S / _STT_MAX_THREADS /
+# _STT_REQUEST_TIMEOUT_S in turnstone/server.py, where the reasoning for each
+# number lives).  STT_REQUEST_TIMEOUT_S is the budget from arrival for the
+# transcode, admission, credential lookup and one backend attempt together.
+STT_ADMISSION_WAIT_S = 15.0
+STT_REQUEST_TIMEOUT_S = 25.0
+STT_MAX_THREADS = 4
+
+
+async def run_dictation[T](
+    request: Request,
+    arrived: float,
+    call: Callable[..., T],
+    /,
+    *,
+    wait_s: float,
+    max_threads: int,
+    **kwargs: Any,
+) -> T:
+    """Run a blocking transcription *call* on the process's dictation threads.
+
+    Two waits share one budget, *wait_s* since the request *arrived*: the wait for a
+    free dictation thread (``app.state.stt``), and the call's ``admission_wait_s``
+    for its model's slot.  A dictation that gets no thread in time is refused as
+    one that gets no slot is, so a process whose threads are all held by long
+    transcriptions still answers 429 before the console stops waiting.  The HTTP
+    handlers also pass the call a ``deadline`` from arrival in *kwargs*, so
+    preparation and admission reduce the backend timeout instead of restarting
+    its budget.  The context copy carries the request's log fields, as
+    asyncio.to_thread does.
+    """
+    import asyncio
+    import contextvars
+    import time
+
+    from turnstone.core.audio import AudioBusyError
+    from turnstone.core.log import get_logger
+
+    def _with_remaining_wait() -> T:
+        remaining = wait_s - (time.monotonic() - arrived)
+        return call(**kwargs, admission_wait_s=max(0.0, remaining))
+
+    threads = request.app.state.stt
+    context = contextvars.copy_context()
+    work = threads.submit(context.run, _with_remaining_wait)
+    result = asyncio.wrap_future(work)
+    # asyncio.wait cancels nothing it waits on, unlike wait_for: cancelling a shield whose inner
+    # call later fails makes asyncio log that failure as unhandled.
+    try:
+        done, _ = await asyncio.wait({result}, timeout=wait_s - (time.monotonic() - arrived))
+    except asyncio.CancelledError:
+        result.cancel()  # as asyncio.to_thread does: a call still queued never runs
+        raise
+    if not done and work.cancel():
+        get_logger(__name__).info(
+            "speech_to_text.no_free_thread",
+            threads=max_threads,
+            wait_seconds=round(time.monotonic() - arrived, 3),
+        )
+        raise AudioBusyError("No dictation thread came free in time")
+    # Done, or it started meanwhile and its own wait for a slot is bounded.
+    return await result
+
+
+def _console_dictation(
+    request: Request, arrived: float, call: Callable[..., Any], /, **kwargs: Any
+) -> Any:
+    """The console's dictation runner: :func:`run_dictation` with its own budget."""
+    return run_dictation(
+        request, arrived, call, wait_s=STT_ADMISSION_WAIT_S, max_threads=STT_MAX_THREADS, **kwargs
+    )
+
+
+def stt_dictionary(config_store: Any) -> list[DictionaryEntry]:
+    """The voice dictionary dictation uses, parsed tolerantly.
+
+    ``[]`` when no config store is present or the stored value is unusable: a
+    dictionary that predates a rule change must never break dictation.
+    """
+    if config_store is None:
+        return []
+    from turnstone.core.voice_config import parse_dictionary
+
+    return parse_dictionary(config_store.get("audio.voice_dictionary") or "")
+
+
+def stt_prompt(config_store: Any, dictionary: Sequence[DictionaryEntry]) -> str:
+    """The transcription prompt: ``audio.stt_prompt``, plus dictionary terms.
+
+    The terms are appended only when ``audio.stt_dictionary_hint`` is on.  A
+    missing config store keeps the old behaviour (no prompt); with a store, the
+    registry defaults apply, so both voice settings default on.
+    """
+    if config_store is None:
+        return ""
+    prompt = (config_store.get("audio.stt_prompt") or "").strip()
+    if dictionary and config_store.get("audio.stt_dictionary_hint"):
+        from turnstone.core.dictation_text import dictionary_prompt
+
+        prompt = dictionary_prompt(prompt, dictionary)
+    return prompt
+
+
+def correct_stt_transcript(
+    config_store: Any, dictionary: Sequence[DictionaryEntry], text: str
+) -> str:
+    """Apply the dictionary's ``also_hears`` replacements when enabled."""
+    if config_store is None or not dictionary:
+        return text
+    if not config_store.get("audio.stt_dictionary_correct"):
+        return text
+    from turnstone.core.dictation_text import correct_transcript
+
+    return correct_transcript(text, dictionary)
+
+
+class AbortOnExitStreamingResponse(StreamingResponse):
+    """Abort an upstream audio stream even before body iteration begins.
+
+    ``StreamingResponse.__call__`` can be cancelled (client gone) before the body
+    generator ever starts, in which case the generator's own ``finally`` never
+    runs and the backend connection would stay pinned.
+    """
+
+    def __init__(self, *args: Any, abort_ref: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._abort_ref = abort_ref
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._abort_ref.abort()
+
+
+async def speech_to_text_response(
+    request: Request,
+    *,
+    registry: Any | None,
+    authorize: Callable[[Request, str], Awaitable[JSONResponse | None]],
+    run: Callable[..., Awaitable[Any]] = _console_dictation,
+    poll_s: float = 1.0,
+    request_timeout_s: float | None = None,
+) -> JSONResponse:
+    """Serve ``POST /v1/api/workstreams/{ws_id}/speech-to-text`` against *registry*.
+
+    Multipart body with a single ``audio`` field; returns the transcript for the
+    browser to place into the composer and never sends on the user's behalf.
+    A node and the console hold their registries under different ``app.state``
+    names and authorise ``ws_id`` differently (interactive vs coordinator), so
+    both are injected; ``authorize`` returns an error response or ``None``.
+    *run* runs the transcription on the process's dictation threads within its
+    admission budget (:func:`run_dictation`); the node passes its own budget.
+    *request_timeout_s* is the HTTP budget from arrival (the node passes its
+    own; ``None`` is the console's ``STT_REQUEST_TIMEOUT_S``, read at call
+    time): the credential lookup, transcode, admission and the one backend
+    attempt all come out of it.
+    Everything else is one contract so the coordinator mic behaves like a node's.
+    """
+    import time
+
+    from starlette.responses import JSONResponse as _JSONResponse
+
+    from turnstone.core.audio import (
+        AudioBackendError,
+        AudioBusyError,
+        AudioUnavailableError,
+        resolve_role_alias,
+        transcribe,
+    )
+    from turnstone.core.deadline import DeadlineCancelledError, StreamAbortRef
+    from turnstone.core.log import get_logger
+    from turnstone.core.model_backend_auth import BackendAuthUnavailableError
+
+    log = get_logger(__name__)
+    arrived = time.monotonic()
+    ws_id = request.path_params.get("ws_id", "")
+    if not ws_id:
+        return _JSONResponse({"error": "ws_id is required"}, status_code=400)
+    err = await authorize(request, ws_id)
+    if err is not None:
+        return err
+
+    config_store = getattr(request.app.state, "config_store", None)
+    alias = resolve_role_alias(config_store=config_store, registry=registry, role="stt")
+    if not alias:
+        return _JSONResponse({"error": _STT_NOT_CONFIGURED}, status_code=503)
+
+    got = await read_multipart_file_or_400(request, field="audio", max_bytes=STT_UPLOAD_CAP)
+    if isinstance(got, _JSONResponse):
+        return got
+    filename, _claimed_mime, data = got
+    if not data:
+        return _JSONResponse({"error": "Empty audio upload"}, status_code=400)
+
+    dictionary = stt_dictionary(config_store)
+    prompt = stt_prompt(config_store, dictionary)
+    abort_ref = StreamAbortRef()
+    # One budget from arrival: the credential lookup and the call share it.
+    # The console's budget is read now, as its admission wait is.
+    budget = STT_REQUEST_TIMEOUT_S if request_timeout_s is None else request_timeout_s
+    deadline = arrived + budget
+    backend_auth_resolver = audio_backend_auth_resolver(request, deadline=deadline)
+    try:
+        # Blocking SDK round-trip, off the event loop.
+        async with caller_watched(request, abort_ref, poll_s):
+            result = await run(
+                request,
+                arrived,
+                transcribe,
+                registry=registry,
+                alias=alias,
+                data=data,
+                filename=filename or "speech.webm",
+                prompt=prompt,
+                config_store=config_store,
+                backend_auth_resolver=backend_auth_resolver,
+                cancel_ref=abort_ref,
+                deadline=deadline,
+            )
+    except DeadlineCancelledError:
+        # Only the watcher aborts during the call, so the caller has gone.
+        log.debug("speech_to_text.caller_left")
+        return _JSONResponse({"error": "Speech transcription was cancelled"}, status_code=499)
+    except AudioBusyError:
+        return audio_busy("Speech transcription is busy; try again shortly")
+    except BackendAuthUnavailableError:
+        log.warning("speech_to_text.backend_auth_unavailable", exc_info=True)
+        return _JSONResponse({"error": "Model backend authentication unavailable"}, status_code=503)
+    except AudioUnavailableError as exc:
+        return _JSONResponse({"error": str(exc)}, status_code=503)
+    except AudioBackendError as exc:
+        # str(exc) wraps the backend SDK error, which can carry upstream
+        # response detail — log it, but return a static body to the caller.
+        log.warning("speech_to_text.backend_failed", error=str(exc), exc_info=True)
+        return _JSONResponse({"error": "Speech transcription backend failed"}, status_code=502)
+    finally:
+        abort_ref.abort()
+
+    if not result.transcript:
+        # Successful call that detected no speech (silence / non-speech audio)
+        # is not a backend failure — surface it as 422 so the UI can say so
+        # rather than treating a healthy backend as a bad gateway.
+        return _JSONResponse({"error": "No speech detected"}, status_code=422)
+
+    transcript = correct_stt_transcript(config_store, dictionary, result.transcript)
+    return _JSONResponse(
+        {
+            "status": "ok",
+            "transcript": transcript,
+            "model_alias": result.model_alias,
+        }
+    )
+
+
+async def speech_to_text_stream_response(
+    request: Request,
+    *,
+    registry: Any | None,
+    authorize: Callable[[Request, str], Awaitable[JSONResponse | None]],
+    run: Callable[..., Awaitable[Any]] = _console_dictation,
+    poll_s: float = 1.0,
+    request_timeout_s: float | None = None,
+) -> Response:
+    """Serve ``POST .../speech-to-text/stream``: the transcript as plain-text deltas.
+
+    Lower perceived latency than the JSON route.  Resolve/transcode failures
+    surface as 503 / 502 before any bytes are sent; once streaming begins the
+    body is best-effort (a mid-stream backend error just ends the partial
+    stream).  Dictionary terms are hinted in the prompt like the JSON route,
+    but transcript correction is JSON-route only — this route has no final
+    event, only raw deltas.  *registry* / *authorize* as in
+    :func:`speech_to_text_response`.
+    """
+    import asyncio
+    import threading
+    import time
+
+    from starlette.responses import JSONResponse as _JSONResponse
+
+    from turnstone.core.audio import (
+        AudioBackendError,
+        AudioBusyError,
+        AudioUnavailableError,
+        resolve_role_alias,
+        transcribe_stream,
+    )
+    from turnstone.core.deadline import DeadlineCancelledError, StreamAbortRef
+    from turnstone.core.log import get_logger
+    from turnstone.core.model_backend_auth import BackendAuthUnavailableError
+
+    log = get_logger(__name__)
+    arrived = time.monotonic()
+    ws_id = request.path_params.get("ws_id", "")
+    if not ws_id:
+        return _JSONResponse({"error": "ws_id is required"}, status_code=400)
+    err = await authorize(request, ws_id)
+    if err is not None:
+        return err
+
+    config_store = getattr(request.app.state, "config_store", None)
+    alias = resolve_role_alias(config_store=config_store, registry=registry, role="stt")
+    if not alias:
+        return _JSONResponse({"error": _STT_NOT_CONFIGURED}, status_code=503)
+
+    got = await read_multipart_file_or_400(request, field="audio", max_bytes=STT_UPLOAD_CAP)
+    if isinstance(got, _JSONResponse):
+        return got
+    _filename, _claimed_mime, data = got
+    if not data:
+        return _JSONResponse({"error": "Empty audio upload"}, status_code=400)
+
+    # The dictionary hint applies here exactly as on the JSON route.  The
+    # correction does not: this route emits raw content deltas and the browser
+    # appends each one straight into the composer, so there is no final or
+    # complete transcript event to rewrite (and a phrase may span two deltas,
+    # which no per-delta rewrite could match).  Raw deltas are left alone.
+    dictionary = stt_dictionary(config_store)
+    prompt = stt_prompt(config_store, dictionary)
+    abort_ref = StreamAbortRef()
+    # One budget from arrival: the credential lookup and the call share it.
+    # The console's budget is read now, as its admission wait is.
+    budget = STT_REQUEST_TIMEOUT_S if request_timeout_s is None else request_timeout_s
+    deadline = arrived + budget
+    backend_auth_resolver = audio_backend_auth_resolver(request, deadline=deadline)
+
+    # Resolve + transcode + admission + open the stream eagerly (off the event
+    # loop) so the common failures map to a clean status before any bytes are
+    # sent.
+    try:
+        async with caller_watched(request, abort_ref, poll_s):
+            deltas = await run(
+                request,
+                arrived,
+                transcribe_stream,
+                registry=registry,
+                alias=alias,
+                data=data,
+                prompt=prompt,
+                config_store=config_store,
+                backend_auth_resolver=backend_auth_resolver,
+                cancel_ref=abort_ref,
+                deadline=deadline,
+            )
+    except DeadlineCancelledError:
+        # Only the watcher aborts during the call, so the caller has gone.
+        abort_ref.abort()
+        log.debug("speech_to_text_stream.caller_left")
+        return _JSONResponse({"error": "Speech transcription was cancelled"}, status_code=499)
+    except AudioBusyError:
+        abort_ref.abort()
+        return audio_busy("Speech transcription is busy; try again shortly")
+    except BackendAuthUnavailableError:
+        abort_ref.abort()
+        log.warning("speech_to_text_stream.backend_auth_unavailable", exc_info=True)
+        return _JSONResponse({"error": "Model backend authentication unavailable"}, status_code=503)
+    except AudioUnavailableError as exc:
+        abort_ref.abort()
+        return _JSONResponse({"error": str(exc)}, status_code=503)
+    except AudioBackendError:
+        abort_ref.abort()
+        log.warning("speech_to_text_stream.backend_failed", exc_info=True)
+        return _JSONResponse({"error": "Speech transcription backend failed"}, status_code=502)
+    except BaseException:
+        abort_ref.abort()
+        raise
+
+    # Drive the blocking stream from one worker thread that owns (and closes)
+    # the upstream connection, handing deltas to the loop via a queue.  A client
+    # disconnect sets ``stop`` so the thread releases the connection promptly
+    # instead of being pinned mid-``next()`` (which can't be cancelled).
+    async def _body() -> AsyncGenerator[bytes]:
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        stop = threading.Event()
+
+        def _pump() -> None:
+            try:
+                for delta in deltas:
+                    if stop.is_set():
+                        break
+                    loop.call_soon_threadsafe(queue.put_nowait, delta.encode("utf-8"))
+            except Exception:
+                # Mid-stream backend failure: end the partial stream (logged).
+                if not abort_ref.aborted:
+                    log.warning("speech_to_text_stream.mid_stream_failed", exc_info=True)
+            finally:
+                close = getattr(deltas, "close", None)
+                if callable(close):
+                    close()
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        loop.run_in_executor(None, _pump)
+        try:
+            while True:
+                chunk = await queue.get()
+                if chunk is None:
+                    break
+                yield chunk
+        finally:
+            stop.set()
+            abort_ref.abort()
+
+    return AbortOnExitStreamingResponse(
+        _body(),
+        media_type="text/plain; charset=utf-8",
+        abort_ref=abort_ref,
+    )
+
+
 def audit_context(request: Request) -> tuple[str, str]:
     """Extract (user_id, ip_address) from request for audit logging.
 
@@ -667,7 +1700,9 @@ def cors_middleware(origins: list[str]) -> Middleware:
 # policy.  These directories already carry their library version in the URL,
 # so their contents can be cached immutably; every other first-party asset must
 # revalidate because ES-module imports do not inherit the entry module's ?v=.
-_VERSIONED_VENDOR_DIR = r"(?:katex|hljs|hls|mermaid|inter|jetbrains-mono|dejavu-sans)-\d+(?:\.\d+)+"
+_VERSIONED_VENDOR_DIR = (
+    r"(?:katex|hljs|hls|mermaid|inter|jetbrains-mono|dejavu-sans|vad)-\d+(?:\.\d+)+"
+)
 _VERSIONED_VENDOR_PATH_RE = re.compile(rf"^{_VERSIONED_VENDOR_DIR}/")
 
 

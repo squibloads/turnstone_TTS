@@ -71,6 +71,7 @@ from turnstone.core.trajectory import (
     sanitize_client_send_ids,
     turn_to_dict,
 )
+from turnstone.core.voice_config import VOICE_REPORT_STATES
 
 log = get_logger(__name__)
 
@@ -394,6 +395,7 @@ def acquire_memory_index_snapshot_on_connection(
     *,
     ws_id: str,
     principal_id: str,
+    voice: bool = False,
 ) -> dict[str, Any] | None:
     """Capture or load one immutable index under one database snapshot.
 
@@ -403,6 +405,13 @@ def acquire_memory_index_snapshot_on_connection(
     the first-writer insert therefore describe one coherent state. The
     snapshot belongs to the current durable row; transactional hard-delete and
     registration cleanup prevent a later same-ID row from inheriting it.
+
+    ``voice`` tells the capture that a COORDINATOR-kind row belongs to a voice
+    session: the row records kind only, while the persona is an immutable
+    session stamp, so the live session must say.  A voice coordinator captures
+    the same envelope as an interactive session (global + workstream + user,
+    plus the project resolved here from the live ACL) and never the
+    ``coordinator`` namespace.
     """
     from turnstone.core.memory_index import (
         MEMORY_INDEX_FORMAT_VERSION,
@@ -450,7 +459,7 @@ def acquire_memory_index_snapshot_on_connection(
         str(workstream[2] or ""),
         permissions=permissions,
     )
-    if kind == "coordinator":
+    if kind == "coordinator" and not voice:
         scopes = [("coordinator", principal_id)] if principal_id else []
     else:
         scopes = [("global", ""), ("workstream", ws_id)]
@@ -1769,6 +1778,51 @@ PERSONA_FIELD_CAPS: dict[str, int] = {
 }
 PERSONA_ALLOWLIST_MAX_ENTRIES = 512
 PERSONA_ALLOWLIST_MAX_NAME_LEN = 256
+
+
+# Storage-layer bounds for a voice report row.  The body is a finished child's
+# last assistant turn (or its persisted ``last_error``), already capped by
+# ``coordinator_client.WAIT_MESSAGE_MAX_BYTES`` on the capture path; the
+# storage edge rejects anything larger so a future ingress (SDK, scripted
+# backfill) cannot smuggle an unbounded row.  The title is the child's display
+# name, truncated by the capture path to the same bound.
+VOICE_REPORT_TITLE_MAX = 200
+VOICE_REPORT_BODY_MAX_BYTES = 10 * 1024
+
+
+def validate_voice_report_state(state: str) -> None:
+    """Reject a state outside the voice-report lifecycle vocabulary.
+
+    Shared by both backends and both the create and update paths so a typo
+    fails at the write that made it, not later in a list filter that returns
+    nothing.
+    """
+    if state not in VOICE_REPORT_STATES:
+        raise ValueError(f"voice report state must be one of {VOICE_REPORT_STATES}")
+
+
+def validate_voice_report_fields(
+    coord_ws_id: str,
+    child_ws_id: str,
+    title: str,
+    body: str,
+    state: str,
+) -> None:
+    """Validate one voice report's column values before a write.
+
+    Shared by both backends so the required ids and the size bounds cannot
+    drift.  Raises ValueError; never truncates — truncation is the producer's
+    job, and a silent cut here would hide a caller that skipped it.
+    """
+    if not coord_ws_id:
+        raise ValueError("voice report requires coord_ws_id")
+    if not child_ws_id:
+        raise ValueError("voice report requires child_ws_id")
+    validate_voice_report_state(state)
+    if len(title) > VOICE_REPORT_TITLE_MAX:
+        raise ValueError(f"voice report title exceeds {VOICE_REPORT_TITLE_MAX} characters")
+    if len(body.encode("utf-8")) > VOICE_REPORT_BODY_MAX_BYTES:
+        raise ValueError(f"voice report body exceeds {VOICE_REPORT_BODY_MAX_BYTES} UTF-8 bytes")
 
 
 def serialize_persona_fields(fields: dict[str, Any]) -> dict[str, Any]:

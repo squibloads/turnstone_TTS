@@ -11,7 +11,24 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from turnstone.core.voice_config import (
+    DEFAULT_STYLES,
+    VOICE_DOCS_URL,
+    validate_builtin_terms_off,
+    validate_dictionary,
+    validate_disabled_groups,
+    validate_profiles,
+    validate_rewrite_rules,
+    validate_styles,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+SETTINGS_DOCS_URL = "https://github.com/turnstonelabs/turnstone/blob/main/docs/settings.md"
 
 
 @dataclass(frozen=True)
@@ -31,6 +48,10 @@ class SettingDef:
     help: str = ""  # plain-English explanation for non-experts
     reference_url: str = ""  # link to arXiv, docs, or provider reference
     strict_int: bool = False  # reject bool/float/non-canonical strings before int coercion
+    # Write-path check for structured "str" values (JSON lists): returns the
+    # canonical value or raises ValueError.  Skipped on the lenient read path
+    # (``clamp_range``), where the consumer's tolerant parser handles old data.
+    validator: Callable[[str], str] | None = field(default=None, hash=False, compare=False)
 
 
 # Default auto-compaction trigger as a fraction of the context window.  Shared
@@ -186,6 +207,20 @@ def _build_registry() -> dict[str, SettingDef]:
             "session",
             help="Text that tells the model how to behave (e.g. \u2018You are a helpful coding assistant\u2019). "
             "Applied to every conversation before any skills.",
+        ),
+        SettingDef(
+            "session.environment_notes",
+            "str",
+            "",
+            "Deployment facts appended to every agent's system prompt",
+            "session",
+            help="Free text describing the host every agent works against \u2014 for "
+            "example where the host filesystem is mounted in this deployment, or "
+            "which directories are developers' scratch copies rather than the "
+            "deployed code. When set, every new session appends it to the system "
+            "prompt under an Environment heading, and spawned child agents see it "
+            "too. Empty (the default) leaves the prompt unchanged.",
+            reference_url=SETTINGS_DOCS_URL + "#environment-notes",
         ),
         SettingDef(
             "session.retention_days",
@@ -651,7 +686,9 @@ def _build_registry() -> dict[str, SettingDef]:
             "audio-capable backend (e.g. an OpenAI gpt-4o-transcribe alias, or a local vLLM "
             "whisper endpoint). Empty disables the microphone affordance — there is no "
             "audio-capable session fallback, so this must name a transcription model. The "
-            "curated, capability-gated picker lives in Models -> Roles.",
+            "curated, capability-gated picker lives in Models -> Roles. Change it to enable "
+            "dictation or to move transcription to a different backend.",
+            reference_url=VOICE_DOCS_URL + "#speech-to-text-model-role",
         ),
         SettingDef(
             "audio.stt_prompt",
@@ -662,7 +699,142 @@ def _build_registry() -> dict[str, SettingDef]:
             help="Optional text passed to the speech-to-text backend to bias the transcription "
             "— useful for domain vocabulary, names, or acronyms, and required by some models "
             "(e.g. Gemma-style ASR) that take an instruction prompt. Sent as the OpenAI "
-            "transcription `prompt` parameter; leave empty to omit it.",
+            "transcription `prompt` parameter; leave empty to omit it. Set it when a few "
+            "domain terms are consistently misheard; use the dictionary hint for a growing "
+            "word list.",
+            reference_url=VOICE_DOCS_URL + "#transcription-prompt",
+        ),
+        SettingDef(
+            "audio.stt_auto_stop",
+            "bool",
+            False,
+            "Stop dictation automatically when you stop talking",
+            "audio",
+            help="When on, the microphone listens for the end of your speech and stops "
+            "recording by itself, so you click once instead of twice. If the speech "
+            "detector cannot load in your browser, the mic falls back to click-to-stop.",
+            reference_url=VOICE_DOCS_URL + "#auto-stop",
+        ),
+        SettingDef(
+            "audio.stt_silence_ms",
+            "int",
+            900,
+            "Silence (ms) before dictation auto-stops",
+            "audio",
+            min_value=300,
+            max_value=5000,
+            help="How long you must be quiet before auto-stop ends the recording. Raise "
+            "it if dictation cuts you off mid-thought; lower it for snappier turns.",
+            reference_url=VOICE_DOCS_URL + "#auto-stop",
+        ),
+        SettingDef(
+            "audio.stt_vad_threshold",
+            "float",
+            0.5,
+            "Speech probability that counts as talking",
+            "audio",
+            min_value=0.1,
+            max_value=0.9,
+            help="Auto-stop treats audio at or above this speech probability as you "
+            "talking, and audio below this value minus 0.15 as silence. Raise it in a "
+            "noisy room; lower it if quiet speech is missed.",
+            reference_url=VOICE_DOCS_URL + "#auto-stop",
+        ),
+        SettingDef(
+            "audio.stt_frame_capture",
+            "bool",
+            False,
+            "Stream microphone frames to the server (speaker gate groundwork)",
+            "audio",
+            help="When on, a dictation recording also sends raw 32 ms audio frames to "
+            "this server, where they are buffered per recording for the future speaker "
+            "gate. Transcription is unchanged: the compressed clip still goes to the "
+            "speech-to-text model exactly as before. Off by default; the capture "
+            "stops accepting frames at the capture cap and expires shortly after, "
+            "in memory only.",
+            reference_url=VOICE_DOCS_URL + "#frame-capture-speaker-gate-groundwork",
+        ),
+        SettingDef(
+            "audio.stt_segment_gap_ms",
+            "int",
+            250,
+            "Quiet gap (ms) that closes a speaker segment",
+            "audio",
+            min_value=100,
+            max_value=2000,
+            help="How long a pause ends one speaker-checked segment. This is separate "
+            "from the auto-stop silence: it cuts the frame stream into short pieces for "
+            "the future speaker gate, it does not stop the recorder. Raise it if a "
+            "speaker's natural pauses split their sentences; lower it when two voices "
+            "follow each other quickly.",
+            reference_url=VOICE_DOCS_URL + "#segment-gap",
+        ),
+        SettingDef(
+            "audio.stt_frame_capture_max_seconds",
+            "int",
+            300,
+            "Longest frame capture (seconds) buffered per recording",
+            "audio",
+            min_value=10,
+            max_value=3600,
+            help="The hard cap on how much audio frame capture buffers for one "
+            "recording, in seconds (about 32 KB per second on the server). At the cap "
+            "the capture closes and later frames are refused; dictation itself keeps "
+            "recording and transcribing until you stop it.",
+            reference_url=VOICE_DOCS_URL + "#capture-caps",
+        ),
+        SettingDef(
+            "audio.tts_stream",
+            "bool",
+            False,
+            "Read replies aloud while they are still being written",
+            "audio",
+            help="When on, read-aloud starts speaking each sentence as soon as it is "
+            "complete instead of waiting for the whole reply. Off by default until "
+            "the timing is proven on this deployment.",
+            reference_url=VOICE_DOCS_URL + "#streaming-read-aloud",
+        ),
+        SettingDef(
+            "audio.voice_mode_enabled",
+            "bool",
+            True,
+            "Offer hands-free Voice mode in coordinator sessions",
+            "audio",
+            help="When on, coordinator sessions show a Voice mode button: the mic listens, "
+            "your turn is sent when you stop talking, and the reply is read aloud before "
+            "the mic opens again. The mic is closed while a reply plays, so it never "
+            "hears itself. Needs speech-to-text and text-to-speech models configured.",
+            reference_url=VOICE_DOCS_URL + "#voice-mode",
+        ),
+        SettingDef(
+            "audio.voice_idle_mute_seconds",
+            "int",
+            60,
+            "Turn the voice-mode microphone off after this long without speech (seconds)",
+            "audio",
+            min_value=0,
+            max_value=3600,
+            strict_int=True,
+            help="A voice session left open is a live microphone: it would hear the next "
+            "thing said in the room, to a colleague or another model, and send it as an "
+            "instruction. After this many seconds with the mic open and no speech heard, "
+            "voice mode turns its own microphone off. Voice mode stays on and replies still "
+            "play; press the mic to listen again. Time spent waiting for or playing a reply "
+            "does not count. The default is 60 seconds; 0 never turns it off.",
+            reference_url=VOICE_DOCS_URL + "#idle-microphone",
+        ),
+        SettingDef(
+            "audio.voice_announce_reports",
+            "bool",
+            False,
+            "Announce finished agents in an idle voice session",
+            "audio",
+            help="Applies only to voice sessions. When an agent you started finishes and "
+            "nobody is talking to the session, the session speaks up on its own: one "
+            "sentence saying which agent finished and asking whether you want to hear "
+            "it. It plays even with the mic switched off. Off, the report waits and is "
+            "offered the next time you speak.",
+            reference_url=VOICE_DOCS_URL + "#announcing-finished-agents",
         ),
         SettingDef(
             "audio.tts_model_alias",
@@ -673,7 +845,9 @@ def _build_registry() -> dict[str, SettingDef]:
             help="Which registered model alias synthesizes assistant speech. Point it at an "
             "audio-capable backend (e.g. an OpenAI gpt-4o-mini-tts alias, or a local "
             "vLLM-Omni speech endpoint). Empty disables the playback affordance. The curated, "
-            "capability-gated picker lives in Models -> Roles.",
+            "capability-gated picker lives in Models -> Roles. Change it to enable read-aloud "
+            "or to move synthesis to a different backend.",
+            reference_url=VOICE_DOCS_URL + "#text-to-speech-model-role",
         ),
         SettingDef(
             "audio.tts_voice",
@@ -683,7 +857,182 @@ def _build_registry() -> dict[str, SettingDef]:
             "audio",
             help="Voice passed to the TTS backend. OpenAI voices include alloy, echo, fable, "
             "onyx, nova, shimmer; local backends (vLLM-Omni, Kokoro) define their own — set "
-            "this to a voice your configured TTS model backend supports.",
+            "this to a voice your configured TTS model backend supports. The default is "
+            "alloy. Change it when the voice is wrong, unavailable, or another one suits the "
+            "team better.",
+            reference_url=VOICE_DOCS_URL + "#voice-identifier",
+        ),
+        SettingDef(
+            "audio.tts_normalize",
+            "bool",
+            True,
+            "Rewrite symbols, units and versions into speakable words before text-to-speech",
+            "audio",
+            help="Technical replies contain symbols, units and version numbers that speech "
+            "models read badly (~5, 32GB, 1.8.5). When on, a small English rule set rewrites "
+            "them into plain words (about 5, 32 gigabytes, 1 point 8 point 5) before the text "
+            "is sent to the TTS backend. It covers symbols, units, versions, ISO dates and "
+            "year-months, ten-digit phone numbers, file names, seconds versus decades, "
+            "abbreviations (e.g., i.e., etc., vs.) and a few technical terms such as "
+            "PostgreSQL, YAML and JSON. It works the same for every backend; turn it off for "
+            "non-English replies or a model that already handles this itself. It is the "
+            "master switch for the Text cleanup tab: with it off, the rule groups, custom "
+            "rewrite rules, built-in terms, legacy pronunciations and the dictionary are all "
+            "skipped.",
+            reference_url=VOICE_DOCS_URL + "#text-cleanup-master-switch",
+        ),
+        SettingDef(
+            "audio.tts_pronunciations",
+            "str",
+            "",
+            "Custom pronunciations for text-to-speech (one 'word = respelling' per line)",
+            "audio",
+            help="One entry per line as `word = respelling`, for example `SQL = sequel` or "
+            "`nginx = engine ex`. Matching is whole-word and case-insensitive, and applies "
+            "after the built-in rules. Write the respelling as plain words that sound right "
+            "when read aloud: plain respellings work with every TTS model, unlike phoneme or "
+            "SSML syntax. Blank lines and lines starting with # are ignored. At most 200 "
+            "entries are used; keys and respellings may be up to 100 characters. An entry "
+            "overrides a built-in respelling, and a later duplicate line wins. Only used when "
+            "text normalisation is on. Entries in the Dictionary tab apply after these lines, "
+            "so a dictionary entry wins over a line for the same word.",
+            reference_url=VOICE_DOCS_URL + "#legacy-pronunciations",
+        ),
+        SettingDef(
+            "audio.voice_dictionary",
+            "str",
+            "[]",
+            "Voice dictionary: how read-aloud says terms and how dictation writes them",
+            "audio",
+            validator=validate_dictionary,
+            help="A JSON list edited in Admin › Voice › Dictionary. Each entry has a `term`, a "
+            "`kind` (`respelling` or `ipa`), the `respelling` every model can read, an optional "
+            "`ipa` for models that accept IPA, `match_case`, and `also_hears`: phrases a "
+            "transcript may contain that dictation replaces with the term. Read-aloud applies "
+            "it after audio.tts_pronunciations, so an entry here wins. At most 200 entries. "
+            "Edit it when a term is mispronounced in read-aloud or mistranscribed in "
+            "dictation.",
+            reference_url=VOICE_DOCS_URL + "#dictionary",
+        ),
+        SettingDef(
+            "audio.tts_styles",
+            "str",
+            DEFAULT_STYLES,
+            "Speaking styles offered beside the read-aloud button",
+            "audio",
+            validator=validate_styles,
+            help="A JSON list edited in Admin › Voice › Styles. Each style has a `name`, an "
+            "`instruction` sent to TTS models that accept instructions (empty = plain delivery) "
+            "and `in_menu`. Models without instruction support ignore styles. At most 20. "
+            "Edit them when the model accepts instructions and you want a different delivery.",
+            reference_url=VOICE_DOCS_URL + "#styles",
+        ),
+        SettingDef(
+            "audio.tts_style",
+            "str",
+            "",
+            "Default speaking style (a name from audio.tts_styles; empty = no instruction)",
+            "audio",
+            help="The style used when a read-aloud request names none. An unknown name falls "
+            "back to no instruction. Set it when read-aloud requests usually use one "
+            "delivery; leave it empty to let each request choose.",
+            reference_url=VOICE_DOCS_URL + "#default-speaking-style",
+        ),
+        SettingDef(
+            "audio.tts_playback_rate",
+            "float",
+            1.0,
+            "Read-aloud playback speed (0.5-2.0; 1.0 = as the model speaks)",
+            "audio",
+            min_value=0.5,
+            max_value=2.0,
+            help="Applied by the browser to every read-aloud clip, with pitch kept, so it works "
+            "the same for every TTS model. Use it to even out a model that speaks noticeably "
+            "slowly or quickly; it changes playback only, not what the model synthesizes. "
+            "The player reads it when it loads its read-aloud configuration, so a change "
+            "applies after a page reload.",
+            reference_url=VOICE_DOCS_URL + "#playback-speed",
+        ),
+        SettingDef(
+            "audio.stt_dictionary_hint",
+            "bool",
+            True,
+            "Append voice dictionary terms to the transcription prompt",
+            "audio",
+            help="Adds the dictionary's terms after audio.stt_prompt, which biases models that "
+            "read a prompt (Whisper-style) towards spelling them right. Models that ignore the "
+            "prompt are unaffected. Keep it on unless the backend ignores or rejects "
+            "prompts; transcript correction still works with it off.",
+            reference_url=VOICE_DOCS_URL + "#dictionary-hint-for-dictation",
+        ),
+        SettingDef(
+            "audio.stt_dictionary_correct",
+            "bool",
+            True,
+            "Replace dictionary 'also hears' phrases in transcripts with the term",
+            "audio",
+            help="After transcription, each whole-phrase match of an entry's also_hears is "
+            "replaced with its term. Works with every model, since it runs on the transcript. "
+            "Turn it off if an also_hears phrase is ordinary speech you want left alone.",
+            reference_url=VOICE_DOCS_URL + "#transcript-correction",
+        ),
+        SettingDef(
+            "audio.tts_profiles",
+            "str",
+            "{}",
+            "Read-aloud pacing, structure and clip sizes per TTS model",
+            "audio",
+            validator=validate_profiles,
+            help="A JSON object keyed by TTS model alias, edited in Admin › Voice › Settings "
+            "(Pacing, Structure, Clips). Each profile holds only the fields changed from the "
+            "defaults: pauses after headings, paragraphs, table rows, code markers and list "
+            "items; how table cells and headers are read; what replaces code and diagrams; "
+            "and how replies are cut into clips. A model with no profile uses the defaults. "
+            "Switching the TTS model role switches to that model's profile. At most 20 "
+            "profiles are kept.",
+            reference_url=VOICE_DOCS_URL + "#pacing-profiles",
+        ),
+        SettingDef(
+            "audio.tts_rewrite_rules",
+            "str",
+            "[]",
+            "Custom rewrite rules applied to read-aloud text",
+            "audio",
+            validator=validate_rewrite_rules,
+            help="A JSON list edited in Admin › Voice › Text cleanup. Each rule replaces "
+            "`find` with `replace` before the text reaches the TTS model. Plain-text rules "
+            "match whole words and ignore case; rules with `regex` true use Python regular "
+            "expressions (case-sensitive unless they start with (?i); \\1 inserts a group). "
+            "Rules run top to bottom after the built-in cleanup groups and before the "
+            "dictionary. Only used when audio.tts_normalize is on. At most 100. Check a "
+            "rule in the Text cleanup preview before relying on it.",
+            reference_url=VOICE_DOCS_URL + "#custom-rewrite-rules",
+        ),
+        SettingDef(
+            "audio.tts_cleanup_disabled",
+            "str",
+            "[]",
+            "Built-in text cleanup groups that are switched off",
+            "audio",
+            validator=validate_disabled_groups,
+            help="A JSON list of cleanup group ids switched off in Admin › Voice › Text "
+            'cleanup, for example ["versions"] when the TTS model already reads version '
+            "numbers well. Every other group keeps running while audio.tts_normalize is on. "
+            "Use it when a group misfires on your text; the Text cleanup tab lists every id.",
+            reference_url=VOICE_DOCS_URL + "#switching-a-group-off",
+        ),
+        SettingDef(
+            "audio.tts_builtin_terms_off",
+            "str",
+            "[]",
+            "Built-in pronunciations that are switched off",
+            "audio",
+            validator=validate_builtin_terms_off,
+            help="A JSON list of built-in terms (PostgreSQL, systemctl, kubectl, YAML, JSON) "
+            "switched off in Admin › Voice › Dictionary. A dictionary entry for the same "
+            "term overrides a built-in without switching it off. Switch one off when its "
+            "respelling is wrong for your team.",
+            reference_url=VOICE_DOCS_URL + "#built-in-terms",
         ),
         # -- judge ----------------------------------------------------------
         SettingDef(
@@ -1032,6 +1381,93 @@ def _build_registry() -> dict[str, SettingDef]:
             "Use ‘none’ to disable reasoning where the model supports that.",
         ),
         SettingDef(
+            "coordinator.voice_model_alias",
+            "str",
+            "",
+            "Model alias used for voice-persona coordinator sessions",
+            "coordinator",
+            help="Which model alias coordinators created with the voice persona run on. "
+            "When empty, a voice session falls back to the ordinary coordinator chain: "
+            "coordinator.model_alias, then model.default_alias, then the console's "
+            "[model].default. A model chosen for one session in the launcher still wins "
+            "over this role. When this alias names a model that isn't loaded, creating "
+            "the voice session fails instead of using another model.",
+            reference_url=VOICE_DOCS_URL + "#voice-model-role",
+        ),
+        SettingDef(
+            "coordinator.voice_reasoning_effort",
+            "str",
+            "",
+            "Reasoning effort for voice coordinator sessions (empty = use the Coordinator setting)",
+            "coordinator",
+            choices=["", "none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            help="Reasoning effort for coordinators created with the voice persona. When "
+            "empty (the default), a voice session uses coordinator.reasoning_effort and "
+            "then the normal global/model ladder. A value set here applies only to voice "
+            "sessions; text coordinators keep their own setting. Use ‘none’ to disable "
+            "reasoning where the model supports that.",
+            reference_url=VOICE_DOCS_URL + "#voice-reasoning-effort",
+        ),
+        SettingDef(
+            "coordinator.voice_max_agents_per_turn",
+            "int",
+            1,
+            "Agents a voice coordinator may start per user turn",
+            "coordinator",
+            min_value=0,
+            max_value=10,
+            help="Applies only to coordinators created with the voice persona. Each "
+            "spoken turn may start at most this many child agents; a spawn call past "
+            "that is refused with a note telling the model what the turn can still "
+            "start. Spoken asides "
+            "are easy to mistake for requests, so the default is 1. Set 0 to stop voice "
+            "sessions starting agents at all.",
+            reference_url=VOICE_DOCS_URL + "#voice-persona",
+        ),
+        SettingDef(
+            "coordinator.voice_max_requested_agents",
+            "int",
+            4,
+            "Agents a voice coordinator may start when the user names a count",
+            "coordinator",
+            min_value=0,
+            max_value=10,
+            help="Applies only to coordinators created with the voice persona. When the "
+            "user's latest message explicitly names a number of agents and the spawn call "
+            "sets user_requested_count, the turn's budget becomes that named count, capped "
+            "by this setting and never below coordinator.voice_max_agents_per_turn. The "
+            "number must sit directly before 'agent' or 'agents' in the user's message and "
+            "be at least the batch size, so the model cannot widen the cap on its own; a "
+            "claim the message does not support falls back to the normal cap. A "
+            "coordinator.voice_max_agents_per_turn of 0 stays a hard stop. Set this to 0 "
+            "so a named count never widens the turn; spawns within "
+            "coordinator.voice_max_agents_per_turn still run.",
+            reference_url=VOICE_DOCS_URL + "#voice-persona",
+        ),
+        SettingDef(
+            "coordinator.voice_child_model",
+            "str",
+            "deepseek-flash-high",
+            "Model alias for agents a voice coordinator starts",
+            "coordinator",
+            help="Applies only to coordinators created with the voice persona. When the "
+            "coordinator starts an agent without naming a model, the agent uses this "
+            "alias instead of the default model, so it never waits on a model that is "
+            "not loaded. Empty falls back to the normal default model.",
+            reference_url=VOICE_DOCS_URL + "#voice-persona",
+        ),
+        SettingDef(
+            "coordinator.voice_report_chime",
+            "bool",
+            False,
+            "Chime when an agent report is waiting in a voice session",
+            "coordinator",
+            help="Applies only to voice sessions. When an agent finishes and nobody has "
+            "spoken for a while, play a short chime and show a badge instead of "
+            "speaking. The report is still offered on your next turn either way.",
+            reference_url=VOICE_DOCS_URL + "#agent-reports",
+        ),
+        SettingDef(
             "coordinator.session_jwt_ttl_seconds",
             "int",
             300,
@@ -1130,6 +1566,12 @@ def validate_value(key: str, raw_value: Any, *, clamp_range: bool = False) -> An
     # Choices validation
     if defn.choices is not None and typed not in defn.choices:
         raise ValueError(f"{key}: {typed!r} not in {defn.choices}")
+
+    if defn.validator is not None and not clamp_range:
+        try:
+            typed = defn.validator(typed)
+        except ValueError as exc:
+            raise ValueError(f"{key}: {exc}") from None
 
     return typed
 

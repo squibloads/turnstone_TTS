@@ -238,9 +238,18 @@ class TestMemoryScopeLabels:
             {"scope": "workstream", "scope_id": "ws1"},
             {"scope": "global", "scope_id": ""},  # no id → no label
             {"scope": "project", "scope_id": "gone"},  # missing → falls back to the id
+            {"scope": "user", "scope_id": "u-gone"},  # unknown user → falls back to the id
         ]
         labels = [r["scope_label"] for r in _enrich_memory_scope_labels(rows, backend)]
-        assert labels == ["Research", "alice", "alice", "planning chat", "", "gone"]
+        assert labels == [
+            "Research",
+            "alice",
+            "alice",
+            "planning chat",
+            "",
+            "gone",
+            "u-gone",
+        ]
 
 
 class TestProjectResourceQueries:

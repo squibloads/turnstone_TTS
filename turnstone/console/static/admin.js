@@ -87,6 +87,7 @@ const ADMIN_IA = [
       { tab: "models", label: "Models", perm: "admin.models" },
       { tab: "node-metadata", label: "Nodes", perm: null },
       { tab: "settings", label: "Settings", perm: "admin.settings" },
+      { tab: "voice", label: "Voice", perm: "admin.settings" },
       { tab: "tls", label: "TLS", perm: "admin.settings" },
     ],
   },
@@ -206,6 +207,7 @@ function switchAdminTab(tab) {
     "models",
     "node-metadata",
     "settings",
+    "voice",
     "tls",
     "mcp",
     "prompt-policies",
@@ -247,6 +249,7 @@ function switchAdminTab(tab) {
   if (tab === "models") loadAdminModels();
   if (tab === "node-metadata") loadAdminNodeMetadata();
   if (tab === "settings") loadSettings();
+  if (tab === "voice") loadVoiceTab();
   if (tab === "tls") loadTlsCerts();
   if (tab === "mcp") loadAdminMcp();
   if (tab === "prompt-policies") loadPromptPolicies();
@@ -3820,6 +3823,10 @@ function loadSettings() {
       for (let j = 0; j < valuesArr.length; j++) {
         const v = valuesArr[j];
         if (v.key.startsWith("judge.")) continue;
+        // Speech settings (models, voices, styles, the dictionary) live on
+        // Admin › Voice now; the stt/tts aliases among them are pickers in
+        // Models → Roles.
+        if (v.key.startsWith("audio.")) continue;
         if (roleKeys[v.key]) continue;
         const s = schemaMap[v.key] || {};
         merged[v.key] = {
@@ -6524,6 +6531,7 @@ const _MODEL_CAP_KEYS = [
   "supports_pro_mode",
   "supports_transcription",
   "supports_speech_synthesis",
+  "supports_speech_instructions",
   "supports_audio_input",
   "supports_rerank",
 ];
@@ -6539,6 +6547,7 @@ const _MODEL_CAP_DEFAULTS = {
   supports_pro_mode: false,
   supports_transcription: false,
   supports_speech_synthesis: false,
+  supports_speech_instructions: false,
   supports_audio_input: false,
   supports_rerank: false,
 };
@@ -6766,6 +6775,16 @@ const MODEL_ROLES = [
     aliasKey: "coordinator.model_alias",
     effortKey: "coordinator.reasoning_effort",
     fallbackKind: "default",
+  },
+  {
+    // Voice is a coordinator persona, so both blanks inherit the Coordinator
+    // row rather than the system default; the description says which.
+    label: "Voice",
+    description:
+      "Voice-mode coordinator sessions. Empty = use the Coordinator model.",
+    aliasKey: "coordinator.voice_model_alias",
+    effortKey: "coordinator.voice_reasoning_effort",
+    fallbackKind: "inherit",
   },
   {
     label: "Judge",

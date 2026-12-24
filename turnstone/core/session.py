@@ -253,6 +253,7 @@ from turnstone.core.session_worker import WorkerClaim, current_worker_claim
 from turnstone.core.settings_registry import (
     DEFAULT_APPROVAL_TIMEOUT_SECONDS,
     DEFAULT_AUTO_COMPACT_PCT,
+    SETTINGS,
     TOOL_TRUNCATION_MAX_CHARS,
 )
 from turnstone.core.skill_field_validation import SKILL_RUNTIME_CONFIG_FIELDS, read_allowed_tools
@@ -267,7 +268,7 @@ from turnstone.core.storage import (
     WorkstreamLeaseLostError,
 )
 from turnstone.core.storage._protocol import REVOKED_TOOLS_CONFIG_KEY
-from turnstone.core.storage._registry import get_storage
+from turnstone.core.storage._registry import get_storage, is_storage_initialized
 from turnstone.core.storage._utils import (
     COMPACTION_SOURCE,
     COMPACTION_SUMMARY_LABEL,
@@ -293,6 +294,7 @@ from turnstone.core.tools import (
     TASK_AGENT_TOOLS,
     TASK_AUTO_TOOLS,
     TOOLS,
+    VOICE_COORDINATOR_TOOLS,
     apply_cwd_context,
     drop_text_for_absent_tools,
     merge_mcp_tools,
@@ -328,6 +330,7 @@ from turnstone.core.truncation import (
     truncate_edges,
     truncate_text,
 )
+from turnstone.core.voice_config import is_voice_persona
 from turnstone.core.watch import WATCH_REMINDER_OPTIONAL_KEYS
 from turnstone.core.web import (
     LINK_TARGET_CHAR_CAP,
@@ -2094,6 +2097,86 @@ def _is_truthy_flag(value: Any) -> bool:
     return False
 
 
+# An explicit request widens the voice spawn budget only when the user's own
+# words name the count, directly before the noun it governs.  Keeping the
+# vocabulary in one place makes the rule easy to read: a number, at most one
+# adjective, then "agent(s)".  "each" is deliberately not a cue — it appears
+# in phrases whose number belongs to something else ("my four kids, each one
+# wants a snack").
+_VOICE_COUNT_WORDS: dict[str, int] = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+}
+# The largest count the parser reads, in words or digits.  A refusal must not
+# ask the user for a number above it: that reply would name no count at all.
+_VOICE_MAX_NAMED_AGENTS: int = 10
+_VOICE_AGENT_NOUNS: frozenset[str] = frozenset({"agent", "agents"})
+_VOICE_AGENT_COUNT_ADJECTIVES: frozenset[str] = frozenset(
+    {
+        "additional",
+        "concurrent",
+        "dedicated",
+        "different",
+        "distinct",
+        "extra",
+        "individual",
+        "more",
+        "new",
+        "own",
+        "parallel",
+        "separate",
+        "total",
+    }
+)
+
+
+def _voice_explicit_agent_count(message: str) -> int:
+    """Agent count *message* names directly before "agent(s)", or 0.
+
+    ``user_requested_count`` is model-authored, so the flag alone cannot be
+    trusted: the session checks it against the latest genuine user turn.  A
+    bare number is not enough — "back in five minutes" must not license a
+    five-agent fan-out — so the number has to govern the noun it counts:
+    "four agents" or "four separate agents", never a number elsewhere in the
+    sentence.  "each" is not a cue ("my four kids, each one wants a snack" is
+    not a request).  Two different qualifying counts are ambiguous, and an
+    ambiguous request falls back to the normal cap.  Spoken words stop at ten
+    because ``spawn_batch`` cannot start more than ten children in one call.
+
+    Only a run of one or two digits is read as a number.  A longer run cannot
+    name a count up to ten, and ``int()`` raises on a decimal string past the
+    interpreter's digit limit (4300 by default), which a pasted number in the
+    user's own message would reach.
+    """
+    tokens = re.findall(r"[a-z]+|\d+", message.lower())
+    counts: set[int] = set()
+    for idx, token in enumerate(tokens):
+        if token.isdigit():
+            value = int(token) if len(token) <= 2 else 0
+        else:
+            value = _VOICE_COUNT_WORDS.get(token, 0)
+        if not 1 <= value <= _VOICE_MAX_NAMED_AGENTS:
+            continue
+        following = tokens[idx + 1 : idx + 3]
+        if not following:
+            continue
+        if following[0] in _VOICE_AGENT_NOUNS or (
+            following[0] in _VOICE_AGENT_COUNT_ADJECTIVES
+            and len(following) > 1
+            and following[1] in _VOICE_AGENT_NOUNS
+        ):
+            counts.add(value)
+    return counts.pop() if len(counts) == 1 else 0
+
+
 # Cap on the *content portion* (text after ``path:lineno:``) of an
 # emitted search result line. Defends the context budget against
 # pathological lines (minified blobs, base64 data, etc.).
@@ -2380,9 +2463,12 @@ def _format_search_results(
 # Memory scopes accepted by the ``memory`` tool's preparer + executor.
 # Single source of truth — every action validator imports this rather
 # than literal-listing the values, so adding a scope is a one-site
-# change.  ``coordinator`` is COORDINATOR-only and ``project`` needs the
-# workstream attached to an accessible project (see
-# :meth:`ChatSession._validate_scope`); the others are kind-agnostic.
+# change.  ``coordinator`` is COORDINATOR-ONLY for every non-voice
+# coordinator; a voice coordinator uses the interactive envelope and cannot
+# name it at all.  ``project`` needs the workstream attached to an accessible
+# project (see :meth:`ChatSession._validate_scope`); the others are
+# kind-agnostic.  The retired ``voice`` scope is intentionally absent: naming
+# it must read as an unknown scope.
 _VALID_MEMORY_SCOPES: tuple[str, ...] = (
     "global",
     "workstream",
@@ -2535,6 +2621,16 @@ _SKILLS_MIXED_BATCH_ERROR = (
 )
 _TASKS_READ_ACTIONS: frozenset[str] = frozenset({"list"})
 _TASKS_WRITE_ACTIONS: frozenset[str] = frozenset({"add", "update", "remove", "reorder"})
+
+# ``voice_report`` actions.  Both mutate the report's state, so the tool is
+# auto-approved; the body is returned only on ``read``, because ``dismiss``
+# means the user declined to hear it.
+_VOICE_REPORT_ACTIONS: frozenset[str] = frozenset({"read", "dismiss"})
+
+# Cap on the reports one offer note lists.  A voice user hears a one-sentence
+# offer, so a long list is noise; the rest ride the next turn's note as the
+# queue drains.  Matches the idle-children roster's display cap.
+_VOICE_REPORT_NOTE_MAX = 6
 
 # Per-field character budget for the tasks approval preview/header.  The
 # operator rules on the preview, so over-budget fields are cut with
@@ -3164,6 +3260,9 @@ class _GenuineUserTurnPlan:
     content: str
     principal_id: str
     memory_pointer: str
+    # A voice coordinator's waiting agent reports, read while planning so the
+    # commit that offers them does no storage work under the generation lock.
+    voice_reports: tuple[dict[str, Any], ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3269,6 +3368,25 @@ class ChatSession:
         self._governance_lock = threading.Lock()
         # Orders the saves of the revoked set, so the last save is of the latest set.
         self._revocation_save_lock = threading.Lock()
+        # Voice sessions hear spoken asides that can sound like requests, so
+        # their child spawns are budgeted per genuine USER turn.  The count is
+        # reset only where such a turn is admitted
+        # (``_append_genuine_user_turn``) — nudges, wakes and tool results are
+        # not user turns and must not reopen the budget.  Sibling tool calls in
+        # one assistant message execute on a thread pool, so a slot is reserved
+        # before its spawn attempt and released if the child never starts.
+        # The epoch names the turn a slot was reserved in: a spawn can outlive
+        # its turn (a force-cancel abandons the tool thread, which keeps
+        # running), and its late release must not free a slot the next turn
+        # has taken.
+        self._voice_spawns_this_turn: int = 0
+        self._voice_spawn_epoch: int = 0
+        # The agent count the latest genuine user turn names is the only
+        # evidence that can back the model's ``user_requested_count`` hint.
+        # Written by the same admission that reopens the budget, so the count
+        # and its evidence cannot disagree about which turn they belong to.
+        self._voice_named_agent_count: int = 0
+        self._voice_spawn_lock = threading.Lock()
         # The session owns ONE immutable binding snapshot.  Registry-backed
         # construction resolves provider/client/model/config/generation under
         # one lock hold; direct no-registry callers get the same lane shape
@@ -5117,8 +5235,10 @@ class ChatSession:
         construction rather than by remembering a guard:
 
         * coordinator — ``merge_mcp_tools(COORDINATOR_TOOLS, mcp_tools)``;
-          no cwd notes (no cwd-dependent tool in the base, and MCP tools
-          never carry one) and no task-agent lane.
+          a voice-persona coordinator uses ``VOICE_COORDINATOR_TOOLS``
+          instead, whose ``memory`` schema offers only the voice and project
+          scopes; no cwd notes (no cwd-dependent tool in the base, and MCP
+          tools never carry one) and no task-agent lane.
         * interactive — both lanes route through ``_apply_cwd_notes`` so a
           rebuild cannot silently drop the working-dir/workspace notes by
           assigning from the module constants directly.
@@ -5136,7 +5256,15 @@ class ChatSession:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Derive both MCP-merged lanes without publishing either one."""
         if self._kind == WorkstreamKind.COORDINATOR:
-            return merge_mcp_tools(COORDINATOR_TOOLS, mcp_tools), []
+            # The voice persona narrows ONE coordinator tool (memory) and must
+            # win over the coordinator variant; every other coordinator tool is
+            # the same object either way.
+            base = (
+                VOICE_COORDINATOR_TOOLS
+                if is_voice_persona(self._persona_name)
+                else COORDINATOR_TOOLS
+            )
+            return merge_mcp_tools(base, mcp_tools), []
         return (
             self._apply_cwd_notes(merge_mcp_tools(INTERACTIVE_TOOLS, mcp_tools)),
             self._apply_cwd_notes(merge_mcp_tools(TASK_AGENT_TOOLS, mcp_tools)),
@@ -8115,6 +8243,13 @@ class ChatSession:
                     snapshot = acquire_memory_index_snapshot(
                         self._ws_id,
                         principal_id,
+                        # The durable row records kind only; the persona is a
+                        # construction-time stamp, so the capturing session says
+                        # which private namespace a coordinator row binds.
+                        voice=(
+                            self._kind == WorkstreamKind.COORDINATOR
+                            and is_voice_persona(self._persona_name)
+                        ),
                         commit_context=functools.partial(
                             self._memory_index_commit_context,
                             my_generation,
@@ -8254,6 +8389,14 @@ class ChatSession:
                 else memory_access.project_id
             ),
         )
+        # Deployment facts the operator wants every agent to know, e.g. where
+        # the host filesystem is mounted.  ConfigStore rather than the
+        # persisted workstream config: this describes the host, so a spawned
+        # child built by the node factory reads the same text instead of
+        # inheriting a parent's copy.
+        environment_notes = ""
+        if self._config_store is not None:
+            environment_notes = str(self._config_store.get("session.environment_notes") or "")
         composed = compose_system_message(
             client_type=self._client_type,
             context=ctx,
@@ -8265,6 +8408,7 @@ class ChatSession:
             # CONTEXT / TOOLS / POLICIES keep composing, so mandatory
             # prompt policies ride on top of every persona.
             base_override=self._persona_prompt or None,
+            environment_notes=environment_notes,
         )
         dev_parts = [composed]
         # Operator-instruction trust anchor — declared only on the fold path.
@@ -21519,8 +21663,13 @@ class ChatSession:
         return ""
 
     def _coordinator_scope_id(self, access: _MemoryAccess | None = None) -> str:
-        """Return this coordinator actor's private memory namespace."""
-        if self._kind != WorkstreamKind.COORDINATOR:
+        """Return this coordinator actor's private memory namespace.
+
+        A voice coordinator gets the empty key: it must never alias the text
+        coordinator's namespace, and returning ``""`` keeps that true even for
+        a caller that skipped the scope validator.
+        """
+        if self._kind != WorkstreamKind.COORDINATOR or is_voice_persona(self._persona_name):
             return ""
         return (access or self._memory_access()).principal_id
 
@@ -21543,19 +21692,24 @@ class ChatSession:
         access: _MemoryAccess | None = None,
         write: bool = False,
     ) -> dict[str, Any] | None:
-        """Validate one exact scope against kind, actor identity, and live ACL."""
+        """Validate one exact scope against kind, persona, actor identity, and live ACL.
+
+        A voice session is still COORDINATOR kind, but the persona decides the
+        envelope: a voice coordinator uses the interactive scopes and must
+        never reach ``coordinator``, while every other coordinator keeps its
+        private ``coordinator`` namespace plus ``project``.  The sets stay
+        disjoint on purpose — a spoken aside must not inherit, or pollute, the
+        text coordinator's orchestration memory.
+        """
         resolved = access or self._memory_access()
-        allowed = (
-            {"coordinator", "project"}
-            if self._kind == WorkstreamKind.COORDINATOR
-            else {"global", "workstream", "user", "project"}
-        )
+        voice = self._kind == WorkstreamKind.COORDINATOR and is_voice_persona(self._persona_name)
+        if self._kind == WorkstreamKind.COORDINATOR and not voice:
+            allowed = {"coordinator", "project"}
+            guidance = "Use coordinator, project, or omit scope to inherit the active target."
+        else:
+            allowed = {"global", "workstream", "user", "project"}
+            guidance = "Use global, workstream, user, or an accessible attached project."
         if scope not in allowed:
-            guidance = (
-                "Use coordinator, project, or omit scope to inherit the active target."
-                if self._kind == WorkstreamKind.COORDINATOR
-                else "Use global, workstream, user, or an accessible attached project."
-            )
             return self._memory_prepare_error(
                 call_id,
                 f"✗ memory: scope '{scope}' unavailable",
@@ -21586,11 +21740,18 @@ class ChatSession:
         return None
 
     def _inherited_memory_scope(self, access: _MemoryAccess | None = None) -> str:
-        """Return the single target inherited by unscoped save/get/delete."""
+        """Return the single target inherited by unscoped save/get/delete.
+
+        Inheritance is the interactive rule for every session that is not a
+        text coordinator: an attached project pins the operation, otherwise the
+        global namespace.  A voice coordinator deliberately inherits ``global``
+        rather than a private namespace, so a spoken save is filed where an
+        interactive session of the same user will find it.
+        """
         resolved = access or self._memory_access()
         if resolved.attached_project_id:
             return "project"
-        if self._kind == WorkstreamKind.COORDINATOR:
+        if self._kind == WorkstreamKind.COORDINATOR and not is_voice_persona(self._persona_name):
             return "coordinator"
         return "global"
 
@@ -21643,25 +21804,28 @@ class ChatSession:
     def _visible_scopes(self, access: _MemoryAccess | None = None) -> list[tuple[str, str]]:
         """Return the (scope, scope_id) pairs visible to this session.
 
-        Coord sessions see their coord-scope; interactive sessions see global +
-        their workstream + their user (when uid present).  Either kind also sees
-        its attached ``project`` scope when the acting principal currently has
-        read access. Drives the single-query visibility helpers.
+        A text coordinator sees its private coord-scope plus the attached
+        project.  Every other session — interactive, a child, or a voice
+        coordinator — sees global + its workstream + its user (when uid
+        present) + the attached project.  Voice is deliberately in that
+        second group: it can read what an interactive session of the same
+        user reads, and it can never read the coordinator namespace.
+        Drives the single-query visibility helpers.
         """
         resolved = access or self._memory_access()
-        if self._kind == WorkstreamKind.COORDINATOR:
+        if self._kind == WorkstreamKind.COORDINATOR and not is_voice_persona(self._persona_name):
             scope_id = self._coordinator_scope_id(resolved)
             # Fail closed on an empty scope id (unreachable through real hosts,
             # because __init__ refuses anonymous coordinators): no anonymous
             # coordinator namespace exists.
-            coord_scopes: list[tuple[str, str]] = []
+            private_scopes: list[tuple[str, str]] = []
             if scope_id:
-                coord_scopes.append(("coordinator", scope_id))
+                private_scopes.append(("coordinator", scope_id))
             # A coordinator attached to a project also recalls the shared project
-            # bucket (read + write), alongside its isolated coordinator scope.
+            # bucket (read + write), alongside its isolated private scope.
             if resolved.project_id:
-                coord_scopes.append(("project", resolved.project_id))
-            return coord_scopes
+                private_scopes.append(("project", resolved.project_id))
+            return private_scopes
         scopes: list[tuple[str, str]] = [("global", ""), ("workstream", self._ws_id)]
         if resolved.principal_id:
             scopes.append(("user", resolved.principal_id))
@@ -21730,7 +21894,28 @@ class ChatSession:
                 origin_generation=origin_generation,
                 allow_rerank=allow_rerank,
             ),
+            voice_reports=self._plan_voice_reports(),
         )
+
+    def _plan_voice_reports(self) -> tuple[dict[str, Any], ...]:
+        """Read a voice coordinator's waiting reports for the turn being planned.
+
+        The storage half of :meth:`_append_voice_report_note`.  It runs with
+        the other storage-backed planning, before the generation commit: that
+        commit holds the generation lock and may touch only in-memory state,
+        so a slow read there would hold up Stop and close.
+        """
+        if not self._voice_spawn_guard_active():
+            return ()
+        # ``get_storage`` auto-initializes SQLite; a read on a session with no
+        # host storage (CLI/tests) must not create a stray database file.
+        if not is_storage_initialized():
+            return ()
+        try:
+            return tuple(get_storage().list_voice_reports(self._ws_id, ("pending", "offered")))
+        except Exception:
+            log.warning("voice.report_offer_read_failed ws=%s", self._ws_id[:8], exc_info=True)
+            return ()
 
     def _append_genuine_user_turn(
         self,
@@ -21743,6 +21928,13 @@ class ChatSession:
         after_user: Callable[[], None] | None = None,
     ) -> None:
         """Publish a human USER row and its derived turns in ledger order."""
+        # This is the one admission funnel for genuine USER turns (direct
+        # sends and queued flushes alike), so it is also where a voice
+        # coordinator's per-turn spawn budget reopens.  Placing the reset
+        # here, not in ``_plan_genuine_user_turn``, means a plan that loses
+        # generation admission never spends the budget it did not open.
+        self._voice_reset_spawn_budget()
+        self._voice_named_agent_count = _voice_explicit_agent_count(plan.content)
         self._append_user_turn(
             plan.content,
             attachments,
@@ -21760,6 +21952,90 @@ class ChatSession:
                 plan.memory_pointer,
                 deferred_persistence=deferred_persistence,
             )
+        self._append_voice_report_note(plan.voice_reports, deferred_persistence)
+
+    def _append_voice_report_note(
+        self,
+        reports: tuple[dict[str, Any], ...],
+        deferred_persistence: list[Callable[[], None]],
+    ) -> None:
+        """Offer finished agents' reports on a voice session's user turn.
+
+        A voice coordinator has no ``wait_for_workstream`` (its call would
+        park a spoken turn with nothing watching), so a finished child's
+        report waits in storage instead.  This is where it is offered: one
+        short system note after the user turn, listing each waiting report's
+        title and id, telling the model to answer the user FIRST and only
+        then offer them in one sentence, and to call ``voice_report`` only
+        if the user agrees.  The note is a system turn rather than part of
+        the user text so it never reads as something the user said.
+
+        Report ids are listed because they are the only handles the model
+        has: ``voice_report`` validates against this coordinator's rows, and
+        an invented id is refused.  Titles were sanitised at capture, but
+        they are model-authored text entering a trusted system turn, so they
+        are sanitised again here (the belt-and-braces rule every system-turn
+        producer follows).
+
+        Pending reports are marked ``offered`` only AFTER the note's row is
+        stored, so a crash in between re-offers them next turn rather than
+        dropping them unmentioned.  Rows already ``offered`` keep being
+        listed (the user may not have answered yet) but are never re-marked.
+
+        This runs inside the generation commit, so it touches no storage:
+        *reports* were read by :meth:`_plan_voice_reports`, and the mark is
+        queued behind the note's own deferred write.
+        """
+        if not reports:
+            return
+        # Pending first: a report the model just learned about must not be
+        # crowded out by a backlog of offers the user keeps ignoring.
+        pending = [r for r in reports if r.get("state") == "pending"]
+        offered = [r for r in reports if r.get("state") != "pending"]
+        shown = (pending + offered)[:_VOICE_REPORT_NOTE_MAX]
+        lines = ["Finished agent reports are waiting to be offered:"]
+        for row in shown:
+            title = sanitize_name(str(row.get("title") or ""))
+            if not title:
+                title = f"agent {str(row.get('child_ws_id') or '')[:8]}"
+            lines.append(f"  - {title} (report_id {row.get('report_id', '')})")
+        overflow = len(pending) + len(offered) - len(shown)
+        if overflow > 0:
+            lines.append(f"  ...and {overflow} more, offered after these.")
+        lines.append("")
+        lines.append(
+            "Answer the user first. Then offer these reports in one sentence. "
+            'Call voice_report(action="read", report_id=...) only if the user says '
+            'yes; if they are not interested, call voice_report(action="dismiss", '
+            "report_id=...) instead of reading them."
+        )
+        self._append_system_turn(
+            "voice_reports",
+            "\n".join(lines),
+            deferred_persistence=deferred_persistence,
+        )
+        newly_offered = [
+            str(row.get("report_id") or "") for row in shown if row.get("state") == "pending"
+        ]
+        if newly_offered:
+            deferred_persistence.append(lambda: self._mark_voice_reports_offered(newly_offered))
+
+    def _mark_voice_reports_offered(self, report_ids: list[str]) -> None:
+        """Mark the reports a note just offered; a deferred write.
+
+        Best-effort: a failed mark re-offers the same report next turn (a
+        harmless duplicate) instead of failing the user turn.
+        """
+        for report_id in report_ids:
+            try:
+                get_storage().update_voice_report_state(report_id, "offered")
+            except Exception:
+                log.warning(
+                    "voice.report_offer_mark_failed ws=%s report=%s",
+                    self._ws_id[:8],
+                    report_id[:8],
+                    exc_info=True,
+                )
 
     def _memory_index_backpressure(self, access: _MemoryAccess) -> str:
         """Return a post-save soft-cap notice for the writer's live envelope."""
@@ -22351,6 +22627,293 @@ class ChatSession:
         the sanitized value."""
         return " ".join((value or "").split())[:cap]
 
+    def _voice_spawn_guard_active(self) -> bool:
+        """Whether this session is a voice coordinator.
+
+        Voice sessions hear spoken asides that look like requests, so their
+        spawns carry a per-turn budget and a default child model.  Keying off
+        the persona stamp instead of a caller-supplied flag keeps every
+        surface agreeing; the kind check keeps a session that merely happens
+        to carry the stamp from growing orchestration behavior it has no
+        tools for.
+        """
+        return self._kind == WorkstreamKind.COORDINATOR and is_voice_persona(self._persona_name)
+
+    def _voice_max_agents_per_turn(self) -> int:
+        """Live per-turn child cap for a voice coordinator.
+
+        Read through the config store so an operator's change applies to the
+        next spawn.  A store-less session (CLI, tests) uses the registry
+        default.  Coerce defensively: a hand-built store or an old row can
+        bypass the write path's typing, and a negative cap would otherwise
+        make every spawn look allowed.
+        """
+        cs = self._config_store
+        raw = (
+            cs.get("coordinator.voice_max_agents_per_turn")
+            if cs is not None
+            else SETTINGS["coordinator.voice_max_agents_per_turn"].default
+        )
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return int(SETTINGS["coordinator.voice_max_agents_per_turn"].default)
+
+    def _voice_max_requested_agents(self) -> int:
+        """Live ceiling for a turn the user backed with an explicit count.
+
+        Same store-first, coerce-defensively read as the normal per-turn cap:
+        an operator's change applies to the next spawn, and a corrupt row
+        falls back to the registry default rather than opening the budget.
+        """
+        cs = self._config_store
+        raw = (
+            cs.get("coordinator.voice_max_requested_agents")
+            if cs is not None
+            else SETTINGS["coordinator.voice_max_requested_agents"].default
+        )
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return int(SETTINGS["coordinator.voice_max_requested_agents"].default)
+
+    def _voice_requested_count_honoured(self, flag: bool, count: int) -> bool:
+        """Whether the latest user turn backs the model's explicit-request flag.
+
+        The flag is a hint the model writes; the turn has to have named at
+        least *count* agents of its own accord or the normal cap applies.  A
+        mismatch is not an error — a batch that fits the normal cap still
+        runs — and a denied one is told by :meth:`_voice_spawn_refusal` what
+        the turn can still start.
+        """
+        return bool(flag) and self._voice_named_agent_count >= count
+
+    def _voice_spawn_cap(self, *, requested: bool) -> int:
+        """Effective per-turn cap, widened by a backed explicit request.
+
+        ``voice_max_agents_per_turn == 0`` remains the operator's off switch:
+        an explicit request never reopens it.  Otherwise a backed request
+        raises the budget to the count the user actually named, once the
+        operator's ceiling has clipped it, and never below the normal cap:
+        "one agent is enough" buys one agent, not the whole ceiling.
+        """
+        cap = self._voice_max_agents_per_turn()
+        if requested and cap > 0:
+            cap = max(cap, min(self._voice_named_agent_count, self._voice_max_requested_agents()))
+        return cap
+
+    def _voice_spawn_reach(self) -> int:
+        """Most agents one turn can start when the user names a count.
+
+        A named count buys no more than the operator's ceiling, the parser
+        reads no count above :data:`_VOICE_MAX_NAMED_AGENTS`, and the normal
+        cap is the floor.  The refusals use it so that they never ask the user
+        for a number that would be refused again.
+        """
+        cap = self._voice_max_agents_per_turn()
+        if cap <= 0:
+            return 0
+        return max(cap, min(self._voice_max_requested_agents(), _VOICE_MAX_NAMED_AGENTS))
+
+    def _voice_child_model_alias(self) -> str:
+        """Model alias an unnamed child of a voice coordinator gets.
+
+        Empty means "leave the field unset" so the child falls back to the
+        normal default model, matching the setting's documented meaning.  A
+        store-less session (CLI, tests) uses the registry default, the same
+        way the per-turn cap does.
+        """
+        cs = self._config_store
+        value = (
+            cs.get("coordinator.voice_child_model")
+            if cs is not None
+            else SETTINGS["coordinator.voice_child_model"].default
+        )
+        return value.strip() if isinstance(value, str) else ""
+
+    @staticmethod
+    def _voice_spawn_refusal(
+        count: int,
+        *,
+        batch: bool,
+        flagged: bool,
+        base: int,
+        turn_cap: int,
+        reach: int,
+        started: int,
+    ) -> str:
+        """Model-readable refusal for a voice spawn the turn's budget does not cover.
+
+        The refusal is the model's only account of the budget, and it does
+        what the refusal says.  So the text is built from the state the guard
+        decided on, and every number in it is one the guard would honour: what
+        this turn can start (*turn_cap*: the normal cap *base*, or the count
+        the user named once the ceiling has clipped it), what it has
+        *started*, and what a call could still start now.  A refusal that
+        only stated the cap sent the model back to the user for a number they
+        had just said, or for a go-ahead that the same batch would be refused
+        after.
+
+        ``user_requested_count`` is model-authored, so what still starts now
+        can depend on it: the count the user named only widens a call that
+        sets the flag.  Whatever *turn_cap* holds above *base* is therefore
+        room for a flagged call alone, and the refusal says so.
+
+        A count is only ever taken from the user's own words directly before
+        "agents" (:func:`_voice_explicit_agent_count`), and a spoken "yes" or
+        "four" has none.  A refused batch names its number by its size, so it
+        is told what the user has to say for a turn to hold it.  One more
+        agent has no number: the user's go-ahead opens a new turn, and only a
+        call that set the flag is told what a wider turn takes, because the
+        model thought it had one.
+
+        *reach* is the most any turn can start (:meth:`_voice_spawn_reach`).
+        Nothing above it is ever suggested: the user would say the number and
+        the call would be refused again.
+
+        A batch is refused whole.  Starting part of it would split one
+        request into children the user never got to approve as a set.
+        """
+        if base <= 0:
+            if batch:
+                return "Voice mode is set to start no agents; this batch was not started."
+            return "Voice mode is set to start no agents."
+        plain_room = max(0, base - started)
+        room = max(plain_room, turn_cap - started)
+        noun = "agent" if turn_cap == 1 else "agents"
+        head = f"Voice mode can start at most {turn_cap} {noun} this turn"
+        if started > 0:
+            head += f" and has already started {started}"
+        if batch:
+            head += f"; this batch would start {count}, so the whole batch was not started."
+        else:
+            head += "."
+        parts = [head]
+        if room > 0:
+            flag = ", in a call that sets user_requested_count" if room > plain_room else ""
+            parts.append(f"At most {room} can start now{flag}.")
+        elif batch:
+            parts.append("Nothing more can start this turn; ask the user before starting more.")
+        else:
+            parts.append("Ask the user before starting another.")
+        if batch and count > room:
+            want = min(count, reach)
+            if count > reach:
+                parts.append(f"The most one turn can start is {reach}.")
+            if want > turn_cap or (room == 0 and want > base):
+                parts.append(
+                    f"To start {want} in one turn the user has to say the number with "
+                    f'the word agents, for example "{want} agents"; then call '
+                    "spawn_batch once with user_requested_count."
+                )
+        elif not batch and flagged and room == 0:
+            if turn_cap < reach:
+                parts.append(
+                    f"More than {turn_cap} in one turn needs the user to say the "
+                    f'number with the word agents, for example "{turn_cap + 1} agents", '
+                    "and a call that sets user_requested_count."
+                )
+            else:
+                parts.append("Naming a larger number does not raise that.")
+        return " ".join(parts)
+
+    def _voice_spawn_denial_locked(
+        self,
+        count: int,
+        *,
+        batch: bool,
+        requested: bool = False,
+        flagged: bool = False,
+    ) -> str:
+        """Denial text for *count* spawns; caller holds ``_voice_spawn_lock``."""
+        started = self._voice_spawns_this_turn
+        if started + count <= self._voice_spawn_cap(requested=requested):
+            return ""
+        return self._voice_spawn_refusal(
+            count,
+            batch=batch,
+            flagged=flagged,
+            base=self._voice_max_agents_per_turn(),
+            # What the turn holds for a call the user's words back: the count
+            # they named, clipped by the ceiling, or the normal cap.
+            turn_cap=self._voice_spawn_cap(requested=True),
+            reach=self._voice_spawn_reach(),
+            started=started,
+        )
+
+    def _voice_spawn_peek(
+        self,
+        count: int,
+        *,
+        batch: bool = False,
+        requested: bool = False,
+        flagged: bool = False,
+    ) -> str:
+        """Prepare-time check: would *count* spawns exceed the budget now?
+
+        Deliberately non-reserving.  A prepared call may still be denied at
+        approval or cancelled, and a reservation taken here would then be
+        spent on a child that never existed.  The binding check is
+        :meth:`_voice_reserve_spawns` at exec time.
+        """
+        with self._voice_spawn_lock:
+            return self._voice_spawn_denial_locked(
+                count, batch=batch, requested=requested, flagged=flagged
+            )
+
+    def _voice_reserve_spawns(
+        self,
+        count: int,
+        *,
+        batch: bool = False,
+        requested: bool = False,
+        flagged: bool = False,
+    ) -> tuple[str, int]:
+        """Reserve *count* per-turn spawn slots, or return the denial text.
+
+        The reservation happens before the spawn attempt so two sibling tool
+        calls cannot both pass the same check on the parallel executor; the
+        caller releases a slot when its child never starts, so the count ends
+        up reflecting children that actually exist.
+
+        The second value is the budget epoch the slots were taken in, read
+        under the same lock; :meth:`_voice_release_spawns` wants it back.
+        """
+        with self._voice_spawn_lock:
+            denial = self._voice_spawn_denial_locked(
+                count, batch=batch, requested=requested, flagged=flagged
+            )
+            if not denial:
+                self._voice_spawns_this_turn += count
+            return denial, self._voice_spawn_epoch
+
+    def _voice_reset_spawn_budget(self) -> None:
+        """Reopen the per-turn budget at the start of a genuine USER turn."""
+        with self._voice_spawn_lock:
+            self._voice_spawns_this_turn = 0
+            self._voice_spawn_epoch += 1
+
+    def _voice_release_spawns(self, count: int, epoch: int) -> None:
+        """Give back reserved slots whose children never started.
+
+        *epoch* is what the reservation returned.  A release from a turn that
+        is over is dropped: the count it would lower belongs to the turn that
+        reopened the budget.
+        """
+        with self._voice_spawn_lock:
+            if epoch != self._voice_spawn_epoch:
+                return
+            self._voice_spawns_this_turn = max(0, self._voice_spawns_this_turn - count)
+
+    def _voice_spawn_failure(self, call_id: str, func_name: str, denial: str) -> tuple[str, str]:
+        """Exec-time refusal: report it as a tool error and return nothing.
+
+        The caller already failed to reserve, so no slot is held here.
+        """
+        msg = f"Error: {denial}"
+        self._report_tool_result(call_id, func_name, msg, is_error=True)
+        return call_id, msg
+
     def _prepare_spawn_workstream(self, call_id: str, args: dict[str, Any]) -> dict[str, Any]:
         if self._coord_client is None:
             return self._coord_tool_error(
@@ -22362,6 +22925,24 @@ class ChatSession:
         initial_message = (args.get("initial_message") or "").strip()
         model = (args.get("model") or "").strip()
         project = (args.get("project") or "").strip()
+        # A voice coordinator's budget is checked before any other gate runs a
+        # storage lookup: a spawn over the cap must cost the model one clear
+        # refusal, not a persona round trip and an approval card first.
+        requested = False
+        flagged = False
+        if self._voice_spawn_guard_active():
+            # ``user_requested_count`` is only a hint from the model; the
+            # guard checks the latest user turn before widening the budget.
+            flagged = self._coord_bool_arg(args, "user_requested_count")
+            requested = self._voice_requested_count_honoured(flagged, 1)
+            denial = self._voice_spawn_peek(1, requested=requested, flagged=flagged)
+            if denial:
+                return self._coord_tool_error(call_id, "spawn_workstream", denial)
+            if not model:
+                # An unnamed child of a voice coordinator takes the configured
+                # alias so it never waits on a model the fleet hasn't loaded.
+                # An explicit model is the caller's call and is never replaced.
+                model = self._voice_child_model_alias()
         # Flatten whitespace + cap the fields that reach the trusted approval-
         # header chrome (skill/persona/target_node) or the child's stored
         # metadata (name) before they get there — all model-authored and, when
@@ -22411,6 +22992,12 @@ class ChatSession:
             "target_node": target_node,
             "project": project,
             "persona": persona,
+            # Validated at prepare time; exec must not re-read the user turn,
+            # which a queued send could have replaced mid-approval.
+            "user_requested_count": requested,
+            # The raw flag survives for the refusal wording, which distinguishes
+            # "you never asked for a count" from "the count was not backed".
+            "user_requested_count_flagged": flagged,
         }
         if skill:
             item["_batch_policy"] = _batch_policy("skills", "read", _SKILLS_MIXED_BATCH_ERROR)
@@ -22524,6 +23111,20 @@ class ChatSession:
                 msg = f"Error: {denial}"
                 self._report_tool_result(call_id, "spawn_workstream", msg, is_error=True)
                 return call_id, msg
+        # Voice sessions spend one budget slot per started child.  The reserve
+        # (not a peek) is what holds when sibling calls in one assistant
+        # message run concurrently; a slot whose child never starts goes back
+        # below, so a failed spawn does not cost the turn an agent.
+        voice = self._voice_spawn_guard_active()
+        spawn_epoch = 0
+        if voice:
+            denial, spawn_epoch = self._voice_reserve_spawns(
+                1,
+                requested=bool(item.get("user_requested_count")),
+                flagged=bool(item.get("user_requested_count_flagged")),
+            )
+            if denial:
+                return self._voice_spawn_failure(call_id, "spawn_workstream", denial)
         stopped = self._tool_stop_check(item)
         try:
             result = self._coord_client.spawn(
@@ -22539,10 +23140,14 @@ class ChatSession:
                 resend_unless=stopped,
             )
         except Exception as e:
+            if voice:
+                self._voice_release_spawns(1, spawn_epoch)
             msg = f"Error: spawn_workstream failed: {e}"
             self._report_tool_result(call_id, "spawn_workstream", msg, is_error=True)
             return call_id, msg
         if result.get("error"):
+            if voice:
+                self._voice_release_spawns(1, spawn_epoch)
             msg = f"Error: {self._spawn_error(result)}"
             self._report_tool_result(call_id, "spawn_workstream", msg, is_error=True)
             return call_id, msg
@@ -22554,12 +23159,18 @@ class ChatSession:
         # ``_exec_spawn_batch`` (denied row on empty ws_id).
         child_ws_id = str(result.get("ws_id") or "")
         if not child_ws_id:
+            if voice:
+                self._voice_release_spawns(1, spawn_epoch)
             msg = (
                 "Error: spawn's reply carried no ws_id, so whether the child was created "
                 "is unknown; check with list_workstreams before retrying"
             )
             self._report_tool_result(call_id, "spawn_workstream", msg, is_error=True)
             return call_id, msg
+        if voice and result.get("initial_message_status") == "refused_closed":
+            # Closed before it took its first message, so it never started any
+            # work, and the reply tells the model to spawn it again.
+            self._voice_release_spawns(1, spawn_epoch)
         if stopped():
             # Audited as the console's cascade records its own cancels, as spawn_batch does.
             cancelled = self._cancel_child_created_after_stop(child_ws_id)
@@ -22627,6 +23238,10 @@ class ChatSession:
         # exec time rather than failing the whole batch — we want
         # partial-success semantics so a single malformed row doesn't
         # poison the other approved spawns.
+        voice = self._voice_spawn_guard_active()
+        # Resolved once per prepare call, like the persona verdicts below: a
+        # fan-out usually leaves the model unset on every row.
+        voice_child_model = self._voice_child_model_alias() if voice else ""
         normalised: list[dict[str, Any]] = []
         preview_rows: list[str] = []
         # Persona prechecks hit storage; a fan-out batch usually repeats one
@@ -22642,6 +23257,10 @@ class ChatSession:
                 continue
             initial_message = self._coord_str_arg(raw, "initial_message").strip()
             model = self._coord_str_arg(raw, "model").strip()
+            if voice and not model:
+                # Same rule as spawn_workstream: an unnamed child of a voice
+                # coordinator takes the configured alias, an explicit model wins.
+                model = voice_child_model
             # Flatten + cap the fields that reach the per-child preview chrome
             # (skill/persona/target_node) or stored metadata (name) — the same
             # one-pass treatment spawn_workstream applies.
@@ -22709,6 +23328,23 @@ class ChatSession:
             )
             return self._coord_tool_error(call_id, "spawn_batch", first_err or "batch rejected")
 
+        # A voice coordinator's budget is checked as one whole-batch request:
+        # refusing a batch part-way would hand the user a partial fan-out they
+        # never approved.  Only rows that can actually start count — a row
+        # already denied at normalisation is reported as such and never
+        # reaches the spawn call.  ``user_requested_count`` widens the budget
+        # only when the latest user turn names a count at least this large.
+        requested = False
+        flagged = False
+        if voice:
+            flagged = self._coord_bool_arg(args, "user_requested_count")
+            requested = self._voice_requested_count_honoured(flagged, valid_count)
+            denial = self._voice_spawn_peek(
+                valid_count, batch=True, requested=requested, flagged=flagged
+            )
+            if denial:
+                return self._coord_tool_error(call_id, "spawn_batch", denial)
+
         header = f"\u2699 spawn_batch: {len(normalised)} children"
         preview_body = chr(10).join(preview_rows)
         item: dict[str, Any] = {
@@ -22720,6 +23356,10 @@ class ChatSession:
             "approval_label": "spawn_batch",
             "execute": self._exec_spawn_batch,
             "children": normalised,
+            # Validated against the prepare-time user turn; see the matching
+            # note on spawn_workstream's item.
+            "user_requested_count": requested,
+            "user_requested_count_flagged": flagged,
         }
         if any(spec.get("skill") for spec in normalised):
             item["_batch_policy"] = _batch_policy("skills", "read", _SKILLS_MIXED_BATCH_ERROR)
@@ -22729,6 +23369,28 @@ class ChatSession:
         call_id = item["call_id"]
         children: list[dict[str, Any]] = item["children"]
         total = len(children)
+
+        # Voice budget is reserved for the whole batch up front: a batch that
+        # does not fit is refused whole rather than starting a partial set the
+        # user never approved.  Only rows that can start hold a slot; each one
+        # that ends up not starting releases it immediately, so a later call in
+        # this turn sees the true count instead of the reservation.
+        voice = self._voice_spawn_guard_active()
+        planned = sum(1 for spec in children if "_error" not in spec)
+        spawn_epoch = 0
+        if voice:
+            denial, spawn_epoch = self._voice_reserve_spawns(
+                planned,
+                batch=True,
+                requested=bool(item.get("user_requested_count")),
+                flagged=bool(item.get("user_requested_count_flagged")),
+            )
+            if denial:
+                return self._voice_spawn_failure(call_id, "spawn_batch", denial)
+
+        def _child_not_started() -> None:
+            if voice:
+                self._voice_release_spawns(1, spawn_epoch)
 
         # Emit ``batch_started`` so the coordinator sidebar can show a
         # "spawning N children" indicator.  Mirrors wait_for_workstream's
@@ -22860,8 +23522,15 @@ class ChatSession:
             row, reason = outcomes[idx]
             if row is None:
                 denied.append({"idx": idx, "reason": reason})
+                # Released here, after every create has returned, rather than
+                # in _spawn_child: one thread, so the count is never touched
+                # from the batch's worker threads.
+                _child_not_started()
             else:
                 results[str(idx)] = row
+                if row.get("initial_message_status") == "refused_closed":
+                    # Closed before its first message; the row says spawn it again.
+                    _child_not_started()
 
         # ``truncated`` intentionally omitted — the prepare step
         # hard-errors on >10 children rather than silent truncation,
@@ -25147,6 +25816,20 @@ class ChatSession:
         Bad input surfaces at exec time as a normal tool error via the
         ``result.get("error")`` branch below.
         """
+        if self._voice_spawn_guard_active():
+            # Voice never blocks its turn on a child: nothing is listening
+            # to a spoken turn that parks, and the child's result arrives as
+            # a report on the user's next turn instead.  The tool is already
+            # absent from the voice tool list; this refusal covers a replayed
+            # transcript (built by a build that still offered it) and a model
+            # that calls it from memory, so a stray call cannot pin the
+            # worker for up to ten minutes.
+            return self._coord_tool_error(
+                call_id,
+                "wait_for_workstream",
+                "not available in a voice session — a finished agent's report "
+                "is offered on the user's next turn; answer the user now",
+            )
         if self._coord_client is None:
             return self._coord_tool_error(
                 call_id, "wait_for_workstream", "coordinator client unavailable"
@@ -25393,6 +26076,111 @@ class ChatSession:
             enqueue({"type": event_type, **payload})
         except Exception:
             log.debug("wait_event.enqueue_failed type=%s", event_type, exc_info=True)
+
+    def _prepare_voice_report(self, call_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Prepare a ``voice_report`` read or dismiss.
+
+        Reading the body must happen in the turn the user agreed to hear it,
+        so the body comes back as a tool result and the model speaks a
+        short version.  The tool is only ever offered to a voice
+        coordinator; the kind/persona check here is belt-and-braces for a
+        resumed transcript whose tool list was built by an older build, and
+        it keeps a stray call from a text coordinator from reading a voice
+        user's reports.
+
+        No coordinator-client lookup: reports are storage rows in this
+        process, like ``tasks(list)``.
+        """
+        if self._kind != WorkstreamKind.COORDINATOR or not is_voice_persona(self._persona_name):
+            return self._coord_tool_error(
+                call_id, "voice_report", "only available in a voice session"
+            )
+        action = self._coord_str_arg(args, "action").strip().lower()
+        if action not in _VOICE_REPORT_ACTIONS:
+            return self._coord_tool_error(
+                call_id, "voice_report", "action must be one of: read, dismiss"
+            )
+        # Ids are server-minted 32-hex strings; the storage read scopes the
+        # lookup to this coordinator, so a foreign id reads as "no such
+        # report" rather than confirming another session's report exists.
+        report_id = self._coord_str_arg(args, "report_id").strip()
+        if not report_id:
+            return self._coord_tool_error(call_id, "voice_report", "report_id is required")
+        # The header is operator chrome and ``report_id`` is model-authored
+        # (the lookup above only strips); sanitize so a newline or bidi run
+        # cannot forge a header line or reorder the decision the operator
+        # reads.  The lookup keeps the raw string - a hostile id simply
+        # matches nothing.
+        header_id = sanitize_display(report_id)[:32]
+        return {
+            "call_id": call_id,
+            "func_name": "voice_report",
+            "header": f"\u2699 voice_report {action}: {header_id}",
+            "preview": "",
+            "needs_approval": False,
+            "execute": self._exec_voice_report,
+            "action": action,
+            "report_id": report_id,
+        }
+
+    def _exec_voice_report(self, item: dict[str, Any]) -> tuple[str, str]:
+        call_id = item["call_id"]
+        action = item["action"]
+        report_id = item["report_id"]
+        try:
+            storage = get_storage()
+            # One coordinator's list is small (finished children since the
+            # last read/dismiss), so the in-Python id match keeps the storage
+            # surface to one list method and gives the scope check for free.
+            report = next(
+                (
+                    row
+                    for row in storage.list_voice_reports(self._ws_id, None)
+                    if row.get("report_id") == report_id
+                ),
+                None,
+            )
+        except Exception as e:
+            msg = f"Error: voice_report failed: {e}"
+            self._report_tool_result(call_id, "voice_report", msg, is_error=True)
+            return call_id, msg
+        if report is None:
+            msg = (
+                f"Error: no report {report_id!r} in this session. "
+                "Use an id from the waiting-reports note; do not invent one."
+            )
+            self._report_tool_result(call_id, "voice_report", msg, is_error=True)
+            return call_id, msg
+        if action == "read" and report.get("state") == "dismissed":
+            msg = f"Error: report {report_id!r} was dismissed and cannot be read again."
+            self._report_tool_result(call_id, "voice_report", msg, is_error=True)
+            return call_id, msg
+        new_state = "read" if action == "read" else "dismissed"
+        try:
+            updated = storage.update_voice_report_state(report_id, new_state)
+        except Exception as e:
+            msg = f"Error: voice_report failed: {e}"
+            self._report_tool_result(call_id, "voice_report", msg, is_error=True)
+            return call_id, msg
+        if not updated:
+            # Deleted between the list and the update (a hard-deleted child
+            # or an operator sweep); the model can re-read the note.
+            msg = f"Error: report {report_id!r} no longer exists."
+            self._report_tool_result(call_id, "voice_report", msg, is_error=True)
+            return call_id, msg
+        if action == "read":
+            result: dict[str, Any] = {
+                "report_id": report_id,
+                "title": report.get("title", ""),
+                "body": report.get("body", ""),
+                "state": new_state,
+            }
+            summary = f"read report {report_id[:8]} ({len(result['body'])} chars)"
+        else:
+            result = {"report_id": report_id, "state": new_state}
+            summary = f"dismissed report {report_id[:8]}"
+        self._report_tool_result(call_id, "voice_report", summary)
+        return call_id, json.dumps(result, separators=(",", ":"), default=str)
 
     def _prepare_memory(self, call_id: str, args: dict[str, Any]) -> dict[str, Any]:
         """Prepare a memory tool action (save/get/search/delete/list)."""

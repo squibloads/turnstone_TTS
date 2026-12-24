@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import queue
 import threading
 import time
@@ -23,6 +24,7 @@ from starlette.testclient import TestClient
 from tests._helpers import opaque_png, slot_held, wait_until
 from turnstone.core.audio import _TTS_BACKEND_TIMEOUT_S
 from turnstone.core.settings_registry import SETTINGS
+from turnstone.core.voice_config import DEFAULT_PROFILE, profile_json
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -1406,6 +1408,59 @@ class TestTextToSpeech:
         # audio.tts_voice setting supplies the voice when the body omits one.
         create = mock_client.audio.speech.with_streaming_response.create
         assert create.call_args.kwargs["voice"] == "alloy"
+        # No style requested: the backend never sees an instructions field.
+        assert "instructions" not in create.call_args.kwargs
+
+    def test_styles_endpoint_lists_the_configured_styles(self, voice_app_client):
+        client, _ = voice_app_client
+        resp = client.get("/v1/api/tts/styles", headers=_auth("userA"))
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {
+            "styles": [
+                {"name": "Professional", "in_menu": True},
+                {"name": "Social", "in_menu": True},
+                {"name": "Plain", "in_menu": True},
+            ],
+            "default": "",
+            "instructions_supported": False,
+            "playback_rate": 1.0,
+            "profile": profile_json(DEFAULT_PROFILE),
+            "stream": False,
+        }
+
+    def test_style_instruction_reaches_the_backend_when_capable(self, voice_app_client):
+        client, mock_client = voice_app_client
+        store = client.app.state.config_store
+        store._values["audio.tts_styles"] = json.dumps(
+            [{"name": "Warm", "instruction": "Speak warmly.", "in_menu": True}]
+        )
+        store._values["audio.tts_style"] = "Warm"
+        client.app.state.registry.get_config("voice").capabilities[
+            "supports_speech_instructions"
+        ] = True
+        resp = client.post("/v1/api/tts", json={"text": "hello"}, headers=_auth("userA"))
+        assert resp.status_code == 200, resp.text
+        create = mock_client.audio.speech.with_streaming_response.create
+        assert create.call_args.kwargs["instructions"] == "Speak warmly."
+
+    def test_style_instruction_is_dropped_without_capability(self, voice_app_client):
+        client, mock_client = voice_app_client
+        client.app.state.config_store._values["audio.tts_styles"] = json.dumps(
+            [{"name": "Warm", "instruction": "Speak warmly.", "in_menu": True}]
+        )
+        resp = client.post(
+            "/v1/api/tts", json={"text": "hello", "style": "Warm"}, headers=_auth("userA")
+        )
+        assert resp.status_code == 200, resp.text
+        create = mock_client.audio.speech.with_streaming_response.create
+        assert "instructions" not in create.call_args.kwargs
+
+    def test_unknown_style_is_not_an_error(self, voice_app_client):
+        client, _ = voice_app_client
+        resp = client.post(
+            "/v1/api/tts", json={"text": "hello", "style": "No Such Style"}, headers=_auth("userA")
+        )
+        assert resp.status_code == 200, resp.text
 
     def test_empty_text_returns_400(self, voice_app_client):
         client, _ = voice_app_client
@@ -1452,6 +1507,136 @@ class TestTextToSpeech:
         )
         # A failure must give its slot back, or the node refuses for ever.
         assert client.app.state.tts.in_flight == 0
+
+    def test_text_is_normalised_before_synthesis(self, voice_app_client):
+        client, mock_client = voice_app_client
+        resp = client.post(
+            "/v1/api/tts", json={"text": "Needs ~32GB at 120ms"}, headers=_auth("userA")
+        )
+        assert resp.status_code == 200, resp.text
+        create = mock_client.audio.speech.with_streaming_response.create
+        assert create.call_args.kwargs["input"] == "Needs about 32 gigabytes at 120 milliseconds"
+
+    def test_missing_config_store_still_normalises(self, voice_app_client, monkeypatch):
+        # No config store means defaults (normalisation on), not "off".  The alias
+        # lookup needs a store, so stub it to isolate the normalise branch.
+        import turnstone.core.audio as audio_mod
+
+        client, mock_client = voice_app_client
+        client.app.state.config_store = None
+        monkeypatch.setattr(audio_mod, "resolve_role_alias", lambda **_kw: "voice")
+        resp = client.post("/v1/api/tts", json={"text": "Needs ~32GB"}, headers=_auth("userA"))
+        assert resp.status_code == 200, resp.text
+        create = mock_client.audio.speech.with_streaming_response.create
+        assert "about 32 gigabytes" in create.call_args.kwargs["input"]
+
+    def test_normalisation_applies_pronunciations(self, voice_app_client):
+        client, mock_client = voice_app_client
+        store = client.app.state.config_store
+        store._values["audio.tts_pronunciations"] = "# note\nSQL = sequel"
+        resp = client.post("/v1/api/tts", json={"text": "Use SQL"}, headers=_auth("userA"))
+        assert resp.status_code == 200, resp.text
+        create = mock_client.audio.speech.with_streaming_response.create
+        assert create.call_args.kwargs["input"] == "Use sequel"
+
+    def test_normalisation_applies_the_voice_dictionary(self, voice_app_client):
+        client, mock_client = voice_app_client
+        store = client.app.state.config_store
+        store._values["audio.voice_dictionary"] = json.dumps(
+            [{"term": "SQL", "respelling": "sequel"}]
+        )
+        resp = client.post("/v1/api/tts", json={"text": "Use SQL"}, headers=_auth("userA"))
+        assert resp.status_code == 200, resp.text
+        create = mock_client.audio.speech.with_streaming_response.create
+        assert create.call_args.kwargs["input"] == "Use sequel"
+
+    def test_voice_dictionary_beats_pronunciations(self, voice_app_client):
+        client, mock_client = voice_app_client
+        store = client.app.state.config_store
+        store._values["audio.tts_pronunciations"] = "SQL = ess cue ell"
+        store._values["audio.voice_dictionary"] = json.dumps(
+            [{"term": "SQL", "respelling": "sequel"}]
+        )
+        resp = client.post("/v1/api/tts", json={"text": "Use SQL"}, headers=_auth("userA"))
+        assert resp.status_code == 200, resp.text
+        create = mock_client.audio.speech.with_streaming_response.create
+        assert create.call_args.kwargs["input"] == "Use sequel"
+
+    def test_voice_dictionary_honours_match_case(self, voice_app_client):
+        client, mock_client = voice_app_client
+        store = client.app.state.config_store
+        store._values["audio.voice_dictionary"] = json.dumps(
+            [{"term": "BAA", "respelling": "B A A", "match_case": True}]
+        )
+        create = mock_client.audio.speech.with_streaming_response.create
+        resp = client.post(
+            "/v1/api/tts", json={"text": "the sheep said baa"}, headers=_auth("userA")
+        )
+        assert resp.status_code == 200, resp.text
+        assert create.call_args.kwargs["input"] == "the sheep said baa"
+        resp = client.post("/v1/api/tts", json={"text": "BAA is the code"}, headers=_auth("userA"))
+        assert resp.status_code == 200, resp.text
+        assert create.call_args.kwargs["input"] == "B A A is the code"
+
+    def test_bad_voice_dictionary_does_not_break_read_aloud(self, voice_app_client):
+        client, mock_client = voice_app_client
+        store = client.app.state.config_store
+        store._values["audio.voice_dictionary"] = "not json"
+        resp = client.post("/v1/api/tts", json={"text": "Use SQL"}, headers=_auth("userA"))
+        assert resp.status_code == 200, resp.text
+        create = mock_client.audio.speech.with_streaming_response.create
+        assert create.call_args.kwargs["input"] == "Use SQL"
+
+    def test_voice_dictionary_follows_the_normalisation_switch(self, voice_app_client):
+        client, mock_client = voice_app_client
+        store = client.app.state.config_store
+        store._values["audio.tts_normalize"] = False
+        store._values["audio.voice_dictionary"] = json.dumps(
+            [{"term": "SQL", "respelling": "sequel"}]
+        )
+        resp = client.post("/v1/api/tts", json={"text": "Use SQL"}, headers=_auth("userA"))
+        assert resp.status_code == 200, resp.text
+        create = mock_client.audio.speech.with_streaming_response.create
+        assert create.call_args.kwargs["input"] == "Use SQL"
+
+    def test_the_cap_bounds_the_text_after_cleanup(self, voice_app_client):
+        # Cleanup grows text ("32GB" -> "32 gigabytes"), and the cap is what sizes
+        # the backend call and the console's wait, so it must hold for the text
+        # actually synthesized, not only for what the browser sent.
+        from turnstone.server import _TTS_TEXT_CAP
+
+        client, mock_client = voice_app_client
+        text = ("32GB " * (_TTS_TEXT_CAP // 5))[:_TTS_TEXT_CAP]
+        resp = client.post("/v1/api/tts", json={"text": text}, headers=_auth("userA"))
+        assert resp.status_code == 400
+        assert "after speech cleanup" in resp.json()["error"]
+        mock_client.audio.speech.with_streaming_response.create.assert_not_called()
+        assert client.app.state.tts.in_flight == 0
+
+    def test_normalisation_can_be_disabled(self, voice_app_client):
+        client, mock_client = voice_app_client
+        client.app.state.config_store._values["audio.tts_normalize"] = False
+        resp = client.post("/v1/api/tts", json={"text": "Needs ~32GB"}, headers=_auth("userA"))
+        assert resp.status_code == 200, resp.text
+        create = mock_client.audio.speech.with_streaming_response.create
+        assert create.call_args.kwargs["input"] == "Needs ~32GB"
+
+    def test_normalisation_honours_the_cleanup_settings(self, voice_app_client):
+        client, mock_client = voice_app_client
+        store = client.app.state.config_store
+        store._values["audio.tts_cleanup_disabled"] = json.dumps(["units"])
+        store._values["audio.tts_rewrite_rules"] = json.dumps(
+            [{"find": "Postgres", "replace": "postgres", "enabled": True}]
+        )
+        store._values["audio.tts_builtin_terms_off"] = json.dumps(["YAML"])
+        resp = client.post(
+            "/v1/api/tts",
+            json={"text": "user_id Postgres needs ~32GB and YAML"},
+            headers=_auth("userA"),
+        )
+        assert resp.status_code == 200, resp.text
+        create = mock_client.audio.speech.with_streaming_response.create
+        assert create.call_args.kwargs["input"] == "user ID postgres needs about 32GB and YAML"
 
     def test_backend_failure_returns_masked_502(self, voice_app_client):
         client, mock_client = voice_app_client
@@ -1573,7 +1758,7 @@ class TestVoiceStreamLifecycle:
         from starlette.responses import StreamingResponse
 
         from turnstone.core.deadline import StreamAbortRef
-        from turnstone.server import _AbortOnExitStreamingResponse
+        from turnstone.core.web_helpers import AbortOnExitStreamingResponse
 
         handle = MagicMock()
         abort_ref = StreamAbortRef()
@@ -1583,7 +1768,7 @@ class TestVoiceStreamLifecycle:
             raise asyncio.CancelledError
 
         monkeypatch.setattr(StreamingResponse, "__call__", cancel_before_body)
-        response = _AbortOnExitStreamingResponse([], abort_ref=abort_ref)
+        response = AbortOnExitStreamingResponse([], abort_ref=abort_ref)
 
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(response({}, MagicMock(), MagicMock()))
