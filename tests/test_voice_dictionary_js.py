@@ -193,6 +193,25 @@ assert.deepEqual(moved.map((entry) => entry.term), ["b", "A"]);
     )
 
 
+def test_match_case_entries_that_differ_only_in_case_are_both_kept() -> None:
+    """The server stores both, as each matches text the other does not.  The page took
+    them for one entry and dropped the first, and its next save removed it for good."""
+    _run(
+        """
+const got = VD.parseEntries(JSON.stringify([
+  {term: "SQL", respelling: "sequel", match_case: true},
+  {term: "sql", respelling: "S Q L", match_case: true},
+  {term: "SQL", respelling: "ess cue ell", match_case: true},
+  {term: "sql", respelling: "whatever its case"},
+]));
+assert.deepEqual(
+  got.map((entry) => [entry.term, entry.respelling]),
+  [["sql", "S Q L"], ["SQL", "ess cue ell"], ["sql", "whatever its case"]],
+);
+"""
+    )
+
+
 def test_parse_entries_caps_entries_and_also_hears() -> None:
     _run(
         """

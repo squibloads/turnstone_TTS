@@ -62,6 +62,14 @@
     return term.toLowerCase();
   }
 
+  /** What makes two entries the same one, as voice_config's _entry_key has it: the
+   *  term, whatever its case unless the entry matches case, and match_case. */
+  function _entryKey(entry) {
+    return entry.match_case
+      ? entry.term + "\u0000case"
+      : _caseKey(entry.term) + "\u0000fold";
+  }
+
   /** Tolerant read, mirroring parse_dictionary: bad JSON -> [], bad entries
    *  skipped, a later duplicate wins (and takes the later position). */
   function parseEntries(raw) {
@@ -114,7 +122,7 @@
       if (badPhrase) continue;
       if (!respelling && !ipa && !hears.length) continue;
 
-      const key = _caseKey(term) + (matchCase ? "\u0000case" : "\u0000fold");
+      const key = _entryKey({ term: term, match_case: matchCase });
       if (!out.has(key) && out.size >= MAX_ENTRIES) continue;
       out.delete(key);
       out.set(key, {
