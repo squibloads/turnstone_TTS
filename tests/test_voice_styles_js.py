@@ -227,16 +227,27 @@ def test_save_plan_carries_the_whole_list_then_the_default_choice() -> None:
 
 # -- the save wiring: what the editor remembers after a write ----------------
 
-# Stand-ins for the DOM and the settings API, so the shipped _submit,
-# _deleteStyle and _confirmReset can run sliced out of the script's closure.
+# Stand-ins for the DOM and the settings API, so the shipped load and save
+# paths can run sliced out of the script's closure.  `server` is what is stored;
+# a load reads it at once and is answered when the test calls the function that
+# `loads` holds for it.
 _WIRING_STUBS = r"""
 const { parseStyles, serializeStyles, validateDraft, savePlan, deleteUpdate } = VS;
-const STYLES_KEY = "audio.tts_styles", DEFAULT_KEY = "audio.tts_style";
+const STYLES_KEY = "audio.tts_styles", DEFAULT_KEY = "audio.tts_style", SETTINGS_URL = "/settings";
 const log = { puts: [], toasts: [], confirms: [], refuse: false };
+const server = {}, loads = [];
 const _putSetting = (key, value) => {
   log.puts.push(key);
-  return log.refuse ? Promise.reject(new Error("refused")) : Promise.resolve({ value });
+  if (log.refuse) return Promise.reject(new Error("refused"));
+  server[key] = value;
+  return Promise.resolve({ value });
 };
+const authFetch = () => {
+  const settings = Object.keys(server).map((key) => ({ key, value: server[key], source: "storage" }));
+  return new Promise((resolve) => loads.push((ok = true) =>
+    resolve({ ok, json: () => Promise.resolve({ settings }) })));
+};
+const setSafeHtml = () => {};
 const _storedValue = (data, fallback) => (data && typeof data.value === "string" ? data.value : fallback);
 const _canEdit = () => true;
 const _render = () => {}, _refreshSettings = () => {}, _clearError = () => {}, _showError = () => {};
@@ -245,8 +256,8 @@ const showToast = (text) => log.toasts.push(text);
 const _confirm = (root, title) => log.confirms.push(title);
 window.TurnstoneHatch = { setBusy() {}, closeShelf() {} };
 const drain = async () => { for (let i = 0; i < 4; i++) await new Promise(setImmediate); };
-const mkRoot = (styles) => ({ _vs: {
-  styles, defaultName: "", stylesSource: "default", editingIndex: null,
+const mkRoot = (styles) => ({ querySelector: () => null, _vs: {
+  styles, defaultName: "", stylesSource: "default", editingIndex: null, seq: 0, loadedOnce: true,
   els: { shelf: { hasAttribute: () => false }, name: { value: "Calm" }, instruction: { value: "Be calm." },
          inMenu: { checked: true }, default: { checked: false } },
 } });
@@ -258,7 +269,10 @@ def _run_wiring(body: str) -> Any:
     wiring = "".join(
         extract_braced(script, signature)
         for signature in (
+            "  function _save(state, key, value) {",
+            "  function _load(root) {",
             "  function _submit(root) {",
+            "  function _makeDefault(root, index) {",
             "  function _deleteStyle(root, index) {",
             "  function _confirmReset(root) {",
         )
@@ -306,6 +320,108 @@ console.log(JSON.stringify({ puts: log.puts, toasts: log.toasts, confirms: log.c
     ]
     assert out["confirms"] == ["Reset speaking styles", "Reset speaking styles"]
     assert out["sources"] == ["storage", "storage", "default"]
+
+
+def test_a_load_from_before_a_save_does_not_undo_it() -> None:
+    """The tab is loaded again on every show, with the old list still on the page.
+    A save could finish while that load was out, and the load's older list then
+    replaced the saved one.  Every save sends the whole list, so the next one
+    removed the first change from the server too."""
+    out = _run_wiring(
+        """
+const names = () => parseStyles(server[STYLES_KEY]).map((s) => s.name);
+const shown = (root) => root._vs.styles.map((s) => s.name);
+server[STYLES_KEY] = JSON.stringify([{ name: "Plain" }, { name: "Slow" }]);
+server[DEFAULT_KEY] = "";
+const root = mkRoot([]);
+_load(root); loads.pop()(); await drain();
+
+_load(root);                                  // the tab is shown again
+_submit(root); await drain();                 // "Calm" is created and stored
+loads.pop()(); await drain();                 // only now the older list arrives
+const created = { shown: shown(root), stored: names() };
+root._vs.els.name.value = "Brisk";
+_submit(root); await drain();                 // the next save sends the whole list
+const next = names();
+
+_load(root);
+_makeDefault(root, 2); await drain();
+loads.pop()(); await drain();
+const byDefault = root._vs.defaultName;
+
+_load(root);
+_deleteStyle(root, 2); await drain();         // "Calm", the default style: both are saved
+loads.pop()(); await drain();
+const deleted = { shown: shown(root), stored: names(), byDefault: root._vs.defaultName };
+
+server[STYLES_KEY] = JSON.stringify([{ name: "Elsewhere" }]);
+_load(root); loads.pop()(); await drain();    // a load from after the save still counts
+console.log(JSON.stringify({ created, next, byDefault, deleted, reloaded: shown(root) }));
+"""
+    )
+    assert out == {
+        "created": {"shown": ["Plain", "Slow", "Calm"], "stored": ["Plain", "Slow", "Calm"]},
+        "next": ["Plain", "Slow", "Calm", "Brisk"],
+        "byDefault": "Calm",
+        "deleted": {
+            "shown": ["Plain", "Slow", "Brisk"],
+            "stored": ["Plain", "Slow", "Brisk"],
+            "byDefault": "",
+        },
+        "reloaded": ["Elsewhere"],
+    }
+
+
+def test_every_styles_save_goes_through_the_one_that_outdates_running_loads() -> None:
+    body = _JS.read_text(encoding="utf-8")
+    assert body.count("_putSetting(") == 2, "its definition and the call in _save"
+
+
+def test_nothing_can_be_saved_before_the_stored_list_is_on_the_page() -> None:
+    """A save sends the whole list.  With "New style" offered while the list had not
+    loaded, or had failed to, saving one replaced every stored style with it."""
+    script = _JS.read_text(encoding="utf-8")
+    sliced = "".join(
+        extract_braced(script, signature)
+        for signature in (
+            "  function _syncChrome(root) {",
+            "  function _render(root) {",
+            "  function _load(root) {",
+        )
+    )
+    result = run_node_source(
+        """
+const SETTINGS_URL = "/settings", STYLES_KEY = "audio.tts_styles", DEFAULT_KEY = "audio.tts_style";
+let ok = false;
+const authFetch = () => Promise.resolve({ ok, json: () => Promise.resolve({ settings: [] }) });
+const parseStyles = () => [], styleRows = () => [];
+const _canEdit = () => true, setSafeHtml = () => {};
+const drain = async () => { for (let i = 0; i < 4; i++) await new Promise(setImmediate); };
+const toolbar = { hidden: false };
+const root = {
+  classList: { toggle() {} },
+  querySelector: (sel) => (sel === "[data-vs-toolbar-actions]" ? toolbar : {}),
+  _vs: { seq: 0, loadedOnce: false, styles: [], defaultName: "" },
+};
+"""
+        + sliced
+        + """
+(async () => {
+  const hidden = [];
+  _syncChrome(root); hidden.push(toolbar.hidden);          // mounted, nothing loaded yet
+  _load(root); await drain(); hidden.push(toolbar.hidden); // the load failed
+  if (root._vs.loadedOnce) _render(root);                  // what a late permission answer does
+  hidden.push(toolbar.hidden);
+  ok = true;
+  _load(root); await drain(); hidden.push(toolbar.hidden); // loaded
+  ok = false;
+  _load(root); await drain(); hidden.push(toolbar.hidden); // a reload failed: the page still has the list
+  console.log(JSON.stringify(hidden));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [True, True, True, False, False]
 
 
 # -- the contract the Voice page (voice.js) loads ---------------------------
