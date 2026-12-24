@@ -79,7 +79,11 @@ import {
   playingTtsRun,
   watchTtsRuns,
 } from "/shared/tts_player.js";
-import { createMicController } from "/shared/stt_mic.js";
+import {
+  createMicController,
+  otherMicOpen,
+  watchMics,
+} from "/shared/stt_mic.js";
 import { createSpectrumStrip } from "/shared/voice_viz.js";
 import { claimVoiceMode, createVoiceLoop } from "/shared/voice_loop.js";
 import {
@@ -594,9 +598,10 @@ function createCoordinatorPane(root, wsId, opts) {
   // This pane's hold on the page's one Voice mode (see claimVoiceMode), from
   // turning the mode on until it goes off; calling it gives the mode back.
   let voiceRelease = null;
-  // Stops this pane's watch on the page's read-aloud runs (see
-  // _voiceHearOther); held exactly as long as the claim above.
-  let voiceUnwatch = null;
+  // Stop this pane's watch on the page's read-aloud runs and microphones (see
+  // _voiceHearOther and _voiceHearMics); held exactly as long as the claim
+  // above.
+  let voiceUnwatch = [];
   const mic = createMicController({
     composer: composer,
     base: "",
@@ -6058,6 +6063,8 @@ function createCoordinatorPane(root, wsId, opts) {
       "idle-muted": "Mic off after a quiet stretch \u2014 press the mic to listen",
       // The mic is due but another session on the page is reading aloud.
       waiting: "Waiting for another session\u2019s audio\u2026",
+      // The mic is due but someone is dictating in another session.
+      "waiting-mic": "Waiting for another session\u2019s microphone\u2026",
       // Another pane turned the mode on, which turned it off here.
       moved: "Voice mode is now on in another session",
       // The silence detector could not watch a recording (_voiceNoDetector).
@@ -6081,10 +6088,10 @@ function createCoordinatorPane(root, wsId, opts) {
   }
 
   // Whether the loop is holding the mic shut: a reply is on its way or is
-  // being read, or another session on the page is reading aloud.  The mic
-  // button otherwise follows the coordinator's turn alone, and a turn usually
-  // goes idle long before its read-aloud ends, so the button was live while
-  // the reply played and a press recorded it.
+  // being read, or another session on the page is reading aloud or being
+  // dictated into.  The mic button otherwise follows the coordinator's turn
+  // alone, and a turn usually goes idle long before its read-aloud ends, so
+  // the button was live while the reply played and a press recorded it.
   function _voiceMicClosed() {
     if (!voiceModeOn || !voiceLoop) return false;
     const s = voiceLoop.state;
@@ -6108,8 +6115,9 @@ function createCoordinatorPane(root, wsId, opts) {
       startListening: () => {
         // A read-aloud the user started is refused like a running turn: the
         // mode came on under it, and the loop is told of that run next.  So
-        // is audio another session on the page is playing.
-        if (busy || ttsManualRun || _voiceOtherRun()) return false;
+        // is audio another session on the page is playing, and a dictation
+        // running there.
+        if (busy || ttsManualRun || _voiceOtherRun() || otherMicOpen(mic)) return false;
         mic.start();
         return true;
       },
@@ -6176,6 +6184,11 @@ function createCoordinatorPane(root, wsId, opts) {
     voiceBtn.setAttribute("aria-label", "Disable hands-free voice mode");
     if (!voiceLoop) _voiceCreateLoop();
     voiceLoop.enable();
+    // A dictation still recording becomes the mode's first clip.  It began
+    // with the loop off, so the loop is told of it here: should it end with
+    // nothing to send (empty, or dropped for what is playing below), that end
+    // has to reopen the mic like any other.
+    if (mic.isRecording()) voiceLoop.onMicState("recording");
     // A turn already running when the mode comes on is the loop's to wait
     // out.  Without this edge it would sit in `listening`, ignore that reply's
     // speech and open the mic at the idle edge, under the audio.
@@ -6184,10 +6197,11 @@ function createCoordinatorPane(root, wsId, opts) {
     // waits for it as for a press inside the mode; _playReply reports its end.
     if (ttsManualRun) voiceLoop.onManualPlayback(ttsManualRun);
     // Audio another session starts from here on closes the mic, and so does
-    // audio one of them is already playing.
-    voiceUnwatch = watchTtsRuns(_voiceHearOther);
+    // audio one of them is already playing.  A dictation there does the same.
+    voiceUnwatch = [watchTtsRuns(_voiceHearOther), watchMics(_voiceHearMics)];
     const other = _voiceOtherRun();
     if (other) _voiceHearOther(other);
+    _voiceHearMics();
     _voicePaintMute();
     // Shown here, after the mode is live, so a strip never appears for a mode
     // that did not start.  The resume is a best-effort: a refused resume only
@@ -6274,15 +6288,15 @@ function createCoordinatorPane(root, wsId, opts) {
     else _voiceTurnOn();
   }
 
-  // Give the page's Voice mode back, and stop watching the page's audio with
-  // it.  Giving back is a no-op once another pane has taken the mode.
+  // Give the page's Voice mode back, and stop watching the page with it.
+  // Giving back is a no-op once another pane has taken the mode.
   function _voiceGiveBack() {
     const release = voiceRelease;
     voiceRelease = null;
     if (release) release();
     const unwatch = voiceUnwatch;
-    voiceUnwatch = null;
-    if (unwatch) unwatch();
+    voiceUnwatch = [];
+    for (const stop of unwatch) stop();
   }
 
   // The page's record of a run another session's player is playing now, if
@@ -6308,6 +6322,14 @@ function createCoordinatorPane(root, wsId, opts) {
     // and a failure while closing it must not leave the pane waiting.
     playing.over.then(() => voiceLoop.onOtherPlaybackDone(playing.run));
     voiceLoop.onOtherPlayback(playing.run);
+  }
+
+  // A microphone on this page opened or closed.  One in another session means
+  // that someone is dictating there; this pane's open mic would record the
+  // same sentence and send it as a turn, so the loop holds it shut meanwhile.
+  // This pane's own mic is reported as well and changes nothing.
+  function _voiceHearMics() {
+    voiceLoop.onOtherMic(otherMicOpen(mic));
   }
 
   // Another pane turned Voice mode on.  This one stops listening and says

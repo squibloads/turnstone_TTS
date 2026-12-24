@@ -1272,6 +1272,13 @@ it does while a reply is read aloud. A reply of this session's own that is
 still being written or read is not affected: it is waited for as usual, and
 starting to speak it stops the other read-aloud.
 
+Dictating in another session on the page holds this one's microphone too. With
+both open, the sentence you dictate there would be recorded here as well and
+sent as a turn. While you dictate, the status line here reads **Waiting for
+another session's microphone…**, and the microphone opens again as soon as that
+recording ends. What this session was recording at that moment is dropped. A
+sentence you had already finished is still sent: it was spoken to this session.
+
 A clip that is still recording or being transcribed when the microphone
 closes is abandoned, not queued. That covers a typed turn starting, a speaker
 press, and turning the mode off. Its upload is stopped. Words it had already
@@ -1281,7 +1288,9 @@ no longer be told from yours. Replaying a stale clip later would send a turn
 you have moved past. A dictation that was already being transcribed when you
 turned the mode on is not part of this. Closing the microphone does not drop
 it, and it does not start a turn: its words wait in the composer for your next
-sentence. One that was still recording becomes the mode's first clip.
+sentence. One that was still recording becomes the mode's first clip. If
+something is being read aloud at that moment, or someone is dictating in another
+session, it is dropped instead, and the microphone opens when that is over.
 
 A spoken turn sends everything in the composer, not only the words of the
 clip. Text you typed before speaking goes out with the sentence, so you can

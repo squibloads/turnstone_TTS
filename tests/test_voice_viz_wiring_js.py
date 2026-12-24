@@ -75,10 +75,12 @@ function _voiceRefreshShown() {}
 // One Voice mode per page (covered by test_voice_loop_wiring_js) is inert here.
 let voiceRelease = null; let ttsManualRun = null;
 function claimVoiceMode() { return () => {}; }
-let voiceUnwatch = null;
+let voiceUnwatch = [];
 function watchTtsRuns() { return () => {}; }
+function watchMics() { return () => {}; }
 function _voiceOtherRun() { return null; }
 function _voiceHearOther() {}
+function _voiceHearMics() {}
 function _voiceGiveBack() {}
 function _voiceTakenOver() {}
 // The stream run the mode owns; turn-off cancels it.  Stubbed as the pane has it.
@@ -95,7 +97,7 @@ _STATE = """
 const composer = { value: "", el: new El("div"), actionsRowEl: new El("div"), sendBtn: new El("button") };
 let voiceOffer = true, voiceSetup = null, voiceDoneProbe = true;
 let voiceRoles = { stt: true, tts: true };
-const mic = { start() {}, stop() {}, button: new El("button") };
+const mic = { start() {}, stop() {}, isRecording() { return false; }, button: new El("button") };
 function _voiceHooksReady() { return true; }
 function _voiceCreateLoop() { voiceLoop = voiceLoopStub; }
 """

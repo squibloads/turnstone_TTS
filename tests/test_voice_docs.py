@@ -153,6 +153,20 @@ def test_the_voice_mode_setting_is_not_described_as_per_session() -> None:
     assert "When to turn the setting off" in headings
 
 
+def test_the_half_duplex_section_quotes_the_waiting_lines_the_pane_shows() -> None:
+    """The mic waits for another session's audio or microphone, and the status
+    line is the only thing that says which."""
+    pane = _ROOT / "turnstone" / "console" / "static" / "coordinator" / "coordinator.js"
+    source = pane.read_text(encoding="utf-8")
+    section = _doc_text().split("### Half-duplex", 1)[1].split("\n### ", 1)[0]
+    section = " ".join(section.split())
+    for key in (r"\bwaiting", '"waiting-mic"'):
+        match = re.search(key + r':\s*("[^"\n]+")', source)
+        assert match, f"the pane no longer has a status label for {key}"
+        label = json.loads(match.group(1)).replace("\u2019", "'")
+        assert f"**{label}**" in section
+
+
 def test_the_idle_microphone_section_quotes_the_status_lines_the_pane_shows() -> None:
     """An idle mute has its own status line.  The docs quoted the mic switch's
     line instead, so the text a reader was told to look for never appeared.

@@ -197,6 +197,49 @@ export function loadVad() {
   return _vadPromise;
 }
 
+// ---------------------------------------------------------------------------
+//  The open microphones of the page
+// ---------------------------------------------------------------------------
+// Each pane owns its own controller, so nothing in one pane sees that someone
+// is dictating in another.  The pane in hands-free mode needs that: two open
+// microphones record the same sentence, and that pane would send its copy as
+// a turn.  A controller is on the record from the moment its microphone opens
+// until it is told to stop: a recorder takes a moment longer to close, but
+// hears nothing more in it.  watchMics(listener) calls the listener after
+// every change and returns the call that stops the watching; otherMicOpen(mic)
+// is whether any controller but `mic` is on the record, which also tells a
+// pane that starts watching about a dictation already running.
+const _openMics = new Set();
+const _micWatchers = new Set();
+
+export function watchMics(listener) {
+  _micWatchers.add(listener);
+  return () => {
+    _micWatchers.delete(listener);
+  };
+}
+
+export function otherMicOpen(mic) {
+  for (const open of _openMics) {
+    if (open !== mic) return true;
+  }
+  return false;
+}
+
+function _markMic(mic, open) {
+  if (_openMics.has(mic) === open) return;
+  if (open) _openMics.add(mic);
+  else _openMics.delete(mic);
+  for (const listener of [..._micWatchers]) {
+    try {
+      listener();
+    } catch (_e) {
+      // A watcher that cannot take the news (a pane torn down mid-way) must
+      // not cost this pane its recording or the other watchers their call.
+    }
+  }
+}
+
 // opts:
 //   composer   the pane's Composer; the button joins composer.actionsRowEl
 //              (before the send button) and transcripts land in composer.inputEl.
@@ -395,6 +438,8 @@ export function createMicController(opts) {
     if (stream) {
       stream.getTracks().forEach((t) => t.stop());
       stream = null;
+      // For a recording that ended by itself; stop() has reported any other.
+      _markMic(controller, false);
       // Only a real release is announced, so a repeated teardown is silent.
       if (typeof opts.onStream === "function") opts.onStream(null);
     }
@@ -603,6 +648,7 @@ export function createMicController(opts) {
       } catch (e) {
         /* already stopped */
       }
+      _markMic(controller, false);
       return;
     }
     teardownStream();
@@ -782,6 +828,7 @@ export function createMicController(opts) {
         }
         pending = null;
         stream = s;
+        _markMic(controller, true);
         // The live stream is handed out once it is adopted, after the abort
         // latch, so a listener never sees a stream the controller discards.
         if (typeof opts.onStream === "function") opts.onStream(s);
@@ -872,7 +919,7 @@ export function createMicController(opts) {
     );
   }
 
-  return {
+  const controller = {
     button: btn,
     toggle,
     start,
@@ -915,4 +962,5 @@ export function createMicController(opts) {
       if (btn && btn.parentNode) btn.parentNode.removeChild(btn);
     },
   };
+  return controller;
 }

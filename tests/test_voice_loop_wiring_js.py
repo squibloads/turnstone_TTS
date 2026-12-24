@@ -71,6 +71,7 @@ _COORD_FNS = "\n".join(
         "  function _voiceTakenOver() {",
         "  function _voiceOtherRun() {",
         "  function _voiceHearOther(playing) {",
+        "  function _voiceHearMics() {",
         "  function _voiceMicClosed() {",
         "  function _voiceRefresh() {",
         "  function _voiceSetup() {",
@@ -188,7 +189,8 @@ _FAKES = """
 function createMicController(opts) {
   return {
     button: new El("button"), opts,
-    started: 0, stopped: 0, cancelled: 0, synced: [],
+    started: 0, stopped: 0, cancelled: 0, synced: [], recording: false,
+    isRecording() { return this.recording; },
     start() { this.started++; },
     stop(discard) { this.stopped++; this.lastDiscard = discard; },
     isDenied() { return !!this.denied; },
@@ -267,6 +269,17 @@ function otherPlays(player) {
   });
   for (const w of [...pageRuns.watchers]) w(entry);
   return run;
+}
+// stt_mic.js's page-level calls: whether a microphone other than the pane's
+// own is open, and the panes told of every change.  pageMic() is one opening
+// or closing; OTHER_MIC is another session's.
+const pageMics = { watchers: new Set(), open: new Set() };
+const OTHER_MIC = {};
+function watchMics(fn) { pageMics.watchers.add(fn); return () => pageMics.watchers.delete(fn); }
+function otherMicOpen(own) { return [...pageMics.open].some((m) => m !== own); }
+function pageMic(which, on) {
+  if (on) pageMics.open.add(which); else pageMics.open.delete(which);
+  for (const w of [...pageMics.watchers]) w();
 }
 const sync = { destroy() {} }, rootListeners = { abort() {} };
 function stopTurnActivity() {}
@@ -2708,22 +2721,29 @@ console.log(JSON.stringify({ told, held: voiceLoop.held, started: mic.started - 
 def test_only_the_pane_in_voice_mode_watches_the_page() -> None:
     out = _run(
         """
-const off = pageRuns.watchers.size;
+const watching = () => [pageRuns.watchers.size, pageMics.watchers.size];
+const off = watching();
 """
         + _VOICE_ON
         + """
-const on = pageRuns.watchers.size;
+const on = watching();
 _voiceTurnOff();
-const offAgain = pageRuns.watchers.size;
+const offAgain = watching();
 voiceBtn.click();
 claimVoiceMode(() => {});                       // another pane takes the mode
-const taken = pageRuns.watchers.size;
+const taken = watching();
 voiceBtn.click();
 destroy();
-console.log(JSON.stringify({ off, on, offAgain, taken, destroyed: pageRuns.watchers.size }));
+console.log(JSON.stringify({ off, on, offAgain, taken, destroyed: watching() }));
 """
     )
-    assert out == {"off": 0, "on": 1, "offAgain": 0, "taken": 0, "destroyed": 0}
+    assert out == {
+        "off": [0, 0],
+        "on": [1, 1],
+        "offAgain": [0, 0],
+        "taken": [0, 0],
+        "destroyed": [0, 0],
+    }
 
 
 def test_a_late_end_from_the_other_session_does_not_reach_a_pane_out_of_the_mode() -> None:
@@ -2738,3 +2758,138 @@ console.log(JSON.stringify({ state: voiceLoop.state, mode: voiceModeOn, started:
 """
     )
     assert out == {"state": "off", "mode": False, "started": 1}
+
+
+_WAITING_MIC = "Waiting for another session\u2019s microphone\u2026"
+
+# A pane whose Voice button is offered but off.
+_VOICE_OFFERED = """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+""" + _settle()
+
+
+def test_dictating_in_another_session_closes_this_panes_mic_until_it_ends() -> None:
+    """A pane keeps running behind the one in front.  A sentence dictated in
+    another session was recorded here as well, and sent as a turn."""
+    out = _run(
+        _VOICE_ON
+        + _HELD
+        + """
+const before = { started: mic.started, stopped: mic.stopped };
+pageMic(OTHER_MIC, true);
+const during = { ...held(), stopped: mic.stopped - before.stopped, started: mic.started - before.started };
+pageMic(OTHER_MIC, false);
+console.log(JSON.stringify({ during, after: held(), started: mic.started - before.started }));
+"""
+    )
+    # The mic button is closed with it, as for another session's audio.
+    assert out["during"] == {
+        "state": "listening",
+        "held": True,
+        "closed": True,
+        "status": _WAITING_MIC,
+        "stopped": 1,
+        "started": 0,
+    }
+    assert out["after"] == {
+        "state": "listening",
+        "held": False,
+        "closed": False,
+        "status": "Listening\u2026",
+    }
+    assert out["started"] == 1
+
+
+def test_a_sentence_already_being_transcribed_outlives_a_dictation_elsewhere() -> None:
+    """Its recording had ended before the other microphone opened, so it is a
+    finished sentence spoken to this session."""
+    out = _run(
+        _VOICE_ON
+        + """
+mic.opts.onState("recording");
+mic.opts.onState("transcribing");
+pageMic(OTHER_MIC, true);
+const cancelled = mic.cancelled;
+composer.value = "what is new";
+mic.opts.onTranscript("what is new");
+console.log(JSON.stringify({ cancelled, sent, state: voiceLoop.state }));
+"""
+    )
+    assert out == {"cancelled": 0, "sent": ["what is new"], "state": "thinking"}
+
+
+def test_voice_turned_on_while_another_session_is_dictated_into_waits_for_it() -> None:
+    """That microphone was open before this pane was watching."""
+    out = _run(
+        _VOICE_OFFERED
+        + """
+pageMic(OTHER_MIC, true);
+voiceBtn.click();
+const mid = { held: voiceLoop.held, started: mic.started, stopped: mic.stopped };
+pageMic(OTHER_MIC, false);
+console.log(JSON.stringify({ mid, after: { held: voiceLoop.held, started: mic.started } }));
+"""
+    )
+    # Never opened beside the other one, so there was nothing to close either.
+    assert out["mid"] == {"held": True, "started": 0, "stopped": 0}
+    assert out["after"] == {"held": False, "started": 1}
+
+
+def test_the_panes_own_microphone_does_not_hold_it_shut() -> None:
+    """The page's record has this pane's mic on it too, from its first clip."""
+    out = _run(
+        _VOICE_ON
+        + """
+const before = { started: mic.started, stopped: mic.stopped };
+pageMic(mic, true);
+const own = { held: voiceLoop.held, stopped: mic.stopped - before.stopped };
+pageMic(OTHER_MIC, true);
+pageMic(mic, false);                            // closed for the other one
+const both = voiceLoop.held;
+pageMic(OTHER_MIC, false);
+console.log(JSON.stringify({ own, both, held: voiceLoop.held, started: mic.started - before.started }));
+"""
+    )
+    assert out["own"] == {"held": False, "stopped": 0}
+    assert out["both"] is True
+    assert out["held"] is False and out["started"] == 1
+
+
+def test_a_dictation_dropped_as_voice_comes_on_under_other_audio_gets_its_mic_back() -> None:
+    """Voice pressed while dictating here, with another session's reply being
+    read.  That reply ends with the press, and the dictation is dropped for it.
+    The recorder was still closing when the mic was due, so the start was
+    refused, and its end passed for nothing of the loop's: the status read
+    Listening with the mic shut."""
+    out = _run(
+        _VOICE_OFFERED
+        + """
+const other = otherPlays();
+mic.recording = true;                           // begun with the mic button
+voiceBtn.click();
+const dropped = mic.synced[mic.synced.length - 1];   // busy: the real mic discards the clip
+other.resolve({ reason: "cancelled", heard: [] });
+await tick();
+const asked = mic.started;                      // refused: the recorder is still closing
+mic.recording = false;
+mic.opts.onState("idle");                       // now it has closed
+console.log(JSON.stringify({ dropped, asked, started: mic.started, status: voiceStatusEl.textContent }));
+"""
+    )
+    assert out == {"dropped": True, "asked": 1, "started": 2, "status": "Listening\u2026"}
+
+
+def test_a_dictation_that_becomes_the_first_clip_and_ends_empty_reopens_the_mic() -> None:
+    out = _run(
+        _VOICE_OFFERED
+        + """
+mic.recording = true;                           // begun with the mic button
+voiceBtn.click();
+const before = mic.started;
+mic.recording = false;
+mic.opts.onState("idle");                       // it ended with nothing to upload
+console.log(JSON.stringify({ started: mic.started - before, state: voiceLoop.state }));
+"""
+    )
+    assert out == {"started": 1, "state": "listening"}
