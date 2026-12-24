@@ -1057,7 +1057,9 @@ no longer be told from yours. Replaying a stale clip later would send a turn
 you have moved past. A dictation that was already being transcribed when you
 turned the mode on is not part of this. Closing the microphone does not drop
 it, and it does not start a turn: its words wait in the composer for your next
-sentence. One that was still recording becomes the mode's first clip.
+sentence. One that was still recording becomes the mode's first clip. If
+something is being read aloud at that moment, or someone is dictating in another
+session, it is dropped instead, and the microphone opens when that is over.
 
 A spoken turn sends everything in the composer, not only the words of the
 clip. Text you typed before speaking goes out with the sentence, so you can

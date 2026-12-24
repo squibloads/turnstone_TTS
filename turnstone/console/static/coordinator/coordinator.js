@@ -6073,6 +6073,11 @@ function createCoordinatorPane(root, wsId, opts) {
     voiceBtn.setAttribute("aria-label", "Disable hands-free voice mode");
     if (!voiceLoop) _voiceCreateLoop();
     voiceLoop.enable();
+    // A dictation still recording becomes the mode's first clip.  It began
+    // with the loop off, so the loop is told of it here: should it end with
+    // nothing to send (empty, or dropped for what is playing below), that end
+    // has to reopen the mic like any other.
+    if (mic.isRecording()) voiceLoop.onMicState("recording");
     // A turn already running when the mode comes on is the loop's to wait
     // out.  Without this edge it would sit in `listening`, ignore that reply's
     // speech and open the mic at the idle edge, under the audio.

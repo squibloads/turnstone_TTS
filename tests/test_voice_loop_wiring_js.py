@@ -1965,3 +1965,42 @@ console.log(JSON.stringify({ own, both, held: voiceLoop.held, started: mic.start
     assert out["own"] == {"held": False, "stopped": 0}
     assert out["both"] is True
     assert out["held"] is False and out["started"] == 1
+
+
+def test_a_dictation_dropped_as_voice_comes_on_under_other_audio_gets_its_mic_back() -> None:
+    """Voice pressed while dictating here, with another session's reply being
+    read.  That reply ends with the press, and the dictation is dropped for it.
+    The recorder was still closing when the mic was due, so the start was
+    refused, and its end passed for nothing of the loop's: the status read
+    Listening with the mic shut."""
+    out = _run(
+        _VOICE_OFFERED
+        + """
+const other = otherPlays();
+mic.recording = true;                           // begun with the mic button
+voiceBtn.click();
+const dropped = mic.synced[mic.synced.length - 1];   // busy: the real mic discards the clip
+other.resolve({ reason: "cancelled", heard: [] });
+await tick();
+const asked = mic.started;                      // refused: the recorder is still closing
+mic.recording = false;
+mic.opts.onState("idle");                       // now it has closed
+console.log(JSON.stringify({ dropped, asked, started: mic.started, status: voiceStatusEl.textContent }));
+"""
+    )
+    assert out == {"dropped": True, "asked": 1, "started": 2, "status": "Listening\u2026"}
+
+
+def test_a_dictation_that_becomes_the_first_clip_and_ends_empty_reopens_the_mic() -> None:
+    out = _run(
+        _VOICE_OFFERED
+        + """
+mic.recording = true;                           // begun with the mic button
+voiceBtn.click();
+const before = mic.started;
+mic.recording = false;
+mic.opts.onState("idle");                       // it ended with nothing to upload
+console.log(JSON.stringify({ started: mic.started - before, state: voiceLoop.state }));
+"""
+    )
+    assert out == {"started": 1, "state": "listening"}
