@@ -443,12 +443,23 @@ function _saveVoiceSettingFromInput(key) {
 // was, so the box goes back with it instead of showing a state the server does
 // not have.  When the outcome is unknown the write may have landed, so the box
 // is not flipped back on a guess: it takes the value the server holds.
+//
+// The box is off until that is settled.  A second flip before then would put
+// two saves in flight, or the reads behind them, and nothing orders those: the
+// older one could land last.  After a confirmed save it stays off, because the
+// reload draws a new box and would paint over a flip made on this one.
 function _saveVoiceToggle(box) {
   const key = box.getAttribute("data-setting-key");
-  return saveVoiceSetting(key, box.checked).then(function (saved) {
-    if (saved === false) box.checked = !box.checked;
-    else if (saved === null) return _syncVoiceToggle(box, key);
-  });
+  box.disabled = true;
+  return saveVoiceSetting(key, box.checked)
+    .then(function (saved) {
+      if (saved === false) box.checked = !box.checked;
+      else if (saved === null) return _syncVoiceToggle(box, key);
+      return saved;
+    })
+    .then(function (saved) {
+      if (saved !== true) box.disabled = false;
+    });
 }
 
 // Set one toggle from its stored value.  Only the box is touched: the commonest
