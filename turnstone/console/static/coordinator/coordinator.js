@@ -6069,6 +6069,9 @@ function createCoordinatorPane(root, wsId, opts) {
         mic.stop(true);
         if (own && typeof mic.cancelUpload === "function") mic.cancelUpload();
       },
+      // Someone starts to dictate in another session: a sentence already
+      // spoken here is sent, although its pause has not run out.
+      finishListening: () => mic.finish(),
       // stt_mic already inserted the transcript into the composer, so send
       // what is there; `text` is the fallback for a mic that does not.
       send: (text) => _sendVoiceText(text),

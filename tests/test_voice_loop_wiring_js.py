@@ -184,9 +184,11 @@ _FAKES = """
 function createMicController(opts) {
   return {
     button: new El("button"), opts,
-    started: 0, stopped: 0, cancelled: 0, synced: [], recording: false,
+    started: 0, stopped: 0, cancelled: 0, finished: 0, synced: [], recording: false, heard: false,
     isRecording() { return this.recording; },
     start() { this.started++; },
+    // The real controller hands the clip over only if speech was heard in it.
+    finish() { this.finished++; return this.heard; },
     stop(discard) { this.stopped++; this.lastDiscard = discard; },
     isDenied() { return !!this.denied; },
     cancelUpload() { this.cancelled++; return true; },
@@ -2293,6 +2295,31 @@ console.log(JSON.stringify({ during, after: held(), started: mic.started - befor
         "status": "Listening\u2026",
     }
     assert out["started"] == 1
+
+
+def test_a_sentence_just_spoken_is_sent_when_a_dictation_starts_elsewhere() -> None:
+    """The recorder takes a moment to close.  Until the mic reports the clip the pane
+    leaves it alone: with the mic held shut, bringing its button in line gives up
+    whatever it is recording."""
+    out = _run(
+        _VOICE_ON
+        + """
+mic.heard = true;
+const before = [mic.stopped, mic.synced.length];
+pageMic(OTHER_MIC, true);
+const closing = [mic.finished, mic.stopped - before[0], mic.synced.length - before[1]];
+mic.opts.onState("transcribing");
+const { cancelled } = mic, status = voiceStatusEl.textContent;
+composer.value = "what is new"; mic.opts.onTranscript("what is new");
+console.log(JSON.stringify({ closing, status, cancelled, sent }));
+"""
+    )
+    assert out == {
+        "closing": [1, 0, 0],
+        "status": "Transcribing\u2026",
+        "cancelled": 0,
+        "sent": ["what is new"],
+    }
 
 
 def test_a_sentence_already_being_transcribed_outlives_a_dictation_elsewhere() -> None:
