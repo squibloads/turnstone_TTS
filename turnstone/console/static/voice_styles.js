@@ -153,6 +153,16 @@
     return null;
   }
 
+  // Where the style called `name` is now, or -1.  Names are unique whatever their
+  // case.  A dialog or a form that is open remembers its style by name: the list can
+  // be loaded again under it, and a row number then means another style.
+  function indexOfStyle(styles, name) {
+    const wanted = name.trim().toLowerCase();
+    return (styles || []).findIndex(function (style) {
+      return style.name.trim().toLowerCase() === wanted;
+    });
+  }
+
   // Deleting the default style also clears the default setting.
   function deleteUpdate(styles, defaultName, index) {
     const target = (styles || [])[index];
@@ -240,17 +250,43 @@
     });
   }
 
+  // A change sends the whole list, built from the one on the page.  A second change
+  // built before the first is saved would lack it, and undo it on the server.  So the
+  // buttons that start one wait, also when the list is drawn again meanwhile.
+  function _syncButtons(root) {
+    const buttons = root.querySelectorAll("[data-vs-action]");
+    const wait = root._vs.saving > 0;
+    for (let i = 0; i < buttons.length; i++) buttons[i].disabled = wait;
+  }
+
+  function _hold(root, by) {
+    root._vs.saving += by;
+    _syncButtons(root);
+  }
+
   // Every save goes through here.  A save and a load that are out together can
   // each miss what the other brings, and the next save, which sends the whole
   // list, would then undo it on the server.  So once such a save is confirmed the
-  // page reads the settings again, and a load still out drops its answer.
+  // page reads the settings again, which the buttons wait for as well, and a load
+  // still out drops its answer.
   function _save(root, key, value) {
     const state = root._vs;
     const shown = state.shown;
-    return _putSetting(key, value).then(function (data) {
-      if (state.seq !== shown) _load(root);
-      return data;
-    });
+    const release = function () {
+      _hold(root, -1);
+    };
+    _hold(root, 1);
+    return _putSetting(key, value).then(
+      function (data) {
+        if (state.seq !== shown) _load(root).then(release, release);
+        else release();
+        return data;
+      },
+      function (err) {
+        release();
+        throw err;
+      },
+    );
   }
 
   function _deleteSetting(key) {
@@ -276,6 +312,10 @@
     const errorEl = root._vs.els.error;
     errorEl.textContent = "";
     errorEl.classList.remove("is-visible");
+  }
+
+  function _goneText(style) {
+    return "\u201c" + style.name + "\u201d is no longer in the list";
   }
 
   function _syncCounter(root) {
@@ -371,6 +411,7 @@
     let html = "";
     for (let i = 0; i < rows.length; i++) html += _rowHtml(rows[i], i, writable);
     setSafeHtml(listEl, html);
+    _syncButtons(root);
   }
 
   function _load(root) {
@@ -421,7 +462,7 @@
     const style = editing ? state.styles[index] : null;
     if (editing && !style) return;
     if (!_canEdit()) return;
-    state.editingIndex = editing ? index : null;
+    state.editing = style;
     _clearError(root);
     els.name.value = style ? style.name : "";
     els.instruction.value = style ? style.instruction : "";
@@ -450,15 +491,19 @@
       instruction: els.instruction.value,
       in_menu: els.inMenu.checked,
     };
-    const problem = validateDraft(draft, state.styles, state.editingIndex);
+    const editing = state.editing !== null;
+    const index = editing ? indexOfStyle(state.styles, state.editing.name) : null;
+    const problem =
+      index === -1
+        ? _goneText(state.editing)
+        : validateDraft(draft, state.styles, index);
     if (problem) {
       _showError(root, problem);
       return;
     }
-    const editing = state.editingIndex != null;
     const plan = savePlan(
       state.styles,
-      state.editingIndex,
+      index,
       draft,
       state.defaultName,
       els.default.checked,
@@ -584,12 +629,15 @@
           : ""),
       "Delete",
       function () {
-        _deleteStyle(root, index);
+        const now = indexOfStyle(state.styles, style.name);
+        if (now === -1) showToast(_goneText(style), "warn");
+        else _deleteStyle(root, now);
       },
     );
   }
 
   function _resetStyles(root) {
+    _hold(root, 1);
     _deleteSetting(STYLES_KEY)
       .then(function () {
         showToast("Speaking styles reset to defaults");
@@ -598,6 +646,9 @@
       })
       .catch(function (err) {
         showToast("Error: " + err.message, "error");
+      })
+      .then(function () {
+        _hold(root, -1);
       });
   }
 
@@ -762,13 +813,14 @@
     dialogHost.appendChild(confirm);
 
     const state = {
+      saving: 0, // the changes on their way to the server
       seq: 0, // the newest load
       shown: 0, // the load whose answer is on the page
       loadedOnce: false,
       styles: [],
       defaultName: "",
       stylesSource: "default",
-      editingIndex: null,
+      editing: null, // the style the form was opened for
       confirmAction: null,
       dialogs: [shelf, confirm],
       els: {
@@ -858,6 +910,7 @@
     validateDraft: validateDraft,
     applyDraft: applyDraft,
     defaultUpdateFor: defaultUpdateFor,
+    indexOfStyle: indexOfStyle,
     deleteUpdate: deleteUpdate,
     savePlan: savePlan,
   };
