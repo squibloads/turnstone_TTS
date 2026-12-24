@@ -538,3 +538,68 @@ console.log(JSON.stringify({ denied: m.isDenied(), disabled: m.button.disabled }
 """
     )
     assert out == {"denied": True, "disabled": True}
+
+
+# ---------------------------------------------------------------------------
+# An abandoned upload that ends late
+# ---------------------------------------------------------------------------
+
+# authFetch sits out a Retry-After, or a sign-in refresh, without looking at
+# the abort signal, so an abandoned upload ends only when that wait is over.
+# wake() ends it; every later upload answers as `fake` says.
+_FIRST_UPLOAD_WAITS = """
+const answer = authFetch;
+let wake = null;
+authFetch = (url, opts) => {
+  if (wake || url.indexOf("/speech-to-text/") === -1) return answer(url, opts);
+  return new Promise((_res, rej) => { wake = () => rej(new Error("aborted")); });
+};
+fake.stt = "held"; fake.chunks = ["second clip"];
+const said = [], states = [];
+const composer = makeComposer();
+const m = createMicController({
+  composer, base: "", wsId: "w",
+  onTranscript: (t) => said.push(t), onState: (s) => states.push(s),
+});
+m.setAvailable(true);
+const look = () => ({ busy: m.button.classList.contains("is-busy"), disabled: m.button.disabled });
+const clip = async () => { m.start(); await tick(); m.stop(false); await tick(); };
+"""
+
+
+def test_an_abandoned_upload_that_ends_late_leaves_the_newer_clip_alone() -> None:
+    """Its end reported `idle` while the newer clip was still being transcribed,
+    so a hands-free pane opened the mic again under it."""
+    out = _run(
+        _FIRST_UPLOAD_WAITS
+        + """
+await clip();
+m.cancelUpload(); await tick();
+await clip();                            // the second clip is uploading
+const uploading = states.length;
+wake(); await tick();                    // only now does the first one end
+const meanwhile = { states: states.slice(uploading), ...look() };
+fake.next(); await tick(); fake.next(); await tick();
+console.log(JSON.stringify({ meanwhile, said, states, after: look(), value: composer.inputEl.value }));
+"""
+    )
+    assert out["meanwhile"] == {"states": [], "busy": True, "disabled": True}
+    assert out["states"] == ["recording", "transcribing", "recording", "transcribing", "idle"]
+    assert out["said"] == ["second clip"] and out["value"] == "second clip"
+    assert out["after"] == {"busy": False, "disabled": False}
+
+
+def test_an_abandoned_upload_that_ends_late_and_alone_settles_the_button() -> None:
+    out = _run(
+        _FIRST_UPLOAD_WAITS
+        + """
+await clip();
+m.cancelUpload(); await tick();
+const waiting = { last: states[states.length - 1], ...look() };
+wake(); await tick();
+console.log(JSON.stringify({ waiting, states, after: look() }));
+"""
+    )
+    assert out["waiting"] == {"last": "transcribing", "busy": True, "disabled": True}
+    assert out["states"] == ["recording", "transcribing", "idle"]
+    assert out["after"] == {"busy": False, "disabled": False}
