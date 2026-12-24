@@ -645,12 +645,15 @@ const showConfirmModal = (title, prose, label, action) => {
   if (dialog.wait) dialog.confirm = action;
   else action();
 };
-const _render = (root) => { _renderMaster(root); _renderGroups(root); _renderRules(root); };
+const sampleFor = () => "";
 const _groups = () => [];
 const _limits = () => ({max_rules: 100});
 const validateRuleDraft = () => "";
 const _text = (value) => String(value || "");
 const draft = {find: "added", regex: false, replace: "", test: "", enabled: true};
+const draftPreviewBody = (rule) => rule;
+// What the check of a draft gets when the session has ended.
+const _previewRequest = () => Promise.reject(new Error("auth"));
 const _draftFromFields = () => ({...draft});
 const errors = [];
 const _showShelfError = (root, message) => { if (message) errors.push(message); };
@@ -690,6 +693,7 @@ function makeRoot(selector) {
       shown: 0,
       els: new Proxy({}, {get: (els, name) => (els[name] ||= field())}),
       holds: {},
+      writable,
       schema: {},
       disabled: [],
       rules: [0, 1, 2].map((i) => ({find: "f" + i, regex: false, replace: "", test: "", enabled: true})),
@@ -720,6 +724,7 @@ _SWITCH_SOURCES = (
     "function _renderMaster(root) {",
     "function _renderGroups(root) {",
     "function _renderRules(root) {",
+    "function _render(root) {",
     "function _saveNormalize(root, input) {",
     "function _saveGroup(root, input) {",
     "function _saveRuleEnabled(root, index, input) {",
@@ -731,6 +736,8 @@ _SWITCH_SOURCES = (
     "function _fillPositions(root, index) {",
     "function _openShelf(root, index) {",
     "function _saveDraft(root) {",
+    "function _setSubmitState(root) {",
+    "function _runDraftPreview(root, seq) {",
     "function _load(root) {",
 )
 
@@ -902,17 +909,66 @@ assert.equal(root._vc.normalize, false);
 def test_a_redraw_does_not_hand_a_reader_the_controls() -> None:
     _run_switches(
         """
-writable = false;
 for (const [selector, draw] of [
   [`[data-setting-key="${NORMALIZE_KEY}"]`, _renderMaster],
   ["[data-vc-group]", _renderGroups],
   ["[data-vc-rule-toggle]", _renderRules],
 ]) {
+  writable = true;
   const root = current = makeRoot(selector);
-  for (const input of root.inputs) input.disabled = false;
+  writable = false;
+  _render(root);
+  assert.deepEqual(held(root), [true, true, true], selector);
+  assert.equal(root.newRule.hidden, true);
   draw(root);
   assert.deepEqual(held(root), [true, true, true], selector);
 }
+"""
+    )
+
+
+def test_a_save_that_finds_the_session_ended_leaves_the_controls_usable() -> None:
+    """The sign-in code forgets the permissions as such a save is refused, and after
+    signing in nothing draws the page again.  Locked at that moment, the controls stayed
+    locked until the tab was opened again."""
+    _run_switches(
+        """
+for (const [selector, save] of [
+  [`[data-setting-key="${NORMALIZE_KEY}"]`, (root) => _saveNormalize(root, root.inputs[0])],
+  ["[data-vc-group]", (root) => _saveGroup(root, root.inputs[0])],
+  ["[data-vc-rule-toggle]", (root) => _saveRuleEnabled(root, 0, root.inputs[0])],
+  ["[data-vc-rule-delete]", (root) => _deleteRule(root, 0)],
+]) {
+  writable = true;
+  const root = current = makeRoot(selector);
+  _render(root);
+  save(root);
+  writable = false;
+  pending.reject(new Error("auth"));
+  await drain();
+  writable = true;                         // signed in again
+  assert.deepEqual(held(root), [false, false, false], selector);
+}
+"""
+    )
+
+
+def test_a_draft_check_that_finds_the_session_ended_leaves_the_form_usable() -> None:
+    """The form checks what is typed on the server, and runs into the same refusal."""
+    _run_switches(
+        """
+const root = current = makeRoot("[data-vc-rule-edit]");
+_render(root);
+Object.assign(root._vc, {draft: {...draft}, draftSeq: 1});
+_runDraftPreview(root, 1);
+writable = false;
+await drain();
+writable = true;                           // signed in again
+assert.equal(root._vc.els.submit.disabled, false);
+writable = false;
+_render(root);                             // drawn for a reader
+_setSubmitState(root);
+assert.equal(root._vc.els.submit.disabled, true);
 """
     )
 
