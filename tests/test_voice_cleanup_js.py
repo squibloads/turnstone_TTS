@@ -606,8 +606,28 @@ const parseDisabled = (raw) => JSON.parse(raw);
 const serializeRules = (rules) => JSON.stringify(rules);
 const parseRules = (raw) => JSON.parse(raw);
 const _groupIds = () => ["units", "dates", "paths"];
+// `server` is what is stored.  A load reads it at once and is answered when the
+// test calls the function that `loads` holds for it.
+const NORMALIZE_KEY = "audio.tts_normalize";
+const SETTINGS_URL = "/settings", SCHEMA_URL = "/schema", META_URL = "/meta";
+const server = {};
+const loads = [];
+const _getJson = (url) => {
+  if (url !== SETTINGS_URL) return Promise.resolve({});
+  const settings = Object.keys(server).map((key) => ({key, value: server[key]}));
+  return new Promise((resolve) => loads.push(() => resolve({settings})));
+};
+const _setLoadError = () => {};
+const showConfirmModal = (title, prose, label, confirmed) => confirmed();
+const _render = (root) => { _renderGroups(root); _renderRules(root); };
 const _groups = () => [];
 const _limits = () => ({max_rules: 100});
+const validateRuleDraft = () => "";
+const _text = (value) => String(value || "");
+const _draftFromFields = () => ({find: "added", regex: false, replace: "", test: "", enabled: true});
+const applyRuleAt = (rules, index, position, rule) => rules.concat([rule]);
+const _showShelfError = () => {}, _renderMaster = () => {};
+globalThis.window = {TurnstoneHatch: {setBusy() {}, closeShelf() {}}};
 const _canWrite = () => true;
 const _loadExamples = () => {};
 const _schedulePreview = () => {};
@@ -627,15 +647,15 @@ function makeRoot(selector) {
     inputs: fresh(),
     renders: 0,
     _vc: {
+      seq: 0,
+      editingIndex: null,
+      els: {shelf: {hasAttribute: () => false}, submit: {disabled: false}, position: {value: "0"}},
       disabled: [],
       rules: [0, 1, 2].map((i) => ({find: "f" + i, regex: false, replace: "", test: "", enabled: true})),
       justAddedIndex: -1,
     },
     querySelector: (sel) => (sel.startsWith("#voice-cleanup-rule-count") || sel === "#voice-cleanup-new" ? null : {}),
-    querySelectorAll: (sel) => {
-      assert.equal(sel, selector);
-      return root.inputs;
-    },
+    querySelectorAll: (sel) => (sel === selector ? root.inputs : []),
   };
   root.fresh = fresh;
   return root;
@@ -646,11 +666,16 @@ const held = (root) => root.inputs.map((input) => input.disabled);
 """
 
 _SWITCH_SOURCES = (
+    "function _save(state, key, value) {",
     "function _setSwitchesDisabled(root, selector, disabled) {",
     "function _renderGroups(root) {",
     "function _renderRules(root) {",
+    "function _saveNormalize(root, input) {",
     "function _saveGroup(root, input) {",
     "function _saveRuleEnabled(root, index, input) {",
+    "function _deleteRule(root, index) {",
+    "function _saveDraft(root) {",
+    "function _load(root) {",
 )
 
 
@@ -739,6 +764,66 @@ assert.deepEqual(held(root), [false, false, false]);
 assert.equal(root._vc.rules[0].enabled, true);
 """
     )
+
+
+def test_a_load_from_before_a_save_does_not_undo_it() -> None:
+    """The tab is loaded again on every show, with the old lists still on the page.
+    A save could finish while that load was out, and the load's older lists then
+    replaced the saved one.  Every save sends its whole list, so the next one
+    removed the first change from the server too."""
+    _run_switches(
+        """
+const root = current = makeRoot("[data-vc-group]");
+server[NORMALIZE_KEY] = true;
+server[DISABLED_KEY] = "[]";
+server[RULES_KEY] = JSON.stringify(root._vc.rules);
+const answer = async () => {               // the save on its way is stored and confirmed
+  const [key, value] = puts[puts.length - 1];
+  server[key] = value;
+  pending.resolve({value});
+  await drain();
+};
+// Each time: the tab is shown again, one change is saved, only then the load answers.
+const during = async (change) => {
+  _load(root);
+  change();
+  await answer();
+  loads.pop()();
+  await drain();
+};
+const off = () => JSON.parse(server[DISABLED_KEY]);
+const rules = () => JSON.parse(server[RULES_KEY]).map((rule) => rule.find + (rule.enabled ? "" : " off"));
+
+await during(() => { root.inputs[0].checked = false; _saveGroup(root, root.inputs[0]); });
+assert.deepEqual(root._vc.disabled, ["units"], "the page keeps what was saved");
+root.inputs[1].checked = false;
+_saveGroup(root, root.inputs[1]);
+await answer();
+assert.deepEqual(off(), ["units", "dates"], "the next save carries the first change");
+
+await during(() => _saveRuleEnabled(root, 0, {checked: false}));
+await during(() => _saveRuleEnabled(root, 1, {checked: false}));
+assert.deepEqual(rules(), ["f0 off", "f1 off", "f2"]);
+await during(() => _saveDraft(root));
+await during(() => _deleteRule(root, 2));
+assert.deepEqual(rules(), ["f0 off", "f1 off", "added"]);
+assert.equal(root._vc.rules.length, 3, "the deleted rule does not come back");
+
+await during(() => _saveNormalize(root, {checked: false}));
+assert.equal(root._vc.normalize, false);
+
+server[DISABLED_KEY] = "[]";
+_load(root);
+loads.pop()();
+await drain();
+assert.deepEqual(root._vc.disabled, [], "a load from after the save still counts");
+"""
+    )
+
+
+def test_every_save_goes_through_the_one_that_outdates_running_loads() -> None:
+    body = _JS.read_text(encoding="utf-8")
+    assert body.count("putSetting(") == 2, "its definition and the call in _save"
 
 
 def test_rule_type_and_example_labels() -> None:
