@@ -470,6 +470,107 @@ assert.ok(toasts.every((t) => t === "Error: network down"));
     )
 
 
+def test_a_toggle_is_off_until_its_save_is_settled() -> None:
+    """Two flips in a row put two saves in flight, and nothing orders them: the
+    older one could be stored last.  So the box takes no second flip before the
+    first is settled.  After a confirmed save it stays off, because the reload
+    draws a new one and would paint over a flip made on this one."""
+    _run(
+        _source(
+            "function _saveVoiceToggle(box) {",
+            "function _syncVoiceToggle(box, key) {",
+            "function saveVoiceSetting(key, value) {",
+        ),
+        """
+let put, read;
+const authFetch = (url, init) => new Promise((resolve, reject) => {
+  if (init && init.method === "PUT") put = {resolve, reject};
+  else read = {resolve, reject};
+});
+const showToast = () => {};
+let reloads = 0;
+const loadVoiceSettings = () => { reloads++; };
+const drain = async () => { for (let i = 0; i < 3; i++) await new Promise(setImmediate); };
+const box = {checked: true, disabled: false, getAttribute: () => "audio.tts_normalize"};
+const answer = (status, body) => ({ok: status < 400, status, json: () => Promise.resolve(body)});
+
+_saveVoiceToggle(box);
+assert.equal(box.disabled, true, "off while the save is out");
+put.resolve(answer(400, {error: "no"}));
+await drain();
+assert.deepEqual([box.checked, box.disabled], [false, false], "refused: back, and usable again");
+
+box.checked = true;
+_saveVoiceToggle(box);
+put.reject(new Error("network down"));
+await drain();
+assert.equal(box.disabled, true, "unknown outcome: still off while the server is asked");
+read.resolve(answer(200, {settings: [{key: "audio.tts_normalize", value: false}]}));
+await drain();
+assert.deepEqual([box.checked, box.disabled], [false, false], "settled by what is stored");
+
+box.checked = true;
+_saveVoiceToggle(box);
+put.reject(new Error("network down"));
+await drain();
+read.reject(new Error("network down"));
+await drain();
+assert.deepEqual([box.checked, box.disabled], [true, false], "nothing known: left as it is, usable");
+
+_saveVoiceToggle(box);
+put.resolve(answer(200, {}));
+await drain();
+assert.equal(reloads, 1);
+assert.equal(box.disabled, true, "stored: the reload brings the next box");
+""",
+    )
+
+
+def test_an_older_read_cannot_overrule_a_newer_flip() -> None:
+    """Two saves in a row with an unknown outcome started two reads, and the
+    first could answer last.  It put the older value into the box while the
+    server held the newer one, until the settings were loaded again."""
+    _run(
+        _source(
+            "function _saveVoiceToggle(box) {",
+            "function _syncVoiceToggle(box, key) {",
+            "function saveVoiceSetting(key, value) {",
+        ),
+        """
+let stored = false;
+const reads = [];
+const authFetch = (url, init) => {
+  if (init && init.method === "PUT") {
+    stored = JSON.parse(init.body).value; // stored, but the answer is lost
+    return Promise.reject(new Error("network down"));
+  }
+  const value = stored; // read now, answered when the test says so
+  return new Promise((resolve) => reads.push(() => resolve({
+    ok: true,
+    json: () => Promise.resolve({settings: [{key: "audio.tts_stream", value}]}),
+  })));
+};
+const showToast = () => {};
+const loadVoiceSettings = () => {};
+const drain = async () => { for (let i = 0; i < 3; i++) await new Promise(setImmediate); };
+const box = {checked: false, disabled: false, getAttribute: () => "audio.tts_stream"};
+// A browser ignores a click on a disabled box.
+const flip = () => { if (!box.disabled) { box.checked = !box.checked; _saveVoiceToggle(box); } };
+
+flip();
+await drain();
+flip(); // the first read is still out
+await drain();
+while (reads.length) { reads.pop()(); await drain(); } // the newest read answers first
+assert.equal(box.checked, stored, "the box shows what the server holds");
+flip();
+await drain();
+while (reads.length) { reads.pop()(); await drain(); }
+assert.deepEqual([box.checked, stored], [false, false], "and the next flip goes through");
+""",
+    )
+
+
 def test_an_unknown_save_outcome_keeps_a_typed_value() -> None:
     """No save reloads the tab on an unknown outcome.  A text editor keeps what
     was typed: loading the stored value over it would drop the edit whenever the
