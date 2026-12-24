@@ -189,7 +189,9 @@ export function loadVad() {
 //   sendBtn    the button to insert before; defaults to composer.sendBtn.
 //   onTranscript  optional (text) => void; called once per kept clip after its
 //              transcript stream completes, with the text that clip added
-//              (trimmed) — never for a discarded, failed or empty clip.
+//              (trimmed) — never for a discarded, failed or empty clip, nor
+//              for one that arrives after a newer recording was asked for: its
+//              text only stays in the composer.
 //   onToggle   optional () => boolean; asked first on every button press.  A
 //              true return claims the press (hands-free voice mode uses the
 //              button as its mic on/off switch); anything else records as usual.
@@ -258,7 +260,6 @@ export function createMicController(opts) {
   let recorder = null;
   let stream = null;
   let recording = false;
-  let discard = false;
   // The getUserMedia request still waiting for its answer, or null.  One token
   // per request, not a shared flag: stop() cancels exactly the request it
   // interrupts and start() refuses while one is waiting, so two grants are
@@ -266,7 +267,8 @@ export function createMicController(opts) {
   let pending = null;
   // The newest request start() made, kept after `pending` is cleared: a request
   // that fails once a later one exists has nothing to report, whatever became
-  // of the later one.
+  // of the later one.  It carries `dropped`, the mark that the recording made
+  // from it is not wanted; see stop().
   let newest = null;
   let timer = null;
   let startMs = 0;
@@ -274,6 +276,8 @@ export function createMicController(opts) {
   // Abandons the clip whose transcript is still on its way, or null when no
   // upload is in flight.  Set by upload(); see cancelUpload().
   let uploadCancel = null;
+  // Clips on their way whose words are still wanted; see syncPress().
+  let wanted = 0;
   let destroyed = false;
   // Hands-free state: "idle" | "recording" | "transcribing".  Only changes are
   // reported, so a page renders the initial "idle" itself.
@@ -309,6 +313,16 @@ export function createMicController(opts) {
       : "Record speech to text";
     btn.title = label;
     btn.setAttribute("aria-label", label);
+  }
+
+  // The button is off while a turn runs, and until every clip on its way has
+  // arrived: a second dictation would mix its words into the first.  A clip
+  // that was given up holds nothing back, however late its request ends.  While
+  // the button is the pane's own switch, none of this turns it off.
+  function syncPress() {
+    if (!btn || denied) return;
+    btn.disabled = (!!isBusy() || wanted > 0) && !pressable();
+    btn.classList.toggle("is-busy", wanted > 0);
   }
 
   function setDenied() {
@@ -537,9 +551,11 @@ export function createMicController(opts) {
   }
 
   // Stop recording.  `discardClip` abandons the audio (reset, busy, teardown);
-  // false hands it to the upload.  Also aborts a getUserMedia still in flight.
+  // false hands it to the upload.  The mark is the recording's own and stays:
+  // before the recorder has closed, the detector can ask for another stop and
+  // the next recording can begin.  Also aborts a getUserMedia still in flight.
   function stop(discardClip) {
-    discard = !!discardClip;
+    if (discardClip && newest) newest.dropped = true;
     pending = null;
     if (recorder && recorder.state !== "inactive") {
       try {
@@ -557,7 +573,8 @@ export function createMicController(opts) {
     }
   }
 
-  function upload(blob) {
+  // `request` is the token of the recording this clip came from; see `newest`.
+  function upload(blob, request) {
     const wsId = wsIdOf();
     if (!wsId || destroyed) {
       setState("idle");
@@ -572,17 +589,9 @@ export function createMicController(opts) {
           : "webm";
     const fd = new FormData();
     fd.append("audio", blob, "speech." + ext);
-    if (btn) {
-      btn.disabled = !pressable();
-      btn.classList.add("is-busy");
-    }
+    wanted++;
+    syncPress();
     announce("Transcribing…");
-    const resetMic = () => {
-      if (btn && !denied) {
-        btn.disabled = !!isBusy() && !pressable();
-        btn.classList.remove("is-busy");
-      }
-    };
     const mine = new AbortController();
     uploadAbort = mine;
     // The text this clip contributed, kept apart from the composer value so a
@@ -601,6 +610,8 @@ export function createMicController(opts) {
     const abandon = () => {
       if (abandoned || delivered) return false;
       abandoned = true;
+      wanted--;
+      syncPress();
       mine.abort();
       const input = composer.inputEl;
       // Only an untouched composer is put back.  Once the user has typed on
@@ -671,9 +682,12 @@ export function createMicController(opts) {
           showToast("No speech detected", "error");
         }
         // A hands-free pane sends the turn on this; whitespace-only streams
-        // have no text to hand over and are not a clip's transcript.
+        // have no text to hand over and are not a clip's transcript.  Nor is a
+        // dictation that Voice mode's own recording has overtaken: sending it
+        // now would cut off the sentence being spoken.
         const text = added.trim();
-        if (text && typeof opts.onTranscript === "function") {
+        const latest = newest === request;
+        if (text && latest && typeof opts.onTranscript === "function") {
           opts.onTranscript(text);
         }
       })
@@ -689,11 +703,12 @@ export function createMicController(opts) {
       .finally(() => {
         if (uploadAbort === mine) uploadAbort = null;
         if (uploadCancel === abandon) uploadCancel = null;
-        // A newer clip is already uploading, so the button and the state are
-        // its to settle.  An abandoned upload can end that late: authFetch sits
-        // out a Retry-After or a sign-in refresh without looking at the signal.
+        if (!abandoned) wanted--;
+        syncPress();
+        // A newer clip is already uploading, so the state is its to settle.  An
+        // abandoned upload can end that late: authFetch sits out a Retry-After
+        // or a sign-in refresh without looking at the signal.
         if (uploadAbort) return;
-        resetMic();
         // A recording can begin while an upload is still draining; its state
         // wins over the older upload settling back to idle.
         setState(recording ? "recording" : "idle");
@@ -748,25 +763,26 @@ export function createMicController(opts) {
           if (e.data && e.data.size) chunks.push(e.data);
         });
         rec.addEventListener("stop", () => {
-          teardownStream();
-          recording = false;
-          stopTimer();
-          syncButton();
-          const drop = discard;
-          discard = false;
-          if (drop) {
-            setState("idle");
+          // Unless the next recording has begun by now: the stream, the timer
+          // and the button are its own then.
+          if (recorder === rec) {
+            teardownStream();
+            recording = false;
+            stopTimer();
+            syncButton();
+          }
+          if (request.dropped) {
+            setState(recording ? "recording" : "idle");
             return;
           }
           const blob = new Blob(chunks, {
             type: rec.mimeType || mimeType || "audio/webm",
           });
-          if (blob.size) upload(blob);
+          if (blob.size) upload(blob, request);
           else setState("idle");
         });
         recorder = rec;
         recording = true;
-        discard = false;
         startTimer();
         syncButton();
         setState("recording");
@@ -847,12 +863,8 @@ export function createMicController(opts) {
     // it in lockstep with the send button.  Call on every busy edge.
     syncBusy() {
       if (!btn || denied) return;
-      if (isBusy()) {
-        stop(true); // abandon any in-flight recording
-        btn.disabled = !pressable();
-      } else if (!btn.classList.contains("is-busy") || pressable()) {
-        btn.disabled = false;
-      }
+      if (isBusy()) stop(true); // abandon any in-flight recording
+      syncPress();
     },
     // Release the microphone and any transcription still streaming, and take
     // the button out of the composer.
