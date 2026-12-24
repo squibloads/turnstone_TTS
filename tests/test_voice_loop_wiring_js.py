@@ -1430,6 +1430,58 @@ console.log(JSON.stringify({
     assert out == {"state": "thinking", "started": 0, "stopped": 0, "cancelled": 0}
 
 
+def test_a_dictation_from_before_the_mode_outlives_every_way_out_of_it() -> None:
+    """A sentence dictated with the mic button was still uploading when Voice
+    came on.  Closing the mic again abandoned whatever upload was newest, which
+    was that one: the sentence was lost without a message.  Only a clip that was
+    recorded in the mode is the loop's to drop."""
+    out = _run(
+        """
+personaRows = [{ ws_id: "coord-1", persona: "coordinator" }];
+_applyVoiceRoles({ stt: true, tts: true });
+"""
+        + _settle()
+        + """
+const el = bubble();
+const read = () => _playReply(el, el.querySelector(".msg-tts-btn"));
+const clip = () => { mic.opts.onState("recording"); mic.opts.onState("transcribing"); };
+const ways = {
+  off: () => voiceBtn.click(),
+  typed: () => setBusy(true),
+  speaker: read,
+  moved: () => claimVoiceMode(() => {}),
+  other: () => otherPlays(),
+};
+const dropped = { dictated: {}, spoken: {} };
+const measure = (whose, name, leave) => {
+  const n = mic.cancelled;
+  leave();
+  dropped[whose][name] = mic.cancelled - n;
+  if (voiceModeOn) voiceBtn.click();
+  setBusy(false);
+  pageRuns.playing = ttsManualRun = null;
+};
+for (const [name, leave] of Object.entries(ways)) {
+  clip();                                       // dictated, then Voice comes on
+  voiceBtn.click();
+  measure("dictated", name, leave);
+  voiceBtn.click();
+  clip();                                       // spoken in the mode
+  measure("spoken", name, leave);
+}
+clip();
+read();                                         // Voice comes on under a read-aloud ...
+voiceBtn.click();
+measure("dictated", "waiting", ways.off);       // ... and goes off before its mic opened
+console.log(JSON.stringify(dropped));
+""",
+        extra=_BUBBLE,
+    )
+    ways = ("off", "typed", "speaker", "moved", "other")
+    assert out["dictated"] == dict.fromkeys((*ways, "waiting"), 0)
+    assert out["spoken"] == dict.fromkeys(ways, 1)
+
+
 def test_voice_turned_on_under_a_read_aloud_waits_for_it_to_end() -> None:
     """A speaker pressed before the mode came on is still playing: the mic
     opened under it, heard the read-aloud and sent it as a turn."""

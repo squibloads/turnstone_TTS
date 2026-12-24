@@ -6026,9 +6026,13 @@ function createCoordinatorPane(root, wsId, opts) {
       // be sent if the mic is open again by then or left in the composer for
       // the next spoken turn to carry.  The call the loop makes as it accepts
       // a transcript finds that clip delivered and leaves it alone.
+      // Only in `transcribing` is the upload the loop's own.  In any other
+      // state it is a dictation from before the mode came on, and the user's
+      // to keep.
       stopListening: () => {
+        const own = voiceLoop.state === "transcribing";
         mic.stop(true);
-        if (typeof mic.cancelUpload === "function") mic.cancelUpload();
+        if (own && typeof mic.cancelUpload === "function") mic.cancelUpload();
       },
       // stt_mic already inserted the transcript into the composer, so send
       // what is there; `text` is the fallback for a mic that does not.

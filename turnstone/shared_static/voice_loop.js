@@ -33,6 +33,10 @@
 //  required surface; a pane that does not call it still runs the cycle,
 //  because the transcript itself moves listening -> thinking.
 //
+//  stopListening() is called while the loop is still in the state it leaves.
+//  In `transcribing` a clip of the loop's own is on its way and is to be
+//  dropped; in any other state an upload is not the loop's.
+//
 //  onManualPlayback(run) is for audio the loop did not start: the user pressed
 //  a reply's speaker while the mode is on.  The mic has to be shut for that
 //  playback all the same, so the loop waits on the run exactly as it waits on
