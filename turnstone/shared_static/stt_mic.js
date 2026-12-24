@@ -208,7 +208,6 @@ export function createMicController(opts) {
   let recorder = null;
   let stream = null;
   let recording = false;
-  let discard = false;
   // The getUserMedia request still waiting for its answer, or null.  One token
   // per request, not a shared flag: stop() cancels exactly the request it
   // interrupts and start() refuses while one is waiting, so two grants are
@@ -216,7 +215,8 @@ export function createMicController(opts) {
   let pending = null;
   // The newest request start() made, kept after `pending` is cleared: a request
   // that fails once a later one exists has nothing to report, whatever became
-  // of the later one.
+  // of the later one.  It carries `dropped`, the mark that the recording made
+  // from it is not wanted; see stop().
   let newest = null;
   let timer = null;
   let startMs = 0;
@@ -363,9 +363,11 @@ export function createMicController(opts) {
   }
 
   // Stop recording.  `discardClip` abandons the audio (reset, busy, teardown);
-  // false hands it to the upload.  Also aborts a getUserMedia still in flight.
+  // false hands it to the upload.  The mark is the recording's own and stays:
+  // before the recorder has closed, the detector can ask for another stop and
+  // the next recording can begin.  Also aborts a getUserMedia still in flight.
   function stop(discardClip) {
-    discard = !!discardClip;
+    if (discardClip && newest) newest.dropped = true;
     pending = null;
     if (recorder && recorder.state !== "inactive") {
       try {
@@ -571,14 +573,16 @@ export function createMicController(opts) {
           if (e.data && e.data.size) chunks.push(e.data);
         });
         rec.addEventListener("stop", () => {
-          teardownStream();
-          recording = false;
-          stopTimer();
-          syncButton();
-          const drop = discard;
-          discard = false;
-          if (drop) {
-            setState("idle");
+          // Unless the next recording has begun by now: the stream, the timer
+          // and the button are its own then.
+          if (recorder === rec) {
+            teardownStream();
+            recording = false;
+            stopTimer();
+            syncButton();
+          }
+          if (request.dropped) {
+            setState(recording ? "recording" : "idle");
             return;
           }
           const blob = new Blob(chunks, {
@@ -589,7 +593,6 @@ export function createMicController(opts) {
         });
         recorder = rec;
         recording = true;
-        discard = false;
         startTimer();
         syncButton();
         setState("recording");
