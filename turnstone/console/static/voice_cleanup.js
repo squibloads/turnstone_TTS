@@ -738,7 +738,9 @@
   // A change to the groups or to the rules sends the whole list, built from the one on
   // the page.  A second change built before the first is saved would lack it, and undo
   // it on the server.  So the controls that save a setting wait for its save, also when
-  // they are drawn again meanwhile.
+  // they are drawn again meanwhile.  When it is over they are what the page was drawn
+  // with.  The permission is not asked for again here: a save that finds the session
+  // ended clears it, and nothing draws the page again after signing in.
   function _syncControls(root, key) {
     const selectors = {
       [NORMALIZE_KEY]: '[data-setting-key="' + NORMALIZE_KEY + '"]',
@@ -748,7 +750,7 @@
         "#voice-cleanup-new",
     };
     const controls = root.querySelectorAll(selectors[key]);
-    const disabled = root._vc.holds[key] > 0 || !_canWrite();
+    const disabled = root._vc.holds[key] > 0 || !root._vc.writable;
     for (let i = 0; i < controls.length; i++) controls[i].disabled = disabled;
   }
 
@@ -1077,7 +1079,7 @@
     if (!el) return;
     setSafeHtml(
       el,
-      groupsTableHtml(_groups(state), state.disabled, _canWrite()),
+      groupsTableHtml(_groups(state), state.disabled, state.writable),
     );
     _syncControls(root, DISABLED_KEY);
   }
@@ -1091,7 +1093,7 @@
       el,
       rulesTableHtml(
         state.rules,
-        _canWrite(),
+        state.writable,
         state.justAddedIndex,
         limits,
       ),
@@ -1103,12 +1105,13 @@
     }
     const newButton = root.querySelector("#voice-cleanup-new");
     if (newButton) {
-      newButton.hidden = !_canWrite() || state.rules.length >= limits.max_rules;
+      newButton.hidden = !state.writable || state.rules.length >= limits.max_rules;
     }
   }
 
   function _render(root) {
     const state = root._vc;
+    state.writable = _canWrite();
     _setLoadError(root, "");
     _renderMaster(root);
     _renderGroups(root);
@@ -1423,7 +1426,7 @@
     const els = state.els;
     const draft = state.draft || _draftFromFields(root);
     els.submit.disabled =
-      !_canWrite() ||
+      !state.writable || // not asked for again, as in _syncControls
       !_text(draft.find) ||
       !!state.draftClientError ||
       !!state.draftServerError;
@@ -1864,6 +1867,7 @@
       disabled: [],
       rules: [],
       holds: {}, // by setting key: its changes on their way to the server
+      writable: false, // whether the page was last drawn for a user who may change it
       justAddedIndex: -1,
       editing: null, // the rule the form was opened for
       editingIndex: null, // its place in formRules
