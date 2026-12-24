@@ -735,17 +735,52 @@
     });
   }
 
+  // A change to the groups or to the rules sends the whole list, built from the one on
+  // the page.  A second change built before the first is saved would lack it, and undo
+  // it on the server.  So the controls that save a setting wait for its save, also when
+  // they are drawn again meanwhile.
+  function _syncControls(root, key) {
+    const selectors = {
+      [NORMALIZE_KEY]: '[data-setting-key="' + NORMALIZE_KEY + '"]',
+      [DISABLED_KEY]: "[data-vc-group]",
+      [RULES_KEY]:
+        "[data-vc-rule-toggle], [data-vc-rule-edit], [data-vc-rule-delete], " +
+        "#voice-cleanup-new",
+    };
+    const controls = root.querySelectorAll(selectors[key]);
+    const disabled = root._vc.holds[key] > 0 || !_canWrite();
+    for (let i = 0; i < controls.length; i++) controls[i].disabled = disabled;
+  }
+
+  function _hold(root, key, by) {
+    const holds = root._vc.holds;
+    holds[key] = (holds[key] || 0) + by;
+    _syncControls(root, key);
+  }
+
   // Every save goes through here.  A save and a load that are out together can
   // each miss what the other brings, and the next save, which sends its whole
   // list, would then undo it on the server.  So once such a save is confirmed the
-  // page reads the settings again, and a load still out drops its answer.
+  // page reads the settings again, which the setting's controls wait for as well,
+  // and a load still out drops its answer.
   function _save(root, key, value) {
     const state = root._vc;
     const shown = state.shown;
-    return putSetting(key, value).then(function (data) {
-      if (state.seq !== shown) _load(root);
-      return data;
-    });
+    const release = function () {
+      _hold(root, key, -1);
+    };
+    _hold(root, key, 1);
+    return putSetting(key, value).then(
+      function (data) {
+        if (state.seq !== shown) _load(root).then(release, release);
+        else release();
+        return data;
+      },
+      function (err) {
+        release();
+        throw err;
+      },
+    );
   }
 
   function _getJson(url, fallback) {
@@ -1033,19 +1068,7 @@
         type: "bool",
       }),
     );
-    const input = el.querySelector('[data-setting-key="' + NORMALIZE_KEY + '"]');
-    if (input) input.disabled = !_canWrite();
-  }
-
-  // Every switch in a table PUTs that table's whole list, built from the
-  // stored state.  A second flip before the first answer would send a list
-  // without the first change, and whichever PUT landed last would win.  So
-  // the table's switches wait for the save, and a redraw that lands while it
-  // is out (the tab shown again) keeps them waiting: its list may predate the
-  // write.
-  function _setSwitchesDisabled(root, selector, disabled) {
-    const toggles = root.querySelectorAll(selector);
-    for (let i = 0; i < toggles.length; i++) toggles[i].disabled = disabled;
+    _syncControls(root, NORMALIZE_KEY);
   }
 
   function _renderGroups(root) {
@@ -1056,7 +1079,7 @@
       el,
       groupsTableHtml(_groups(state), state.disabled, _canWrite()),
     );
-    if (state.groupsSaving) _setSwitchesDisabled(root, "[data-vc-group]", true);
+    _syncControls(root, DISABLED_KEY);
   }
 
   function _renderRules(root) {
@@ -1073,9 +1096,7 @@
         limits,
       ),
     );
-    if (state.rulesSaving) {
-      _setSwitchesDisabled(root, "[data-vc-rule-toggle]", true);
-    }
+    _syncControls(root, RULES_KEY);
     const count = root.querySelector("#voice-cleanup-rule-count");
     if (count) {
       count.textContent = state.rules.length + " of " + limits.max_rules;
@@ -1237,7 +1258,6 @@
   function _saveNormalize(root, input) {
     const state = root._vc;
     const wanted = input.checked;
-    input.disabled = true;
     _save(root, NORMALIZE_KEY, wanted)
       .then(function (data) {
         state.normalize =
@@ -1248,7 +1268,6 @@
       })
       .catch(function (err) {
         input.checked = !wanted;
-        input.disabled = false;
         showToast("Error: " + (err.message || "Save failed"), "error");
       });
   }
@@ -1258,11 +1277,8 @@
     const id = input.getAttribute("data-vc-group");
     const wanted = input.checked;
     const next = toggleDisabled(state.disabled, id, wanted);
-    state.groupsSaving = true;
-    _setSwitchesDisabled(root, "[data-vc-group]", true);
     _save(root, DISABLED_KEY, JSON.stringify(next))
       .then(function (data) {
-        state.groupsSaving = false;
         state.disabled = parseDisabled(
           data && typeof data.value === "string"
             ? data.value
@@ -1277,8 +1293,6 @@
       })
       .catch(function (err) {
         input.checked = !wanted;
-        state.groupsSaving = false;
-        _setSwitchesDisabled(root, "[data-vc-group]", false);
         showToast("Error: " + (err.message || "Save failed"), "error");
       });
   }
@@ -1299,11 +1313,8 @@
       };
     });
     const value = serializeRules(next);
-    state.rulesSaving = true;
-    _setSwitchesDisabled(root, "[data-vc-rule-toggle]", true);
     _save(root, RULES_KEY, value)
       .then(function (data) {
-        state.rulesSaving = false;
         state.rules = parseRules(
           data && typeof data.value === "string" ? data.value : value,
           _limits(state),
@@ -1315,8 +1326,6 @@
       })
       .catch(function (err) {
         input.checked = !wanted;
-        state.rulesSaving = false;
-        _setSwitchesDisabled(root, "[data-vc-rule-toggle]", false);
         showToast("Error: " + (err.message || "Save failed"), "error");
       });
   }
@@ -1854,8 +1863,7 @@
       normalize: true,
       disabled: [],
       rules: [],
-      groupsSaving: false,
-      rulesSaving: false,
+      holds: {}, // by setting key: its changes on their way to the server
       justAddedIndex: -1,
       editing: null, // the rule the form was opened for
       editingIndex: null, // its place in formRules

@@ -645,7 +645,7 @@ const showConfirmModal = (title, prose, label, action) => {
   if (dialog.wait) dialog.confirm = action;
   else action();
 };
-const _render = (root) => { _renderGroups(root); _renderRules(root); };
+const _render = (root) => { _renderMaster(root); _renderGroups(root); _renderRules(root); };
 const _groups = () => [];
 const _limits = () => ({max_rules: 100});
 const validateRuleDraft = () => "";
@@ -654,7 +654,8 @@ const draft = {find: "added", regex: false, replace: "", test: "", enabled: true
 const _draftFromFields = () => ({...draft});
 const errors = [];
 const _showShelfError = (root, message) => { if (message) errors.push(message); };
-const _renderMaster = () => {}, _showFindError = () => {}, _setFindMode = () => {}, _syncDraft = () => {};
+const _showFindError = () => {}, _setFindMode = () => {}, _syncDraft = () => {};
+const settingRowHtml = () => "", MASTER_FALLBACK_HELP = "", VOICE_DOCS_URL = "";
 globalThis.window = {TurnstoneHatch: {setBusy() {}, openShelf() {}, closeShelf() {}}};
 globalThis.document = {createElement: () => ({})};
 const field = () => ({
@@ -663,7 +664,8 @@ const field = () => ({
   appendChild(option) { this.options.push(option.textContent); },
   hasAttribute: () => false, setAttribute() {}, focus() {},
 });
-const _canWrite = () => true;
+let writable = true;
+const _canWrite = () => writable;
 const _loadExamples = () => {};
 const _schedulePreview = () => {};
 const groupsTableHtml = () => "";
@@ -671,27 +673,33 @@ const rulesTableHtml = () => "";
 const drain = async () => { for (let i = 0; i < 3; i++) await new Promise(setImmediate); };
 const settle = async () => { while (loads.length) { loads.shift()(); await drain(); } };  // oldest first
 
-// A table of three switches.  A render swaps in three fresh, enabled ones,
-// which is what replacing the table's markup does on the page.
+// A table of three controls of one kind.  A render swaps in three fresh ones, which is
+// what replacing the table's markup does on the page.  The New button stays.
 function makeRoot(selector) {
   const fresh = () => ["units", "dates", "paths"].map((id) => ({
     checked: true,
-    disabled: false,
+    disabled: !writable,
     getAttribute: () => id,
   }));
   const root = {
     inputs: fresh(),
+    newRule: {disabled: false},
     renders: 0,
     _vc: {
       seq: 0,
       shown: 0,
       els: new Proxy({}, {get: (els, name) => (els[name] ||= field())}),
+      holds: {},
+      schema: {},
       disabled: [],
       rules: [0, 1, 2].map((i) => ({find: "f" + i, regex: false, replace: "", test: "", enabled: true})),
       justAddedIndex: -1,
     },
-    querySelector: (sel) => (sel.startsWith("#voice-cleanup-rule-count") || sel === "#voice-cleanup-new" ? null : {}),
-    querySelectorAll: (sel) => (sel === selector ? root.inputs : []),
+    querySelector: (sel) => (sel === "#voice-cleanup-new" ? root.newRule : {}),
+    querySelectorAll: (sel) => sel.split(", ").flatMap((one) => {
+      if (one === "#voice-cleanup-new") return [root.newRule];
+      return one === selector ? root.inputs : [];
+    }),
   };
   root.fresh = fresh;
   return root;
@@ -707,7 +715,9 @@ const held = (root) => root.inputs.map((input) => input.disabled);
 
 _SWITCH_SOURCES = (
     "function _save(root, key, value) {",
-    "function _setSwitchesDisabled(root, selector, disabled) {",
+    "function _syncControls(root, key) {",
+    "function _hold(root, key, by) {",
+    "function _renderMaster(root) {",
     "function _renderGroups(root) {",
     "function _renderRules(root) {",
     "function _saveNormalize(root, input) {",
@@ -808,6 +818,101 @@ await drain();
 assert.equal(flipped.checked, true);
 assert.deepEqual(held(root), [false, false, false]);
 assert.equal(root._vc.rules[0].enabled, true);
+"""
+    )
+
+
+def test_every_rule_control_waits_while_the_rules_are_being_saved() -> None:
+    """A change to a rule sends the whole list, built from the one on the page.  Only
+    the switches waited for a save, and only for a switch's: with a slow save a second
+    delete was sent with the first rule still in it, and that rule was back."""
+    _run_switches(
+        """
+const changes = {
+  "a switch": (root) => _saveRuleEnabled(root, 0, {checked: false}),
+  "a delete": (root) => _deleteRule(root, 0),
+  "the form": (root) => { _openShelf(root, null); _saveDraft(root); },
+};
+const waiting = (root) => {
+  const all = held(root).concat(root.newRule.disabled);
+  assert.ok(all.every((x) => x === all[0]), "all of them or none: " + all);
+  return all[0];
+};
+for (const kind of ["toggle", "edit", "delete"]) {
+  for (const name of Object.keys(changes)) {
+    const what = name + ", seen from the " + kind + " buttons";
+    const root = current = makeRoot("[data-vc-rule-" + kind + "]");
+    server[RULES_KEY] = JSON.stringify(root._vc.rules);
+    assert.equal(waiting(root), false, what);
+    changes[name](root);
+    assert.equal(waiting(root), true, what);
+    _renderRules(root);                    // the tab is shown again meanwhile
+    assert.equal(waiting(root), true, what + ": after a redraw");
+    pending.reject(new Error("nope"));
+    await drain();
+    assert.equal(waiting(root), false, what + ": refused");
+    changes[name](root);
+    pending.resolve({value: puts.at(-1)[1]});
+    await drain();
+    assert.equal(waiting(root), false, what + ": saved");
+
+    // A load crosses the save, so the page reads again: until then its rules may lack
+    // some that are stored.
+    changes[name](root);
+    _load(root);
+    pending.resolve({value: puts.at(-1)[1]});
+    await drain();
+    assert.equal(waiting(root), true, what + ": the page has to read again");
+    await settle();
+    assert.equal(waiting(root), false, what + ": read again");
+  }
+}
+
+// Groups and rules are two lists: neither waits for the other.
+let root = current = makeRoot("[data-vc-group]");
+_saveRuleEnabled(root, 0, {checked: false});
+assert.deepEqual(held(root), [false, false, false]);
+root = current = makeRoot("[data-vc-rule-edit]");
+_saveGroup(root, root.inputs[0]);
+assert.equal(waiting(root), false);
+"""
+    )
+
+
+def test_the_master_switch_waits_for_its_save() -> None:
+    _run_switches(
+        """
+const root = current = makeRoot(`[data-setting-key="${NORMALIZE_KEY}"]`);
+for (const settled of [() => pending.reject(new Error("nope")), () => pending.resolve({value: false})]) {
+  const input = root.inputs[0];
+  input.checked = false;
+  _saveNormalize(root, input);
+  assert.deepEqual(held(root), [true, true, true]);
+  _renderMaster(root);                     // the tab is shown again meanwhile
+  assert.deepEqual(held(root), [true, true, true]);
+  settled();
+  await drain();
+  assert.deepEqual(held(root), [false, false, false]);
+}
+assert.equal(root._vc.normalize, false);
+"""
+    )
+
+
+def test_a_redraw_does_not_hand_a_reader_the_controls() -> None:
+    _run_switches(
+        """
+writable = false;
+for (const [selector, draw] of [
+  [`[data-setting-key="${NORMALIZE_KEY}"]`, _renderMaster],
+  ["[data-vc-group]", _renderGroups],
+  ["[data-vc-rule-toggle]", _renderRules],
+]) {
+  const root = current = makeRoot(selector);
+  for (const input of root.inputs) input.disabled = false;
+  draw(root);
+  assert.deepEqual(held(root), [true, true, true], selector);
+}
 """
     )
 
