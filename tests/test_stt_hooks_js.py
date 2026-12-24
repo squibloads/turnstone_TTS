@@ -567,6 +567,27 @@ const clip = async () => { m.start(); await tick(); m.stop(false); await tick();
 """
 
 
+def test_a_switch_that_turns_back_into_the_button_waits_for_the_dictation() -> None:
+    """Voice turned on and off again while a dictation was being transcribed left
+    the button free: a second dictation mixed its words into the first."""
+    out = _run(
+        """
+fake.stt = "held"; fake.chunks = ["words"];
+let sw = false;
+const composer = makeComposer();
+const m = createMicController({ composer, base: "", wsId: "w", keepPressable: () => sw });
+m.setAvailable(true);
+m.button.click(); await tick();
+m.button.click(); await tick();          // dictated, now uploading
+const off = [m.button.disabled];
+for (sw of [true, false]) { m.syncBusy(); off.push(m.button.disabled); }
+fake.next(); await tick(); fake.next(); await tick();
+console.log(JSON.stringify([...off, m.button.disabled]));
+"""
+    )
+    assert out == [True, False, True, False]
+
+
 def test_an_abandoned_upload_that_ends_late_leaves_the_newer_clip_alone() -> None:
     """Its end reported `idle` while the newer clip was still being transcribed,
     so a hands-free pane opened the mic again under it."""
