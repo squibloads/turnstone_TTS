@@ -720,6 +720,17 @@
     });
   }
 
+  // Every save goes through here.  A load that is out when a save is confirmed
+  // may have read the settings from before it.  Its answer would undo the change
+  // on the page, and the next save, which sends its whole list, would undo it on
+  // the server too.  Raising the sequence makes that load drop its answer.
+  function _save(state, key, value) {
+    return putSetting(key, value).then(function (data) {
+      state.seq++;
+      return data;
+    });
+  }
+
   function _getJson(url, fallback) {
     return authFetch(url).then(function (r) {
       if (!r.ok) return _failFrom(r, fallback);
@@ -1210,7 +1221,7 @@
     const state = root._vc;
     const wanted = input.checked;
     input.disabled = true;
-    putSetting(NORMALIZE_KEY, wanted)
+    _save(state, NORMALIZE_KEY, wanted)
       .then(function (data) {
         state.normalize =
           data && typeof data.value === "boolean" ? data.value : wanted;
@@ -1232,7 +1243,7 @@
     const next = toggleDisabled(state.disabled, id, wanted);
     state.groupsSaving = true;
     _setSwitchesDisabled(root, "[data-vc-group]", true);
-    putSetting(DISABLED_KEY, JSON.stringify(next))
+    _save(state, DISABLED_KEY, JSON.stringify(next))
       .then(function (data) {
         state.groupsSaving = false;
         state.disabled = parseDisabled(
@@ -1273,7 +1284,7 @@
     const value = serializeRules(next);
     state.rulesSaving = true;
     _setSwitchesDisabled(root, "[data-vc-rule-toggle]", true);
-    putSetting(RULES_KEY, value)
+    _save(state, RULES_KEY, value)
       .then(function (data) {
         state.rulesSaving = false;
         state.rules = parseRules(
@@ -1312,7 +1323,7 @@
           return i !== index;
         });
         const value = serializeRules(next);
-        putSetting(RULES_KEY, value)
+        _save(state, RULES_KEY, value)
           .then(function (data) {
             state.rules = parseRules(
               data && typeof data.value === "string" ? data.value : value,
@@ -1561,7 +1572,7 @@
     const value = serializeRules(next);
     _showShelfError(root, "");
     window.TurnstoneHatch.setBusy(els.shelf, true);
-    putSetting(RULES_KEY, value)
+    _save(state, RULES_KEY, value)
       .then(function (data) {
         state.rules = parseRules(
           data && typeof data.value === "string" ? data.value : value,

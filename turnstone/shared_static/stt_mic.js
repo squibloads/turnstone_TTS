@@ -729,6 +729,10 @@ export function createMicController(opts) {
       .finally(() => {
         if (uploadAbort === mine) uploadAbort = null;
         if (uploadCancel === abandon) uploadCancel = null;
+        // A newer clip is already uploading, so the button and the state are
+        // its to settle.  An abandoned upload can end that late: authFetch sits
+        // out a Retry-After or a sign-in refresh without looking at the signal.
+        if (uploadAbort) return;
         resetMic();
         // A recording can begin while an upload is still draining; its state
         // wins over the older upload settling back to idle.

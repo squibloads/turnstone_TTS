@@ -1278,7 +1278,9 @@ press, and turning the mode off. Its upload is stopped. Words it had already
 put in the composer are taken out again as long as you have not edited the
 composer since; once you have typed on after them they stay, because they can
 no longer be told from yours. Replaying a stale clip later would send a turn
-you have moved past.
+you have moved past. A sentence you dictated with the microphone button before
+you turned the mode on is not part of this: closing the microphone does not
+drop it.
 
 A spoken turn sends everything in the composer, not only the words of the
 clip. Text you typed before speaking goes out with the sentence, so you can
