@@ -170,7 +170,9 @@ export function loadVad() {
 //   sendBtn    the button to insert before; defaults to composer.sendBtn.
 //   onTranscript  optional (text) => void; called once per kept clip after its
 //              transcript stream completes, with the text that clip added
-//              (trimmed) — never for a discarded, failed or empty clip.
+//              (trimmed) — never for a discarded, failed or empty clip, nor
+//              for one that arrives after a newer recording was asked for: its
+//              text only stays in the composer.
 //   onState    optional (state) => void; "recording" | "transcribing" |
 //              "idle" on every change; a repeated state is not re-announced
 //              and construction is not a change (the controller starts idle).
@@ -396,7 +398,8 @@ export function createMicController(opts) {
     }
   }
 
-  function upload(blob) {
+  // `request` is the token of the recording this clip came from; see `newest`.
+  function upload(blob, request) {
     const wsId = wsIdOf();
     if (!wsId || destroyed) {
       setState("idle");
@@ -504,9 +507,12 @@ export function createMicController(opts) {
           showToast("No speech detected", "error");
         }
         // A hands-free pane sends the turn on this; whitespace-only streams
-        // have no text to hand over and are not a clip's transcript.
+        // have no text to hand over and are not a clip's transcript.  Nor is a
+        // dictation that Voice mode's own recording has overtaken: sending it
+        // now would cut off the sentence being spoken.
         const text = added.trim();
-        if (text && typeof opts.onTranscript === "function") {
+        const latest = newest === request;
+        if (text && latest && typeof opts.onTranscript === "function") {
           opts.onTranscript(text);
         }
       })
@@ -594,7 +600,7 @@ export function createMicController(opts) {
           const blob = new Blob(chunks, {
             type: rec.mimeType || mimeType || "audio/webm",
           });
-          if (blob.size) upload(blob);
+          if (blob.size) upload(blob, request);
           else setState("idle");
         });
         recorder = rec;
