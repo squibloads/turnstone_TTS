@@ -304,6 +304,37 @@ console.log(JSON.stringify({ handles: handles.length, stopped: handles.map((h) =
     assert out == {"handles": 1, "stopped": [True], "tracksStopped": [True], "fetches": 0}
 
 
+def test_a_clip_that_was_given_up_is_not_handed_over_when_its_silence_ends() -> None:
+    """The detector listens until the recorder has closed.  When its silence ended
+    in that gap, the stop it asked for took the giving up back: the clip was
+    transcribed after all, and its words landed in the message."""
+    out = _run(
+        _VAD_FAKE
+        + """
+let now = 1000;
+Date.now = () => now;
+const composer = makeComposer();
+const m = createMicController({
+  composer, base: "", wsId: "w",
+  sttConfig: { auto_stop: true, silence_ms: 900, vad_threshold: 0.5 },
+  loadVad: async () => vad,
+});
+m.button.click(); await tick();
+frames[0](0.90); now = 1100; frames[0](0.05);   // speech, then silence from 1100
+now = 1990; m.stop(true);                       // given up: the recorder is closing
+now = 2000; frames[0](0.05);                    // 900 ms of silence, before it has closed
+await tick();
+const givenUp = [log.fetches.length, composer.inputEl.value];
+m.stop(true);                                   // what every turn does, with nothing to give up
+m.button.click(); await tick();                 // the next recording is wanted again
+frames[1](0.90); now = 2100; frames[1](0.05);
+now = 3000; frames[1](0.05); await tick();
+console.log(JSON.stringify({ givenUp, next: [log.fetches.length, composer.inputEl.value] }));
+"""
+    )
+    assert out == {"givenUp": [0, ""], "next": [1, "hello world"]}
+
+
 def test_a_recording_that_ends_before_the_settings_land_never_loads_the_detector() -> None:
     out = _run(
         _VAD_FAKE
