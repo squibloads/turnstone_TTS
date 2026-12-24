@@ -156,6 +156,25 @@ console.log(JSON.stringify({ states, recording: m.isRecording() }));
     assert out["recording"] is False
 
 
+def test_on_state_returns_to_idle_when_a_recording_is_empty() -> None:
+    """There is no upload and no transcript then, so this report is all that tells
+    Voice mode to listen again."""
+    out = _run(
+        """
+const states = [];
+const m = createMicController({
+  composer: makeComposer(), base: "", wsId: "w",
+  onState: (state) => states.push(state),
+});
+m.start(); await tick();
+log.recorders[0].l.dataavailable = [];   // the recorder closes without any audio
+m.stop(false); await tick();
+console.log(JSON.stringify({ states, uploads: log.fetches.length, recording: m.isRecording() }));
+"""
+    )
+    assert out == {"states": ["recording", "idle"], "uploads": 0, "recording": False}
+
+
 def test_on_state_returns_to_idle_after_a_failed_upload() -> None:
     out = _run(
         """

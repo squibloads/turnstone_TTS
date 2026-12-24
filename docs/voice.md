@@ -1043,23 +1043,31 @@ starting to speak it stops the other read-aloud.
 
 Dictating in another session on the page holds this one's microphone too. With
 both open, the sentence you dictate there would be recorded here as well and
-sent as a turn. While you dictate, the status line here reads **Waiting for
-another session's microphone…**, and the microphone opens again as soon as that
-recording ends. What this session was recording at that moment is dropped. A
-sentence you had already finished is still sent: it was spoken to this session.
+sent as a turn. A sentence you had already spoken here is still sent: starting
+to dictate there ends it, even if the pause of `audio.stt_silence_ms` has not
+run out. The reply to it is read aloud when it comes, also while you are still
+dictating there. A recording in which nothing was said is dropped. Without
+auto-stop the page cannot tell the two apart, so it drops a sentence as well,
+unless you had already ended it with the microphone button. A sentence spoken
+while the speech detector is still loading is dropped too. While the microphone
+is waiting for the other one, the status line here reads **Waiting for another
+session's microphone…**, and the microphone button behaves as it does while a
+reply is read aloud. The microphone opens again as soon as the other recording
+ends.
 
-A clip that is still recording or being transcribed when the microphone
-closes is abandoned, not queued. That covers a typed turn starting, a speaker
-press, and turning the mode off. Its upload is stopped. Words it had already
-put in the composer are taken out again as long as you have not edited the
-composer since; once you have typed on after them they stay, because they can
-no longer be told from yours. Replaying a stale clip later would send a turn
-you have moved past. A dictation that was already being transcribed when you
-turned the mode on is not part of this. Closing the microphone does not drop
-it, and it does not start a turn: its words wait in the composer for your next
-sentence. One that was still recording becomes the mode's first clip. If
-something is being read aloud at that moment, or someone is dictating in another
-session, it is dropped instead, and the microphone opens when that is over.
+In every other case a clip that is still recording or being transcribed when
+the microphone closes is abandoned, not queued. That covers a typed turn
+starting, a speaker press, and turning the mode off. Its upload is stopped.
+Words it had already put in the composer are taken out again as long as you
+have not edited the composer since; once you have typed on after them they
+stay, because they can no longer be told from yours. Replaying a stale clip
+later would send a turn you have moved past. A dictation that was already being
+transcribed when you turned the mode on is not part of this. Closing the
+microphone does not drop it, and it does not start a turn: its words wait in
+the composer for your next sentence. One that was still recording becomes the
+mode's first clip. If something is being read aloud at that moment, or someone
+is dictating in another session, it is dropped instead, and the microphone
+opens when that is over.
 
 A spoken turn sends everything in the composer, not only the words of the
 clip. Text you typed before speaking goes out with the sentence, so you can

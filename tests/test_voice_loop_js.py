@@ -1003,6 +1003,143 @@ console.log(JSON.stringify({ mid, state: state(), sent: calls.filter((c) => c[0]
     assert out["state"] == "thinking" and out["sent"] == [["send", "what is new"]]
 
 
+# A loop whose pane can hand over the clip being recorded: `heard` is whether there is
+# speech in it.
+_HEARS = """
+let heard = true;
+const hears = createVoiceLoop({
+  startListening: () => calls.push("start"),
+  stopListening: () => calls.push("stop"),
+  finishListening: () => { calls.push("finish"); return heard; },
+  send: (text) => calls.push(["send", text]),
+  setStatus: (state) => calls.push(["status", state]),
+});
+hears.enable();
+hears.onMicState("recording");
+calls.length = 0;
+"""
+
+
+def test_a_sentence_just_spoken_is_handed_over_when_another_microphone_opens() -> None:
+    """Its pause has not run out, so the clip is still being recorded.  Dropping it lost
+    what was said without a word, and with a long pause that is an easy thing to do."""
+    out = _run(
+        _HEARS
+        + """
+hears.onOtherMic(true);
+const closing = { state: hears.state, calls: calls.splice(0) };
+hears.onMicState("transcribing");
+hears.onTranscript("what is new");
+hears.onMicState("idle");
+hears.onBusy(true);
+hears.onBusy(false);                            // a turn with nothing to say
+console.log(JSON.stringify({ closing, calls }));
+"""
+    )
+    assert out["closing"] == {"state": "listening", "calls": ["finish"]}
+    assert out["calls"] == [
+        ["status", "transcribing"],
+        "stop",
+        ["status", "thinking"],
+        ["send", "what is new"],
+        ["status", "waiting-mic"],
+    ]
+
+
+def test_a_recording_with_nothing_said_in_it_is_dropped_for_another_microphone() -> None:
+    out = _run(
+        _HEARS
+        + """
+heard = false;
+hears.onOtherMic(true);
+console.log(JSON.stringify({ state: hears.state, calls }));
+"""
+    )
+    assert out == {"state": "listening", "calls": ["finish", "stop", ["status", "waiting-mic"]]}
+
+
+def test_a_clip_handed_over_that_turns_out_empty_waits_for_the_other_microphone() -> None:
+    out = _run(
+        _HEARS
+        + """
+hears.onOtherMic(true);
+hears.onMicState("idle");
+const held = calls.splice(0);
+hears.onOtherMic(false);
+console.log(JSON.stringify({ held, calls }));
+"""
+    )
+    assert out == {
+        "held": ["finish", ["status", "waiting-mic"]],
+        "calls": [["status", "listening"], "start"],
+    }
+
+
+def test_an_empty_clip_waits_for_the_other_microphone_after_the_one_restart_too() -> None:
+    """One restart keeps a dead microphone from being opened over and over.  Nothing is
+    opened while the mic is held, but the line said "Listening" over a closed one."""
+    out = _run(
+        _HEARS
+        + """
+hears.onMicState("idle");                       // empty: the one restart
+hears.onMicState("recording");
+calls.length = 0;
+hears.onOtherMic(true);
+hears.onMicState("idle");                       // the clip handed over is empty too
+const held = calls.splice(0);
+hears.onOtherMic(false);
+console.log(JSON.stringify({ held, calls }));
+"""
+    )
+    assert out == {
+        "held": ["finish", ["status", "waiting-mic"]],
+        "calls": [["status", "listening"], "start"],
+    }
+
+
+def test_a_clip_handed_over_is_still_sent_when_the_other_microphone_shuts_at_once() -> None:
+    out = _run(
+        _HEARS
+        + """
+hears.onOtherMic(true);
+hears.onOtherMic(false);                        // before the recorder has closed
+const closing = calls.splice(0);
+hears.onMicState("transcribing");
+hears.onTranscript("what is new");
+console.log(JSON.stringify({ closing, calls }));
+"""
+    )
+    # A mic whose recorder is still closing ignores the start.
+    assert out["closing"] == ["finish", ["status", "listening"], "start"]
+    assert out["calls"] == [
+        ["status", "transcribing"],
+        "stop",
+        ["status", "thinking"],
+        ["send", "what is new"],
+    ]
+
+
+def test_a_dictation_the_loop_did_not_start_is_not_handed_over() -> None:
+    """The mode came on while both sessions were being dictated into.  The mic was
+    refused to the loop, and what is being recorded has the other one's words in it."""
+    out = _run(
+        _HEARS
+        + """
+const calls2 = [];
+const refused = createVoiceLoop({
+  startListening: () => false,
+  stopListening: () => calls2.push("stop"),
+  finishListening: () => { calls2.push("finish"); return true; },
+  setStatus: (state) => calls2.push(["status", state]),
+});
+refused.enable();
+refused.onOtherMic(true);
+console.log(JSON.stringify(calls2));
+"""
+    )
+    assert out == [["status", "listening"], ["status", "waiting-mic"]]
+
+
 def test_a_clip_with_nothing_to_send_waits_for_the_other_microphone() -> None:
     """Nothing was heard in it, or its upload failed: the mic is due, but not
     while someone dictates elsewhere."""
